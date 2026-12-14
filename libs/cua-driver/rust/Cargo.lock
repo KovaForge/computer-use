@@ -1438,6 +1438,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cua-realtime"
+version = "0.76.1"
+dependencies = [
+ "anyhow",
+ "base64",
+ "clap",
+ "fontdue",
+ "futures-util",
+ "libc",
+ "memmap2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tiny-skia",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wayland-client",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "cua-telemetry"
 version = "0.31.27"
 dependencies = [
