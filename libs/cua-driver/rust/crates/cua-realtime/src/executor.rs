@@ -113,6 +113,17 @@ impl AsyncActionExecutor {
         } else {
             profile.capabilities.input_backend
         };
+        let ydotool_div: f32 = profile
+            .capabilities
+            .monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| profile.capabilities.monitors.first())
+            .map(|m| {
+                let logical_w = (m.width as f32) / m.scale.max(1.0);
+                if logical_w > 2000.0 { 2.0 } else { 1.0 }
+            })
+            .unwrap_or(1.0);
 
         tokio::spawn(async move {
             info!(?backend, ?initial_speed, "async action executor started");
@@ -148,7 +159,7 @@ impl AsyncActionExecutor {
                                 Ok(HoldResolution::Approved)
                                     if gen_check.load(Ordering::SeqCst) == gen_at_hold =>
                                 {
-                                    let res = dispatch_to_host(backend, &hold_action).await;
+                                    let res = dispatch_to_host(backend, &hold_action, ydotool_div).await;
                                     let outcome = match res {
                                         Ok(()) => ActionOutcome::Executed,
                                         Err(e) => ActionOutcome::Failed {
@@ -174,7 +185,7 @@ impl AsyncActionExecutor {
                 }
 
                 // Execute action on host input driver.
-                let res = dispatch_to_host(backend, &item.action).await;
+                let res = dispatch_to_host(backend, &item.action, ydotool_div).await;
                 let outcome = match res {
                     Ok(()) => ActionOutcome::Executed,
                     Err(e) => ActionOutcome::Failed {
@@ -244,67 +255,78 @@ impl AsyncActionExecutor {
     }
 }
 
-async fn dispatch_to_host(backend: InputBackend, action: &DesktopAction) -> Result<()> {
+async fn dispatch_to_host(
+    backend: InputBackend,
+    action: &DesktopAction,
+    ydotool_div: f32,
+) -> Result<()> {
     match backend {
         InputBackend::DryRun => {
             debug!(?action, "dry-run action executed");
             Ok(())
         }
         InputBackend::CuaDriverNative => dispatch_via_cua_driver(action).await,
-        InputBackend::WaylandYdotoolWtype => dispatch_via_wayland_tools(action).await,
+        InputBackend::WaylandYdotoolWtype => dispatch_via_wayland_tools(action, ydotool_div).await,
         InputBackend::X11Xdotool => dispatch_via_xdotool(action).await,
         other => Err(anyhow!("input backend {other:?} requires native host binary")),
     }
 }
 
 async fn dispatch_via_cua_driver(action: &DesktopAction) -> Result<()> {
-    let args: Vec<String> = match action {
-        DesktopAction::Move { x, y } => {
-            vec!["move_cursor".into(), x.to_string(), y.to_string()]
-        }
-        DesktopAction::Click { x, y, .. } => vec!["click".into(), x.to_string(), y.to_string()],
+    let (tool, payload) = match action {
+        DesktopAction::Move { x, y } => ("move_cursor", serde_json::json!({"x": x, "y": y})),
+        DesktopAction::Click { x, y, .. } => ("click", serde_json::json!({"x": x, "y": y})),
         DesktopAction::DoubleClick { x, y, .. } => {
-            vec!["double_click".into(), x.to_string(), y.to_string()]
+            ("click", serde_json::json!({"x": x, "y": y, "count": 2}))
         }
         DesktopAction::RightClick { x, y, .. } => {
-            vec!["right_click".into(), x.to_string(), y.to_string()]
+            ("click", serde_json::json!({"x": x, "y": y, "button": "right"}))
         }
-        DesktopAction::TypeText { text } => vec!["type_text".into(), text.clone()],
-        DesktopAction::Hotkey { keys } => {
-            let mut v = vec!["hotkey".into()];
-            v.extend(keys.iter().cloned());
-            v
-        }
-        DesktopAction::Scroll { dx, dy } => {
-            vec!["scroll".into(), dx.to_string(), dy.to_string()]
-        }
+        DesktopAction::TypeText { text } => ("type_text", serde_json::json!({"text": text})),
+        DesktopAction::Hotkey { keys } => ("hotkey", serde_json::json!({"keys": keys})),
+        DesktopAction::Scroll { dy, .. } => (
+            "scroll",
+            serde_json::json!({"direction": if *dy >= 0 { "up" } else { "down" }, "amount": dy.unsigned_abs().max(1)}),
+        ),
         DesktopAction::Sleep { ms } => {
             tokio::time::sleep(Duration::from_millis(*ms)).await;
             return Ok(());
         }
     };
-    let status = Command::new("cua-driver").args(&args).status().await?;
+    let status = Command::new("cua-driver")
+        .args(["call", tool, &payload.to_string()])
+        .status()
+        .await?;
     if !status.success() {
-        return Err(anyhow!("cua-driver exited with {status}"));
+        return Err(anyhow!("cua-driver call {tool} exited with {status}"));
     }
     Ok(())
 }
 
-async fn dispatch_via_wayland_tools(action: &DesktopAction) -> Result<()> {
+async fn dispatch_via_wayland_tools(action: &DesktopAction, ydotool_div: f32) -> Result<()> {
+    let scale_xy = |x: i32, y: i32| -> (String, String) {
+        let sx = ((x as f32) / ydotool_div).round() as i32;
+        let sy = ((y as f32) / ydotool_div).round() as i32;
+        (sx.to_string(), sy.to_string())
+    };
     match action {
         DesktopAction::Move { x, y } => {
-            run_ok("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()]).await
+            let (sx, sy) = scale_xy(*x, *y);
+            run_ok("ydotool", &["mousemove", "--absolute", "-x", &sx, "-y", &sy]).await
         }
         DesktopAction::Click { x, y, .. } => {
-            run_ok("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()]).await?;
+            let (sx, sy) = scale_xy(*x, *y);
+            run_ok("ydotool", &["mousemove", "--absolute", "-x", &sx, "-y", &sy]).await?;
             run_ok("ydotool", &["click", "0xC0"]).await
         }
         DesktopAction::DoubleClick { x, y, .. } => {
-            run_ok("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()]).await?;
+            let (sx, sy) = scale_xy(*x, *y);
+            run_ok("ydotool", &["mousemove", "--absolute", "-x", &sx, "-y", &sy]).await?;
             run_ok("ydotool", &["click", "--repeat", "2", "0xC0"]).await
         }
         DesktopAction::RightClick { x, y, .. } => {
-            run_ok("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()]).await?;
+            let (sx, sy) = scale_xy(*x, *y);
+            run_ok("ydotool", &["mousemove", "--absolute", "-x", &sx, "-y", &sy]).await?;
             run_ok("ydotool", &["click", "0xC1"]).await
         }
         DesktopAction::TypeText { text } => run_ok("wtype", &[text]).await,

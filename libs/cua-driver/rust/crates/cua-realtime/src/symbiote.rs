@@ -491,14 +491,14 @@ fn select_audio_backend(os: HostOs) -> AudioBackend {
 fn select_input_backend(os: HostOs, display: DisplayServer) -> InputBackend {
     match os {
         HostOs::Linux => {
-            if has_bin("cua-driver") {
-                InputBackend::CuaDriverNative
-            } else if matches!(
+            if matches!(
                 display,
                 DisplayServer::Hyprland | DisplayServer::WaylandWlroots | DisplayServer::WaylandGeneric
             ) && (has_bin("ydotool") || has_bin("wtype"))
             {
                 InputBackend::WaylandYdotoolWtype
+            } else if has_bin("cua-driver") {
+                InputBackend::CuaDriverNative
             } else if display == DisplayServer::X11 && has_bin("xdotool") {
                 InputBackend::X11Xdotool
             } else {
