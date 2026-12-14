@@ -218,10 +218,10 @@ fn the_tools_keep_their_names_and_order() {
             "save_workflow",
             "run_workflow",
             "forget_workflow",
-            "batch",
             "controls",
             "read_screen",
-            "press_control"
+            "press_control",
+            "batch"
         ]
     );
 }

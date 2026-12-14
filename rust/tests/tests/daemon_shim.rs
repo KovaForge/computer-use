@@ -35,10 +35,10 @@ fn handshake_then_the_tool_list() {
             "save_workflow",
             "run_workflow",
             "forget_workflow",
-            "batch",
             "controls",
             "read_screen",
-            "press_control"
+            "press_control",
+            "batch"
         ]
     );
 
