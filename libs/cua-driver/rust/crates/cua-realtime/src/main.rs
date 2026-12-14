@@ -5,6 +5,7 @@ use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use cua_realtime::bridge::{run_realtime_session, BridgeConfig, RealtimeProvider};
 use cua_realtime::executor::{AsyncActionExecutor, SpeedMode};
+use cua_realtime::mcp::run_stdio_mcp_server;
 use cua_realtime::media::{start_ephemeral_streams, MonotonicClock};
 use cua_realtime::overlay::{OverlayCommand, OverlayHandle, Rgba};
 use cua_realtime::safety::TwoStageSafetyGate;
@@ -38,6 +39,11 @@ enum SpeedArg {
 enum Commands {
     /// Probe the host machine and print the auto-tuned SymbioteProfile JSON.
     Probe,
+    /// Run a local stdio MCP server (zero hosting, zero open ports) for Claude, Codex, and OpenBot.
+    Mcp {
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
     /// Open the native transparent click-through overlay and draw live test annotations.
     OverlayDemo {
         #[arg(long, default_value_t = 3)]
@@ -67,7 +73,9 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Send tracing logs to stderr so `cua-realtime mcp` keeps stdout strictly JSON-RPC 2.0.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -80,6 +88,9 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Probe => {
             println!("{}", serde_json::to_string_pretty(&profile)?);
+        }
+        Commands::Mcp { dry_run } => {
+            run_stdio_mcp_server(profile, dry_run).await?;
         }
         Commands::OverlayDemo { seconds } => {
             let overlay = OverlayHandle::spawn(&profile);

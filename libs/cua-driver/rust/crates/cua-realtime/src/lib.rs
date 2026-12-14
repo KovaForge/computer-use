@@ -6,6 +6,7 @@
 
 pub mod bridge;
 pub mod executor;
+pub mod mcp;
 pub mod media;
 pub mod overlay;
 pub mod safety;
