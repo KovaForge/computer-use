@@ -4,6 +4,10 @@
 [![Latest release](https://img.shields.io/github/v/release/malik-na/hypr-computer)](https://github.com/malik-na/hypr-computer/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
+
+https://github.com/user-attachments/assets/7f653699-8964-4924-b563-8260531785df
+
+
 **Give your AI agent a screen of its own on Hyprland, so it can use apps and the web while you keep working.**
 
 hypr-computer is a local [MCP](https://modelcontextprotocol.io) server. It lets agents like Claude Code, Codex, Cursor, Gemini CLI, Antigravity and opencode see a screen, click, type and browse the web. That screen is theirs, not yours.
