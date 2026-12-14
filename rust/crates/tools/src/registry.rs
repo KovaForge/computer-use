@@ -24,9 +24,6 @@ use crate::{
 /// `src/<name>.rs` and its `mod` line is in `lib.rs`.
 const TOOLS: &[&dyn Tool] = &[
     &screenshot::Screenshot,
-    &controls::Controls,
-    &read_screen::ReadScreen,
-    &press_control::PressControl,
     &launch_app::LaunchApp,
     &click::Click,
     &r#move::Move,
@@ -39,6 +36,9 @@ const TOOLS: &[&dyn Tool] = &[
     &run_workflow::RunWorkflow,
     &forget_workflow::ForgetWorkflow,
     &batch::Batch,
+    &controls::Controls,
+    &read_screen::ReadScreen,
+    &press_control::PressControl,
 ];
 
 /// One MCP tool. Private to this crate: callers go through [`Registry::call`].
