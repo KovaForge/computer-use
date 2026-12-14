@@ -1,18 +1,16 @@
 //! #184 (3): a release reuses a green CI run instead of re-running it.
 //!
-//! `scripts/release.sh`, after the live gate (`tests/live/gate.sh`, still
-//! first) and before it asks "Continue?" or changes anything, requires that
-//! the commit being released (HEAD = origin/main) has a successful latest
-//! run of workflow `rust` and of workflow `ci`. Otherwise it exits non-zero,
-//! names each workflow that is missing, still running or failed, tells the
-//! user to start it with `gh workflow run <wf> --ref main`, and does nothing
-//! else (no commit, push, tag, release). After the version bump it neither
-//! dispatches nor waits for `rust`/`ci`: it waits only for the bump commit's
-//! `binaries` run, then continues as before (download, check, pack, tag).
+//! `scripts/release.sh`, before it asks "Continue?" or changes anything,
+//! requires that the commit being released (HEAD = origin/main) has a
+//! successful latest run of workflow `rust` and of workflow `ci`. Otherwise
+//! it exits non-zero, names each workflow that is missing, still running or
+//! failed, tells the user to start it with `gh workflow run <wf> --ref main`,
+//! and does nothing else (no commit, push, tag, release). After the version
+//! bump it neither dispatches nor waits for `rust`/`ci`: it waits only for
+//! the bump commit's `binaries` run, then continues as before (download,
+//! check, pack, tag).
 //!
 //! The interface the stub `gh` supports (what the script may call):
-//! - `gh repo view` / `gh api repos/<r>/commits/<sha>/status`: as in
-//!   release_gate_spec (the live gate).
 //! - `gh run list --workflow rust|ci --commit <sha> [--limit N] [--json ..]
 //!   [--jq ..]`: both `--workflow` and `--commit` are required. The stub
 //!   prints, for that workflow and commit, the file's lines newest run
@@ -35,7 +33,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-const REPO: &str = "example/hypr-computer";
 const BINARIES_RUN: &str = "4242";
 
 fn source() -> PathBuf {
@@ -49,10 +46,6 @@ const STUB: &str = r#"#!/usr/bin/env bash
 d='@D@'
 printf '%s\n' "$*" >> "$d/calls"
 case "$1 $2" in
-  "repo view") echo '@REPO@'; exit 0 ;;
-  "api repos/@REPO@/commits/"*)
-    sha=${2#repos/@REPO@/commits/}; sha=${sha%/status}
-    cat "$d/statuses/$sha" 2>/dev/null; exit 0 ;;
   "run list")
     wf=""; sha=""; limit=20; shift 2
     while [ $# -gt 0 ]; do
@@ -83,23 +76,12 @@ impl Gh {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
-        fs::create_dir_all(dir.path().join("statuses")).unwrap();
         let script = STUB
             .replace("@D@", &dir.path().display().to_string())
-            .replace("@REPO@", REPO)
             .replace("@RUN@", BINARIES_RUN);
         fs::write(bin.join("gh"), script).unwrap();
         fs::set_permissions(bin.join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
         Gh { dir }
-    }
-
-    /// The live gate passes for `sha` (mac-1 has a passing live run).
-    fn live_passes(&self, sha: &str) {
-        fs::write(
-            self.dir.path().join("statuses").join(sha),
-            "live suite (mac-1)\tsuccess\n",
-        )
-        .unwrap();
     }
 
     /// Workflow `wf`'s runs on `sha`, newest first, as `<status>\t<conclusion>`.
@@ -185,7 +167,7 @@ impl Release {
         fs::create_dir_all(work.join("rust")).unwrap();
         git(dir.path(), &["init", "-q", "--bare", "origin.git"]);
         git(&work, &["init", "-q", "-b", "main"]);
-        for d in ["scripts", "tests/live", ".claude-plugin"] {
+        for d in ["scripts", ".claude-plugin"] {
             copy_dir(&source().join(d), &work.join(d));
         }
         fs::write(
@@ -279,7 +261,6 @@ fn a_release_is_refused_unless_rust_and_ci_are_green_on_the_commit() {
     for (rust, ci, bad) in cases {
         let release = Release::new();
         let gh = Gh::new();
-        gh.live_passes(&release.head);
         gh.runs("rust", &release.head, &rust);
         gh.runs("ci", &release.head, &ci);
         let before = release.origin();
@@ -329,7 +310,6 @@ fn a_release_is_refused_unless_rust_and_ci_are_green_on_the_commit() {
 fn a_green_run_of_another_commit_does_not_count() {
     let release = Release::new();
     let gh = Gh::new();
-    gh.live_passes(&release.head);
     let other = "ffffffffffffffffffffffffffffffffffffffff";
     gh.runs("rust", other, &[GREEN]);
     gh.runs("ci", other, &[GREEN]);
@@ -344,26 +324,9 @@ fn a_green_run_of_another_commit_does_not_count() {
 }
 
 #[test]
-fn the_live_gate_still_comes_first() {
-    let release = Release::new();
-    let gh = Gh::new();
-    // No passing live run, and no rust/ci run either.
-    let out = release.run(&gh, "y\n");
-    let text = said(&out);
-    assert!(!out.status.success(), "{text}");
-    assert!(text.to_lowercase().contains("live"), "{text}");
-    assert!(
-        !gh.calls().iter().any(|c| c.starts_with("run list")),
-        "the live gate must refuse before the CI runs are looked up: {:?}",
-        gh.calls()
-    );
-}
-
-#[test]
 fn a_release_with_green_rust_and_ci_goes_on_to_ask() {
     let release = Release::new();
     let gh = Gh::new();
-    gh.live_passes(&release.head);
     gh.runs("rust", &release.head, &[GREEN, "completed\tfailure"]);
     gh.runs("ci", &release.head, &[GREEN]);
     let before = release.origin();
@@ -381,7 +344,6 @@ fn a_release_with_green_rust_and_ci_goes_on_to_ask() {
 fn release_after_bump(watch_fails: bool) -> (Release, Gh, Output, String) {
     let release = Release::new();
     let gh = Gh::new();
-    gh.live_passes(&release.head);
     gh.runs("rust", &release.head, &[GREEN]);
     gh.runs("ci", &release.head, &[GREEN]);
     if watch_fails {
