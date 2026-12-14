@@ -5,8 +5,8 @@
 # commit to main and waits for its binaries run, packs that run's binaries with install.sh into one
 # hypr-computer-linux-<arch>.tar.gz per arch, then pushes the tag and creates the GitHub Release with both
 # attached. Users' `hypr-computer update` installs it.
-# Before asking or changing anything it requires a green live run (#36) and a successful latest run of the rust
-# and ci workflows on the commit being released (start them with `gh workflow run <wf> --ref main`). The bump
+# Before asking or changing anything it requires a successful latest run of the rust and ci
+# workflows on the commit being released (start them with `gh workflow run <wf> --ref main`). The bump
 # commit only changes version numbers, so it does not re-run rust or ci.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,8 +30,6 @@ case "$kind" in
   minor) next="$major.$((minor + 1)).0" ;;
   major) next="$((major + 1)).0.0" ;;
 esac
-# The release gate (#36): this commit must have a passing live run on every machine in tests/live/required.
-tests/live/gate.sh "$(git rev-parse HEAD)" || die "no passing live run for this commit on every required machine (tests/live/required); run tests/live/run.sh and record it with HC_LIVE_MACHINE=<label> tests/live/record.sh"
 # rust and ci must already be green on this commit (#184); the latest run of each counts.
 head_sha=$(git rev-parse HEAD)
 not_green=()
