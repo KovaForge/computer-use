@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 static INTER_FONT_BYTES: &[u8] = include_bytes!("../../cursor-overlay/assets/Inter.ttf");
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Rgba {
     pub r: u8,
     pub g: u8,
@@ -34,8 +34,65 @@ impl Rgba {
     pub const WHITE: Self = Self { r: 255, g: 255, b: 255, a: 245 };
     pub const DARK_BG: Self = Self { r: 16, g: 18, b: 24, a: 205 };
 
+    pub fn from_hex(s: &str) -> Result<Self, String> {
+        let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+        let parse_byte = |slice: &str| {
+            u8::from_str_radix(slice, 16).map_err(|_| format!("invalid hex color '{s}'"))
+        };
+        match hex.len() {
+            3 => {
+                let r = parse_byte(&hex[0..1])? * 17;
+                let g = parse_byte(&hex[1..2])? * 17;
+                let b = parse_byte(&hex[2..3])? * 17;
+                Ok(Self { r, g, b, a: 255 })
+            }
+            6 => Ok(Self {
+                r: parse_byte(&hex[0..2])?,
+                g: parse_byte(&hex[2..4])?,
+                b: parse_byte(&hex[4..6])?,
+                a: 255,
+            }),
+            8 => Ok(Self {
+                r: parse_byte(&hex[0..2])?,
+                g: parse_byte(&hex[2..4])?,
+                b: parse_byte(&hex[4..6])?,
+                a: parse_byte(&hex[6..8])?,
+            }),
+            _ => Err(format!(
+                "invalid hex color '{s}'; expected #RGB, #RRGGBB, or #RRGGBBAA"
+            )),
+        }
+    }
+
     fn to_skia(self) -> Color {
         Color::from_rgba8(self.r, self.g, self.b, self.a)
+    }
+}
+
+impl<'de> Deserialize<'de> for Rgba {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RgbaInput {
+            Hex(String),
+            Struct {
+                r: u8,
+                g: u8,
+                b: u8,
+                #[serde(default = "default_alpha")]
+                a: u8,
+            },
+        }
+        fn default_alpha() -> u8 {
+            255
+        }
+        match RgbaInput::deserialize(deserializer)? {
+            RgbaInput::Hex(s) => Rgba::from_hex(&s).map_err(serde::de::Error::custom),
+            RgbaInput::Struct { r, g, b, a } => Ok(Rgba { r, g, b, a }),
+        }
     }
 }
 

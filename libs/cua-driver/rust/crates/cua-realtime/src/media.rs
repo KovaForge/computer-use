@@ -131,6 +131,62 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+    /// Capture a single JPEG frame directly into RAM (zero disk writes) and return
+    /// `(jpeg_bytes, capture_width, capture_height, logical_width, logical_height)`.
+    pub fn primary_logical_dimensions(profile: &SymbioteProfile) -> (u32, u32) {
+        profile
+            .capabilities
+            .monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| profile.capabilities.monitors.first())
+            .map(|m| {
+                let lw = ((m.width as f32) / m.scale.max(1.0)).round() as u32;
+                let lh = ((m.height as f32) / m.scale.max(1.0)).round() as u32;
+                (lw.max(1), lh.max(1))
+            })
+            .unwrap_or((1920, 1080))
+    }
+
+    /// Parse width and height directly from a JPEG SOF0/SOF2 header in RAM (zero deps).
+    pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+        if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+            return None;
+        }
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2 | 0xC3) && i + 7 < bytes.len() {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return Some((w, h));
+            }
+            if seg_len < 2 {
+                break;
+            }
+            i += seg_len;
+        }
+        None
+    }
+
 /// Capture a single JPEG frame directly into RAM (zero disk writes).
 pub async fn capture_ephemeral_jpeg(profile: &SymbioteProfile) -> Result<Vec<u8>> {
     match profile.capabilities.capture_backend {

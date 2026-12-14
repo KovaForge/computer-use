@@ -10,7 +10,10 @@
 
 use crate::bridge::{run_realtime_session, BridgeConfig, RealtimeProvider};
 use crate::executor::{ActionOutcome, AsyncActionExecutor, DesktopAction, SpeedMode};
-use crate::media::{capture_ephemeral_jpeg, start_ephemeral_streams, MediaStreamHandle, MonotonicClock};
+use crate::media::{
+    capture_ephemeral_jpeg, parse_jpeg_dimensions, primary_logical_dimensions,
+    start_ephemeral_streams, MediaStreamHandle, MonotonicClock,
+};
 use crate::overlay::{OverlayCommand, OverlayHandle};
 use crate::safety::{HoldResolution, TwoStageSafetyGate};
 use crate::symbiote::SymbioteProfile;
@@ -118,6 +121,14 @@ impl McpState {
             "capture_frame" => match capture_ephemeral_jpeg(&self.profile).await {
                 Ok(bytes) => {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let (logical_w, logical_h) = primary_logical_dimensions(&self.profile);
+                    let (cap_w, cap_h) =
+                        parse_jpeg_dimensions(&bytes).unwrap_or((logical_w, logical_h));
+                    let coord_scale = if cap_w > 0 {
+                        (logical_w as f64) / (cap_w as f64)
+                    } else {
+                        1.0
+                    };
                     json!({
                         "content": [
                             {
@@ -131,6 +142,11 @@ impl McpState {
                                     "monotonic_ms": self.clock.monotonic_ms(),
                                     "wall_clock_ms": MonotonicClock::wall_clock_ms(),
                                     "bytes": bytes.len(),
+                                    "capture_width": cap_w,
+                                    "capture_height": cap_h,
+                                    "logical_width": logical_w,
+                                    "logical_height": logical_h,
+                                    "coord_scale_to_logical": (coord_scale * 1000.0).round() / 1000.0,
                                     "disk_bytes_written": 0
                                 }).to_string()
                             }
@@ -139,6 +155,7 @@ impl McpState {
                 }
                 Err(err) => error_result(&format!("capture_frame failed: {err}")),
             },
+            "list_windows" => list_live_windows().await,
             "execute_action" => {
                 let action: DesktopAction = match serde_json::from_value(args["action"].clone()) {
                     Ok(a) => a,
@@ -165,8 +182,16 @@ impl McpState {
                     }
                     crate::safety::SafetyVerdict::Allow => {}
                 }
+                let t0 = std::time::Instant::now();
+                let echoed_action = action.clone();
                 match self.executor.enqueue(action, ui_context).await {
                     Ok(rx) => match rx.await {
+                        Ok(ActionOutcome::Executed) => text_result(&json!({
+                            "status": "executed",
+                            "action": echoed_action,
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                            "monotonic_ms": self.clock.monotonic_ms()
+                        })),
                         Ok(outcome) => text_result(&outcome),
                         Err(_) => text_result(&ActionOutcome::Cancelled),
                     },
@@ -202,8 +227,13 @@ impl McpState {
             }
             "overlay_draw" => match serde_json::from_value::<OverlayCommand>(args["command"].clone()) {
                 Ok(cmd) => {
+                    let status = if matches!(cmd, OverlayCommand::Clear) {
+                        "cleared"
+                    } else {
+                        "drawn"
+                    };
                     self.overlay.send(cmd);
-                    text_result(&json!({ "status": "drawn" }))
+                    text_result(&json!({ "status": status }))
                 }
                 Err(err) => error_result(&format!("invalid overlay command: {err}")),
             },
@@ -311,12 +341,17 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "capture_frame",
-            "description": "Capture an ephemeral zero-disk desktop JPEG frame directly in RAM for visual inspection of apps or websites.",
+            "description": "Capture an ephemeral zero-disk desktop JPEG frame in RAM. Returns capture_width/capture_height, logical_width/logical_height, and coord_scale_to_logical (multiply image pixel coords by coord_scale_to_logical to get logical coords for overlay_draw and execute_action).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "list_windows",
+            "description": "List live desktop windows with class, title, pid, workspace, and logical bounds [x, y, width, height] (auto-discovers live Hyprland session signature).",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
             "name": "execute_action",
-            "description": "Execute a desktop action (move, click, double_click, right_click, type_text, hotkey, scroll, sleep) through the Two-Stage Safety Gate and async interruptible executor.",
+            "description": "Execute a desktop action in logical screen pixels (move, click, double_click, right_click, type_text, hotkey, scroll, sleep) through the Two-Stage Safety Gate and async interruptible executor. Echoes the executed action and timing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -359,7 +394,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "overlay_draw",
-            "description": "Draw live transparent click-through annotations on screen (kind: label, rect, circle, path, checkbox, clear).",
+            "description": "Draw live transparent click-through annotations in logical pixels (kind: label, rect, circle, path, checkbox, clear). Colors accept CSS hex strings (#RGB, #RRGGBB, #RRGGBBAA) or {r,g,b,a} objects.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "command": { "type": "object" } },
@@ -385,6 +420,67 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {} }
         }),
     ]
+}
+
+/// Discover the newest live Hyprland socket under `$XDG_RUNTIME_DIR/hypr` so stale
+/// shell `HYPRLAND_INSTANCE_SIGNATURE` env vars never break `hyprctl`.
+fn discover_hyprland_signature() -> Option<String> {
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let hypr_dir = std::path::Path::new(&runtime).join("hypr");
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in std::fs::read_dir(hypr_dir).ok()?.flatten() {
+        let sock = entry.path().join(".socket.sock");
+        if sock.exists() {
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                if let Some(name) = entry.file_name().to_str() {
+                    if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                        best = Some((mtime, name.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+async fn list_live_windows() -> Value {
+    let mut cmd = tokio::process::Command::new("hyprctl");
+    cmd.args(["clients", "-j"]);
+    if let Some(sig) = discover_hyprland_signature() {
+        cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+    }
+    match cmd.output().await {
+        Ok(out) if out.status.success() => match serde_json::from_slice::<Vec<Value>>(&out.stdout) {
+            Ok(clients) => {
+                let windows: Vec<Value> = clients
+                    .into_iter()
+                    .map(|c| {
+                        let at = c["at"].as_array();
+                        let sz = c["size"].as_array();
+                        json!({
+                            "class": c["class"].as_str().unwrap_or(""),
+                            "title": c["title"].as_str().unwrap_or(""),
+                            "pid": c["pid"].as_i64().unwrap_or(0),
+                            "workspace": c["workspace"]["id"].as_i64().unwrap_or(0),
+                            "x": at.and_then(|a| a.first()).and_then(|v| v.as_i64()).unwrap_or(0),
+                            "y": at.and_then(|a| a.get(1)).and_then(|v| v.as_i64()).unwrap_or(0),
+                            "width": sz.and_then(|a| a.first()).and_then(|v| v.as_i64()).unwrap_or(0),
+                            "height": sz.and_then(|a| a.get(1)).and_then(|v| v.as_i64()).unwrap_or(0),
+                        })
+                    })
+                    .collect();
+                text_result(&json!({ "coordinate_space": "logical", "windows": windows }))
+            }
+            Err(err) => error_result(&format!("failed to parse hyprctl clients: {err}")),
+        },
+        Ok(out) => error_result(&format!(
+            "hyprctl clients exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )),
+        Err(err) => error_result(&format!("list_windows failed: {err}")),
+    }
 }
 
 /// Run the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
@@ -446,7 +542,34 @@ mod tests {
             .handle_jsonrpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+
+        let clear = state
+            .handle_jsonrpc(&json!({
+                "jsonrpc":"2.0","id":20,"method":"tools/call",
+                "params": { "name": "overlay_draw", "arguments": { "command": { "kind": "clear" } } }
+            }))
+            .await
+            .unwrap();
+        assert!(clear["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"cleared\""));
+
+        let hex_rect = state
+            .handle_jsonrpc(&json!({
+                "jsonrpc":"2.0","id":21,"method":"tools/call",
+                "params": {
+                    "name": "overlay_draw",
+                    "arguments": { "command": { "kind": "rect", "x": 10, "y": 10, "w": 50, "h": 50, "color": "#ff3b30" } }
+                }
+            }))
+            .await
+            .unwrap();
+        assert!(hex_rect["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"drawn\""));
 
         let hold = state
             .handle_jsonrpc(&json!({
