@@ -6,7 +6,7 @@ If you're an agent asked to set up computer use on this machine:
 
 1. **Check support.** Run `hyprctl version | head -1`. hypr-computer is tested on Hyprland 0.57.2. If `hyprctl` is missing, stop and tell the user that other compositors aren't supported. Running over SSH, with a `tty` or empty `$XDG_SESSION_TYPE`, is fine.
 2. **Ask the user first.** Tell them what will be installed and wait for their OK: the prebuilt binaries in `~/.local/lib/hypr-computer`, a systemd user socket, and their agents' registrations. It uses no `sudo`. To show them the exact plan, run the command below with `--dry-run` first.
-3. **Install.** Replace `<client>` with the agent you're running in: `claude`, `codex`, `opencode`, `gemini` or `cursor`.
+3. **Install.** Replace `<client>` with the agent you're running in: `claude`, `codex`, `opencode`, `gemini`, `antigravity` or `cursor`.
    ```bash
    curl -fsSL malik-na.github.io/hypr-computer | bash -s -- --yes --clients=<client>
    ```

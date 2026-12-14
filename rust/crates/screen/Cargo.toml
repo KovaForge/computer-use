@@ -27,6 +27,7 @@ tokio = { workspace = true, features = ["process"] }
 tracing.workspace = true
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client"] }
+zbus = "6.5.0"
 
 [lints]
 workspace = true

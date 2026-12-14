@@ -6,7 +6,7 @@
 
 **Give your AI agent a screen of its own on Hyprland, so it can use apps and the web while you keep working.**
 
-hypr-computer is a local [MCP](https://modelcontextprotocol.io) server. It lets agents like Claude Code, Codex, Cursor, Gemini CLI and opencode see a screen, click, type and browse the web. That screen is theirs, not yours.
+hypr-computer is a local [MCP](https://modelcontextprotocol.io) server. It lets agents like Claude Code, Codex, Cursor, Gemini CLI, Antigravity and opencode see a screen, click, type and browse the web. That screen is theirs, not yours.
 
 ## Why use it
 

@@ -15,7 +15,7 @@
 #   --yes            don't ask for confirmation (for agents / unattended use)
 #   --dry-run        print what would happen, change nothing
 #   --no-system      accepted for older installers; this one changes no system package
-#   --clients=LIST   comma list of clients to register: claude,codex,opencode,gemini,cursor
+#   --clients=LIST   comma list of clients to register: claude,codex,opencode,gemini,antigravity,cursor
 #                    default: each of those whose config folder exists; "none" to skip.
 #                    A client already registered is always pointed at this install.
 #   --ref=TAG        install this release instead of the latest
@@ -37,7 +37,7 @@ BIN="$HOME/.local/bin"
 # Where v0.8 (Python) lived; the saved browser profiles live in it too.
 OLD="$HOME/.local/share/hypr-computer"
 BINARIES=(hypr-computer hypr-computer-daemon hypr-computer-shim hypr-computer-screen)
-ALL_CLIENTS=(claude codex opencode gemini cursor)
+ALL_CLIENTS=(claude codex opencode gemini antigravity cursor)
 YES=0 DRY=0 CLIENTS="auto" UPDATE=0 REF="" FROM="" UNINSTALL=0 INSTALLING=()
 for arg in "$@"; do
   # Options that only make sense for an install.
@@ -216,7 +216,7 @@ uninstall() {
   if [ -L "$link" ]; then
     case "$(readlink -m "$link")" in "$(readlink -m "$LIB")"/*) ours=1 ;; esac
   fi
-  for f in "$(client_file codex)" "$(client_file opencode)" "$(client_file gemini)" "$(client_file cursor)"; do
+  for f in "$(client_file codex)" "$(client_file opencode)" "$(client_file gemini)" "$(client_file antigravity)" "$(client_file cursor)"; do
     has_entry "$f" && files+=("$f")
   done
 
@@ -249,7 +249,7 @@ uninstall() {
   fi
   project_note
   if [ "${#files[@]}" -gt 0 ]; then
-    if [ -x "$LIB/hypr-computer" ] && out=$("$LIB/hypr-computer" register --remove codex opencode gemini cursor 2>&1); then
+    if [ -x "$LIB/hypr-computer" ] && out=$("$LIB/hypr-computer" register --remove codex opencode gemini antigravity cursor 2>&1); then
       [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/    /'
     else
       [ -z "${out:-}" ] || printf '%s\n' "$out" | sed 's/^/    /'
@@ -292,6 +292,7 @@ client_file() {
     codex) echo "${CODEX_HOME:-$HOME/.codex}/config.toml" ;;
     opencode) echo "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json" ;;
     gemini) echo "$HOME/.gemini/settings.json" ;;
+    antigravity) echo "$HOME/.gemini/config/mcp_config.json" ;;
     cursor) echo "$HOME/.cursor/mcp.json" ;;
   esac
 }
@@ -347,6 +348,7 @@ detect() {
   [ -d "${CODEX_HOME:-$HOME/.codex}" ] && found+=(codex)
   [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/opencode" ] && found+=(opencode)
   [ -d "$HOME/.gemini" ] && found+=(gemini)
+  { [ -d "$HOME/.gemini/antigravity-cli" ] || [ -f "$HOME/.gemini/config/mcp_config.json" ]; } && found+=(antigravity)
   [ -d "$HOME/.cursor" ] && found+=(cursor)
   (IFS=,; echo "${found[*]:-}")
 }
@@ -380,7 +382,7 @@ remember() {
   if [ -L "$BIN/hypr-computer" ]; then LINK="link:$(readlink "$BIN/hypr-computer")"
   elif [ -e "$BIN/hypr-computer" ]; then LINK=file; cp -p "$BIN/hypr-computer" "$TMP/before/command"; fi
   # The clients, as registering them changes them.
-  for c in codex opencode gemini cursor; do
+  for c in codex opencode gemini antigravity cursor; do
     f=$(client_file "$c")
     [ -f "$f" ] && cp -p "$f" "$TMP/before/client-$c"
   done
@@ -417,7 +419,7 @@ roll_back() {
   for d in "${MADE[@]}"; do rm -rf "$d" || warn "can't remove $d"; done
   restore_claude
   # A client file that is a link is put back where it leads, as register wrote it.
-  for c in codex opencode gemini cursor; do
+  for c in codex opencode gemini antigravity cursor; do
     f=$(client_file "$c")
     if [ -f "$TMP/before/client-$c" ]; then
       put_back "$TMP/before/client-$c" "$(readlink -f "$f" 2>/dev/null || echo "$f")"

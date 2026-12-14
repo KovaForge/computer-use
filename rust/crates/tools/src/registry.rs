@@ -16,8 +16,8 @@ use crate::args;
 use crate::recording::{self, Recording};
 use crate::settle::Settle;
 use crate::{
-    batch, click, drag, forget_workflow, key, launch_app, r#move, open_url, run_workflow,
-    save_workflow, screenshot, scroll, r#type,
+    batch, click, controls, drag, forget_workflow, key, launch_app, r#move, open_url,
+    press_control, read_screen, run_workflow, save_workflow, screenshot, scroll, r#type,
 };
 
 /// Every tool, one line each: `&screenshot::Screenshot,`. A tool's file is
@@ -35,6 +35,9 @@ const TOOLS: &[&dyn Tool] = &[
     &save_workflow::SaveWorkflow,
     &run_workflow::RunWorkflow,
     &forget_workflow::ForgetWorkflow,
+    &controls::Controls,
+    &read_screen::ReadScreen,
+    &press_control::PressControl,
     &batch::Batch,
 ];
 

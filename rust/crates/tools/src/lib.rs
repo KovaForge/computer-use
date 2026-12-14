@@ -17,12 +17,15 @@ mod workflow;
 // One line per tool (rustfmt keeps them sorted):
 mod batch;
 mod click;
+mod controls;
 mod drag;
 mod forget_workflow;
 mod key;
 mod launch_app;
 mod r#move;
 mod open_url;
+mod press_control;
+mod read_screen;
 mod run_workflow;
 mod save_workflow;
 mod screenshot;

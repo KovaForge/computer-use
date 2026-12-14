@@ -10,7 +10,8 @@ use std::time::SystemTime;
 
 use domain::limits::{Refusal, normalize_site};
 use ports::{
-    Action, AppCommand, BoxFuture, Launched, OpenedPage, Png, Screen, ScreenError, WebPage,
+    Action, AppCommand, BoxFuture, Control, ControlTarget, Launched, OpenedPage, Png,
+    PressedControl, Screen, ScreenError, WebPage,
 };
 
 use crate::limits::LimitsFile;
@@ -63,6 +64,27 @@ impl Screen for Landing {
 
     fn front_app(&self) -> BoxFuture<'_, Option<String>> {
         self.screen.front_app()
+    }
+
+    fn controls(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        self.screen.controls(find, role)
+    }
+
+    fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        self.screen.read_text()
+    }
+
+    fn press_control(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        self.screen.press_control(target, text, enter)
     }
 
     fn end_call(&self) -> BoxFuture<'_, Option<String>> {

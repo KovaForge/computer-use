@@ -13,8 +13,8 @@ use domain::SessionId;
 use domain::profiles::ProfileName;
 use domain::stop::{Effect, Event};
 use ports::{
-    Action, AppCommand, BoxFuture, InputGate, Launched, OpenedPage, Png, Screen, ScreenError,
-    ScreenProcess, WebPage,
+    Action, AppCommand, BoxFuture, Control, ControlTarget, InputGate, Launched, OpenedPage, Png,
+    PressedControl, Screen, ScreenError, ScreenProcess, WebPage,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -200,6 +200,45 @@ impl Screen for Pass {
 
     fn front_app(&self) -> BoxFuture<'_, Option<String>> {
         self.screen.front_app()
+    }
+
+    fn controls(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.controls(find, role).await
+        })
+    }
+
+    fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.read_text().await
+        })
+    }
+
+    fn press_control(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            self.unless_stopped(async move { screen.press_control(target, text, enter).await })
+                .await
+        })
     }
 
     fn end_call(&self) -> BoxFuture<'_, Option<String>> {
