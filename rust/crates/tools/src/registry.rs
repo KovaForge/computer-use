@@ -35,10 +35,10 @@ const TOOLS: &[&dyn Tool] = &[
     &save_workflow::SaveWorkflow,
     &run_workflow::RunWorkflow,
     &forget_workflow::ForgetWorkflow,
-    &batch::Batch,
     &controls::Controls,
     &read_screen::ReadScreen,
     &press_control::PressControl,
+    &batch::Batch,
 ];
 
 /// One MCP tool. Private to this crate: callers go through [`Registry::call`].
