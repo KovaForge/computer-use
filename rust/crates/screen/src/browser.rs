@@ -224,6 +224,7 @@ impl ScreenChild {
         let mut profile_arg = OsString::from("--user-data-dir=");
         profile_arg.push(&profile);
 
+        let _ = self.ensure_bus().await;
         let mut command = self.app_command(&program, &[])?;
         command.env("HOME", &home);
         for name in USERS_DIRS {

@@ -48,7 +48,7 @@ const PROXY_VARS: &[&str] = &[
 /// The variables that would let programs go around it.
 const NO_PROXY_VARS: &[&str] = &["no_proxy", "NO_PROXY"];
 /// What would lead an app to the user's desktop instead of this screen.
-const USERS_SESSION: &[&str] = &[
+pub(crate) const USERS_SESSION: &[&str] = &[
     "DISPLAY",
     "WAYLAND_SOCKET",
     "DBUS_SESSION_BUS_ADDRESS",
@@ -57,7 +57,7 @@ const USERS_SESSION: &[&str] = &[
 /// The screen is Wayland only, with no X server: these tell toolkits that
 /// pick their backend from the session (Electron, GTK, Qt, SDL) to use it,
 /// whatever the daemon's own session says.
-const WAYLAND_VARS: &[(&str, &str)] = &[
+pub(crate) const WAYLAND_VARS: &[(&str, &str)] = &[
     ("XDG_SESSION_TYPE", "wayland"),
     ("GDK_BACKEND", "wayland"),
     ("QT_QPA_PLATFORM", "wayland"),
@@ -66,9 +66,18 @@ const WAYLAND_VARS: &[(&str, &str)] = &[
     ("ELECTRON_OZONE_PLATFORM_HINT", "wayland"),
     ("MOZ_ENABLE_WAYLAND", "1"),
 ];
+/// Enables AT-SPI accessibility bridges for Qt, GTK and other toolkits on the
+/// screen's private accessibility bus.
+const A11Y_VARS: &[(&str, &str)] = &[
+    ("QT_ACCESSIBILITY", "1"),
+    ("GTK_A11Y", "atspi"),
+    ("NO_AT_BRIDGE", "0"),
+    ("ACCESSIBILITY_ENABLED", "1"),
+];
 
 impl ScreenChild {
     pub(crate) async fn start_app(&self, app: AppCommand) -> Result<Launched, ScreenError> {
+        let _ = self.ensure_bus().await;
         let command = self.app_command(&app.program, &app.args)?;
         self.run_app(command, &name_of(&app.program)).await
     }
@@ -99,7 +108,7 @@ impl ScreenChild {
         for name in USERS_SESSION.iter().chain(NO_PROXY_VARS) {
             command.env_remove(name);
         }
-        for (name, value) in WAYLAND_VARS {
+        for (name, value) in WAYLAND_VARS.iter().chain(A11Y_VARS) {
             command.env(name, value);
         }
         // Programs that honour these go through the user's site limits;

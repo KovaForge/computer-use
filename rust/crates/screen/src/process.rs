@@ -12,19 +12,21 @@ use std::time::Duration;
 
 use domain::SessionId;
 use ports::{
-    Action, AppCommand, BoxFuture, InputGate, Launched, OpenedPage, Png, Screen, ScreenError,
-    ScreenProcess, Screens, UserInput, ViewNotice, WebPage,
+    Action, AppCommand, BoxFuture, Control, ControlTarget, InputGate, Launched, OpenedPage, Png,
+    PressedControl, Screen, ScreenError, ScreenProcess, Screens, UserInput, ViewNotice, WebPage,
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OnceCell, watch};
 use tokio::time::timeout;
 use tracing::warn;
 
 use crate::SIZE;
+use crate::a11y::A11yCache;
 use crate::apps::Apps;
 use crate::browser::Browser;
+use crate::bus::ScreenBus;
 use crate::protocol::{READY, Reply, Request, Status, USER_SOCKET};
 use crate::settle::parts;
 use crate::user::UserLink;
@@ -127,6 +129,8 @@ impl Screens for ScreenProcesses {
             user: OnceLock::new(),
             apps: Apps::default(),
             proxy: self.proxy,
+            bus: OnceCell::new(),
+            a11y: std::sync::Mutex::new(A11yCache::default()),
         }))
     }
 }
@@ -167,6 +171,10 @@ pub(crate) struct ScreenChild {
     pub(crate) apps: Apps,
     /// The daemon's filtering proxy, which the browser goes through.
     pub(crate) proxy: SocketAddr,
+    /// Private per-screen session bus (FileChooser portal) and AT-SPI bus.
+    pub(crate) bus: OnceCell<ScreenBus>,
+    /// Latest accessibility controls scan, for `press_control(id=...)`.
+    pub(crate) a11y: std::sync::Mutex<A11yCache>,
 }
 
 pub(crate) struct Pipe {
@@ -283,7 +291,7 @@ impl ScreenChild {
     /// Does `action` and waits for the app's response, as [`Self::act_then_settle`];
     /// then, if the browser was in front and the input sent one of its tabs
     /// to a new page, waits until that page has loaded (see `navigation`).
-    async fn act_and_settle(
+    pub(crate) async fn act_and_settle(
         &self,
         action: Action,
         gate: &dyn InputGate,
@@ -423,6 +431,27 @@ impl Screen for ScreenChild {
 
     fn front_app(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async move { self.apps.of(self.status().await.ok()?.front?) })
+    }
+
+    fn controls(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        Box::pin(self.list_controls(find, role))
+    }
+
+    fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        Box::pin(self.read_screen_text())
+    }
+
+    fn press_control(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(self.press_a11y_control(target, text, enter))
     }
 }
 

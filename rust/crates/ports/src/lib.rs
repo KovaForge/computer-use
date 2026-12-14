@@ -149,6 +149,41 @@ pub struct OpenedPage {
     pub loaded: bool,
 }
 
+/// One interactive control on the agent's screen, from its accessibility tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Control {
+    /// 1-based id from the latest `controls` listing.
+    pub id: u32,
+    /// Accessibility role name (e.g. `button`, `text`, `link`, `menu item`).
+    pub role: String,
+    /// Accessible name / label.
+    pub name: String,
+    /// Current text value for text/editable controls, never populated for secrets.
+    pub value: Option<String>,
+    /// Center point on screen in logical pixels, if the control reports bounds.
+    pub center: Option<Point>,
+    /// Notable states (e.g. `focused`, `checked`, `disabled`, `editable`).
+    pub states: Vec<String>,
+    /// Whether the control appears to be a password or secret input.
+    pub secret: bool,
+}
+
+/// How to target an accessibility control for [`Screen::press_control`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlTarget {
+    /// 1-based id from the last `controls` listing.
+    Id(u32),
+    /// Case-insensitive name (exact match preferred, then substring).
+    Name(String),
+}
+
+/// What happened after pressing or filling an accessibility control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PressedControl {
+    /// Short human-readable description for the agent.
+    pub summary: String,
+}
+
 /// An agent's screen, as its tools see it.
 pub trait Screen: Send + Sync {
     /// The whole screen, as it is now.
@@ -178,6 +213,35 @@ pub trait Screen: Send + Sync {
     /// whose process is gone.
     fn front_app(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
+    }
+    /// Lists interactive accessibility controls of the front window on this
+    /// screen; `Ok(None)` when the front app exposes no accessibility tree.
+    fn controls(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        let _ = (find, role);
+        Box::pin(async { Ok(None) })
+    }
+    /// Reads visible text of the front window via accessibility; `Ok(None)`
+    /// when the front app exposes no accessibility tree.
+    fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Presses or fills an accessibility control of the front window.
+    fn press_control(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        let _ = (target, text, enter);
+        Box::pin(async {
+            Err(ScreenError(
+                "this screen has no accessibility tree".to_owned(),
+            ))
+        })
     }
     /// The guard is done with this screen for the tool call it was given
     /// for: `Some(why)` if the call was stopped on the way, and the agent

@@ -28,8 +28,9 @@ const MANUAL: &str = "add the snippet from docs/clients.md \
 
 pub const USAGE: &str = "  register [--registered|--remove] CLIENT...
                    start this install's shim as the hypr-computer server of these
-                   clients: codex, opencode, gemini, cursor (with --registered,
-                   only of those that have one; with --remove, take it out)";
+                   clients: codex, opencode, gemini, antigravity, cursor (with
+                   --registered, only of those that have one; with --remove,
+                   take it out)";
 
 /// The clients whose files this edits.
 #[derive(Clone, Copy)]
@@ -37,6 +38,7 @@ enum Client {
     Codex,
     Opencode,
     Gemini,
+    Antigravity,
     Cursor,
 }
 
@@ -61,6 +63,7 @@ pub fn run(args: &[String]) -> Option<ExitCode> {
             "codex" => Some(Client::Codex),
             "opencode" => Some(Client::Opencode),
             "gemini" => Some(Client::Gemini),
+            "antigravity" => Some(Client::Antigravity),
             "cursor" => Some(Client::Cursor),
             _ => None,
         })
@@ -135,6 +138,9 @@ fn config_file(client: Client) -> Result<PathBuf, String> {
             .ok_or_else(nowhere)?
             .join("opencode/opencode.json"),
         Client::Gemini => home().ok_or_else(nowhere)?.join(".gemini/settings.json"),
+        Client::Antigravity => home()
+            .ok_or_else(nowhere)?
+            .join(".gemini/config/mcp_config.json"),
         Client::Cursor => home().ok_or_else(nowhere)?.join(".cursor/mcp.json"),
     })
 }
@@ -180,7 +186,7 @@ fn unregister(client: Client) -> Result<Option<String>, String> {
             },
             &removed,
         ),
-        Client::Gemini | Client::Cursor => json_file(
+        Client::Gemini | Client::Antigravity | Client::Cursor => json_file(
             &file,
             |doc| {
                 if let Some(servers) = doc.get_mut("mcpServers").and_then(Value::as_object_mut) {
@@ -209,7 +215,7 @@ fn has_server(client: Client, text: &str) -> bool {
             });
         }
         Client::Opencode => &[&["mcp", NAME], &["mcp", "servers", NAME]],
-        Client::Gemini | Client::Cursor => &[&["mcpServers", NAME]],
+        Client::Gemini | Client::Antigravity | Client::Cursor => &[&["mcpServers", NAME]],
     };
     serde_json::from_str::<Value>(text).map_or(true, |doc| {
         paths
@@ -260,7 +266,7 @@ fn edit(client: Client, file: &Path, shim: &str) -> Result<String, String> {
                 &format!("registered {NAME}"),
             )
         }
-        Client::Gemini => json_file(
+        Client::Gemini | Client::Antigravity => json_file(
             file,
             |doc| server(doc, shim, None),
             &format!("registered {NAME}"),

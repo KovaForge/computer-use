@@ -24,6 +24,9 @@ const INSTRUCTIONS: &str = "\
 Controls a screen of your own, with its own apps and browser. Every turn is slow, so use as few \
 calls as possible:
 - Coordinates are pixels in the latest screenshot.
+- For native apps and web pages that expose an accessibility tree, `controls`, `read_screen` and \
+`press_control` let you inspect text and press or fill controls by id or name without guessing \
+pixels.
 - Pass `screenshot: true` on an action (click, type, key, scroll, ...) instead of calling \
 screenshot afterwards. `open_url` and `batch` end with one unless you pass `screenshot: false`.
 - When you know the next few actions (click a field, type, press Return), send them in one \

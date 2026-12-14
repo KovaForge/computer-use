@@ -1,6 +1,6 @@
 # Connecting your agent
 
-The [installer](../README.md#install) registers hypr-computer with Claude Code, Codex, opencode, Gemini CLI and Cursor for you, so most people don't need this page. Use it for any other client, or to set one up by hand.
+The [installer](../README.md#install) registers hypr-computer with Claude Code, Codex, opencode, Gemini CLI, Antigravity and Cursor for you, so most people don't need this page. Use it for any other client, or to set one up by hand.
 
 ## Requirements
 
@@ -22,6 +22,7 @@ whether it can see the screen.
 | --- | --- | --- |
 | Claude Code | Yes | [Claude Code MCP docs](https://code.claude.com/docs/en/mcp) |
 | Gemini CLI | Yes | [Gemini CLI MCP docs](https://geminicli.com/docs/tools/mcp-server/) |
+| Antigravity | Yes | `~/.gemini/config/mcp_config.json` |
 | Cursor | Yes | [Cursor MCP docs](https://cursor.com/docs/context/mcp) |
 | Codex CLI | Not documented | [Codex MCP docs](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) |
 | VS Code (Copilot) | Not documented | [VS Code MCP docs](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) |
@@ -66,6 +67,20 @@ command = "/home/USER/.local/lib/hypr-computer/hypr-computer-shim"
 ### Gemini CLI
 
 In `~/.gemini/settings.json`, merged into any existing `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "hypr-computer": {
+      "command": "/home/USER/.local/lib/hypr-computer/hypr-computer-shim"
+    }
+  }
+}
+```
+
+### Antigravity
+
+In `~/.gemini/config/mcp_config.json`, merged into any existing `mcpServers`:
 
 ```json
 {

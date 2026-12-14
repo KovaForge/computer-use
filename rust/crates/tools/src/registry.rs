@@ -16,14 +16,17 @@ use crate::args;
 use crate::recording::{self, Recording};
 use crate::settle::Settle;
 use crate::{
-    batch, click, drag, forget_workflow, key, launch_app, r#move, open_url, run_workflow,
-    save_workflow, screenshot, scroll, r#type,
+    batch, click, controls, drag, forget_workflow, key, launch_app, r#move, open_url,
+    press_control, read_screen, run_workflow, save_workflow, screenshot, scroll, r#type,
 };
 
 /// Every tool, one line each: `&screenshot::Screenshot,`. A tool's file is
 /// `src/<name>.rs` and its `mod` line is in `lib.rs`.
 const TOOLS: &[&dyn Tool] = &[
     &screenshot::Screenshot,
+    &controls::Controls,
+    &read_screen::ReadScreen,
+    &press_control::PressControl,
     &launch_app::LaunchApp,
     &click::Click,
     &r#move::Move,

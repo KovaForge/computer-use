@@ -1219,6 +1219,7 @@ dependencies = [
  "tracing",
  "wayland-client",
  "wayland-protocols",
+ "zbus",
 ]
 
 [[package]]
