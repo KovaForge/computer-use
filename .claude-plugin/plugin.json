@@ -1,7 +1,7 @@
 {
   "name": "hypr-computer",
   "displayName": "Hypr Computer",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Private, lightweight computer use for Hyprland: screenshots, clicks, typing, batching and window tools through a local MCP server. No telemetry, no root.",
   "author": {
     "name": "Naeem Malik"
