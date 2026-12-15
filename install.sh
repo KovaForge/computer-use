@@ -21,6 +21,7 @@
 #   --ref=TAG        install this release instead of the latest
 #   --update         update an existing install (what `hypr-computer update` runs):
 #                    implies --yes and --clients=none
+#   --restart        stop a running daemon after an update even if agent sessions are connected
 #   --uninstall      remove the install and every agent's hypr-computer server
 #                    (what `hypr-computer uninstall` runs; takes only --yes and
 #                    --dry-run). Saved browser profiles, settings and logs stay.
@@ -38,10 +39,10 @@ BIN="$HOME/.local/bin"
 OLD="$HOME/.local/share/hypr-computer"
 BINARIES=(hypr-computer hypr-computer-daemon hypr-computer-shim hypr-computer-screen)
 ALL_CLIENTS=(claude codex opencode gemini antigravity cursor)
-YES=0 DRY=0 CLIENTS="auto" UPDATE=0 REF="" FROM="" UNINSTALL=0 INSTALLING=()
+YES=0 DRY=0 CLIENTS="auto" UPDATE=0 RESTART=0 REF="" FROM="" UNINSTALL=0 INSTALLING=()
 for arg in "$@"; do
   # Options that only make sense for an install.
-  case "$arg" in --clients=*|--update|--ref=*|--dir=*|--from=*) INSTALLING+=("$arg") ;; esac
+  case "$arg" in --clients=*|--update|--restart|--ref=*|--dir=*|--from=*) INSTALLING+=("$arg") ;; esac
   case "$arg" in
     --uninstall) UNINSTALL=1 ;;
     --yes|-y) YES=1 ;;
@@ -49,6 +50,7 @@ for arg in "$@"; do
     --no-system) ;;
     --clients=*) CLIENTS="${arg#*=}" ;;
     --update) UPDATE=1 YES=1 ;;
+    --restart) RESTART=1 ;;
     --ref=*) REF="${arg#*=}" ;;
     # From v0.8's installer handing over: its folder, and what it replaced
     # there (the commit it had checked out, or prev-dir: it is in <dir>.prev).
@@ -129,6 +131,10 @@ info "$("$TMP/new/hypr-computer" version 2>/dev/null || echo "an unknown version
 
 if [ "$UPDATE" = 1 ] && [ "$PYTHON" = 0 ] && same_files "$TMP/new"; then
   info "already up to date ($("$LIB/hypr-computer" version 2>/dev/null))"
+  if [ "$RESTART" = 1 ] && systemctl --user is-active --quiet hypr-computer.service >/dev/null 2>&1; then
+    DAEMON_RUNNING=1
+    refresh_daemon
+  fi
   exit 0
 fi
 
@@ -189,6 +195,7 @@ fi
 # here on it stays, even if removing the Python version is cut short.
 TXN=committed
 [ "$PYTHON" = 1 ] && remove_python
+refresh_daemon
 
 step "Done"
 info "hypr-computer $("$LIB/hypr-computer" version) in $LIB. Update any time with: hypr-computer update"
@@ -388,6 +395,7 @@ remember() {
   done
   read_claude
   ENABLED=0; systemctl --user is-enabled --quiet hypr-computer.socket 2>/dev/null && ENABLED=1
+  DAEMON_RUNNING=0; systemctl --user is-active --quiet hypr-computer.service >/dev/null 2>&1 && DAEMON_RUNNING=1
   RUNTIME=0; [ -e "$XDG_RUNTIME_DIR/hypr-computer" ] && RUNTIME=1
   [ "$PYTHON" = 1 ] && REMEMBERED=update
   TXN=open
@@ -528,6 +536,36 @@ install_units() {
     die "can't enable hypr-computer.socket through your systemd user manager (systemctl --user)"
   fi
   info "hypr-computer.socket listens; the daemon starts on the first agent connection"
+}
+
+# Stops a daemon left running from the previous version so the next agent
+# connection socket-activates the new one. If agent sessions are currently
+# connected and --restart wasn't given, leaves them alone and says so (the
+# daemon also exits on its own once those sessions end).
+refresh_daemon() {
+  [ "${DAEMON_RUNNING:-0}" = 1 ] || return 0
+  local st="" rc=0 stop_it=0
+  if [ "$RESTART" = 1 ]; then
+    stop_it=1
+  else
+    st=$("$LIB/hypr-computer" status 2>/dev/null) || rc=$?
+    if [ "$rc" = 0 ] && printf '%s\n' "$st" | grep -Fqx "No agent is working."; then
+      stop_it=1
+    elif [ "$rc" = 0 ] && [ -n "$st" ]; then
+      warn "The previous daemon is still running with active agent sessions:"
+      printf '%s\n' "$st" | sed 's/^/      /'
+      warn "New agents will use the new version once those sessions end, or run: systemctl --user stop hypr-computer.service"
+    else
+      warn "The previous daemon is still running (could not check active sessions); run: systemctl --user stop hypr-computer.service"
+    fi
+  fi
+  if [ "$stop_it" = 1 ]; then
+    if systemctl --user stop hypr-computer.service >/dev/null 2>&1; then
+      info "Stopped the previous daemon; the next agent connection starts the new version."
+    else
+      warn "Could not stop the previous daemon; run: systemctl --user stop hypr-computer.service"
+    fi
+  fi
 }
 
 # A mise "lazy" shim on PATH downloads the whole agent the moment it runs, so
