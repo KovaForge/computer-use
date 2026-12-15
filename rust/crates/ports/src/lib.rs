@@ -19,8 +19,8 @@ use domain::workflows::WorkflowName;
 /// A boxed future, so async methods can sit behind `dyn` traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Tells the time. Session lengths and, later, timeouts read the time only
-/// through this, so tests can control it.
+/// Tells the time. Session lengths and timeouts read the time only through
+/// this, so tests can control it.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
 }
@@ -29,17 +29,26 @@ pub trait Clock: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Png(pub Vec<u8>);
 
-/// Why a screen couldn't do what was asked, in words for a log or an agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScreenError(pub String);
+macro_rules! string_error {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $name(pub String);
 
-impl fmt::Display for ScreenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl std::error::Error for $name {}
+    };
 }
 
-impl std::error::Error for ScreenError {}
+string_error!(
+    /// Why a screen couldn't do what was asked, in words for a log or an agent.
+    ScreenError
+);
 
 /// A program to start on a screen, and its arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,8 +128,10 @@ pub enum Action {
     /// Moves the pointer to `at`, then turns the wheel `down` notches down
     /// and `right` notches right; negative is up or left.
     Scroll { at: Point, down: i32, right: i32 },
-    /// Presses the left button at `from`, moves to `to` and releases it.
-    Drag { from: Point, to: Point },
+    /// Presses the left button at the first point, moves through every
+    /// remaining point in order, and releases at the last. Always has at
+    /// least two points.
+    Drag(Vec<Point>),
 }
 
 /// A web page for the screen's browser to open.
@@ -184,6 +195,14 @@ pub struct PressedControl {
     pub summary: String,
 }
 
+/// A square 8-bit RGBA crop read directly from a screen's framebuffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CropPatch {
+    pub left: u32,
+    pub top: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// An agent's screen, as its tools see it.
 pub trait Screen: Send + Sync {
     /// The whole screen, as it is now.
@@ -192,6 +211,24 @@ pub trait Screen: Send + Sync {
     /// else drives, and returns once the app has drawn what it did in
     /// response, so the next screenshot shows it.
     fn act(&self, action: Action) -> BoxFuture<'_, Result<(), ScreenError>>;
+    /// Like [`Screen::act`], but returns once the app has read the input
+    /// without waiting for the screen to finish settling: used for
+    /// intermediate steps of a `batch` before the final settle.
+    fn act_fast(&self, action: Action) -> BoxFuture<'_, Result<(), ScreenError>> {
+        self.act(action)
+    }
+    /// Reads a `side`×`side` 8-bit RGBA patch centred on `(x, y)` (clamped
+    /// inside the screen), returning `((left, top), rgba)`; `Ok(None)` falls
+    /// back to cropping a full [`Screen::screenshot`].
+    fn reference_crop(
+        &self,
+        x: u32,
+        y: u32,
+        side: u32,
+    ) -> BoxFuture<'_, Result<Option<CropPatch>, ScreenError>> {
+        let _ = (x, y, side);
+        Box::pin(async { Ok(None) })
+    }
     /// Starts an app on this screen and on no other, and waits a while for
     /// its window. The app ends with the screen, and so does all it starts.
     fn launch(&self, app: AppCommand) -> BoxFuture<'_, Result<Launched, ScreenError>>;
@@ -327,6 +364,14 @@ pub trait ScreenProcess: Screen {
         action: Action,
         gate: &'a dyn InputGate,
     ) -> BoxFuture<'a, Result<(), ScreenError>>;
+    /// `Screen::act_fast`, asking `gate` before each input.
+    fn act_fast_gated<'a>(
+        &'a self,
+        action: Action,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<(), ScreenError>> {
+        self.act_gated(action, gate)
+    }
     /// `Screen::open_page`, which opens nothing once `gate` says the call was
     /// stopped, even if the browser is still starting then.
     fn open_page_gated(
@@ -340,17 +385,10 @@ pub trait ScreenProcess: Screen {
     fn teardown(&self) -> BoxFuture<'_, ()>;
 }
 
-/// Why the user's desktop couldn't do what was asked, in words for the user.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DesktopError(pub String);
-
-impl fmt::Display for DesktopError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for DesktopError {}
+string_error!(
+    /// Why the user's desktop couldn't do what was asked, in words for the user.
+    DesktopError
+);
 
 /// The user's desktop, as the live views need it: the one place that knows
 /// which desktop it is. Hyprland first; other desktops implement this later.
@@ -418,17 +456,10 @@ pub trait Notifications: Send + Sync {
     fn heard(&self) -> BoxFuture<'_, Heard>;
 }
 
-/// Why the workflow store failed, in words for the agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkflowStoreError(pub String);
-
-impl fmt::Display for WorkflowStoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for WorkflowStoreError {}
+string_error!(
+    /// Why the workflow store failed, in words for the agent.
+    WorkflowStoreError
+);
 
 /// The saved workflows: each a folder of files, by name.
 pub trait Workflows: Send + Sync {

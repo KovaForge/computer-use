@@ -48,6 +48,10 @@ pub struct State {
     pub views_opened: u64,
     /// The user taking the screen over from the view.
     pub user: User,
+    /// Cached encoded PNG for the latest rendered `self.frame`, plus reusable
+    /// scratch buffers so screenshots avoid repeated multi-MB allocations.
+    pub last_png: Option<(u64, Vec<u8>)>,
+    pub rgb_scratch: Vec<u8>,
 
     pub space: Space<Window>,
     pub output: Output,
@@ -150,6 +154,8 @@ impl State {
             view: None,
             views_opened: 0,
             user: User::default(),
+            last_png: None,
+            rgb_scratch: Vec::new(),
             space,
             output,
             windows: Vec::new(),

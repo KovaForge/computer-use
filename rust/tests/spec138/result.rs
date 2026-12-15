@@ -11,7 +11,15 @@ use serde_json::{Value, json};
 pub const MAX_STEPS: usize = 50;
 
 /// The tools a step can be, as its `action`.
-pub const ACTIONS: [&str; 6] = ["click", "move", "type", "key", "scroll", "drag"];
+pub const ACTIONS: [&str; 7] = [
+    "click",
+    "move",
+    "type",
+    "key",
+    "scroll",
+    "drag",
+    "press_control",
+];
 
 /// A batch's arguments: these steps, and `screenshot: false`, so the reply
 /// has just what the steps said (a batch's `screenshot` is on by default,

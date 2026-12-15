@@ -88,7 +88,17 @@ pub enum Request {
     /// sent apart so the app can start a drag in between. Answered with
     /// [`Reply::Done`].
     Press(Point),
+    /// A chunk of pointer motion waypoints during a drag, sent in one request
+    /// and answered with [`Reply::Done`].
+    Moves(Vec<Point>),
     Release(Point),
+    /// A `side`×`side` 8-bit RGBA crop at `(left, top)`, answered with
+    /// [`Reply::Raw`].
+    Crop {
+        left: u32,
+        top: u32,
+        side: u32,
+    },
     /// The apps' windows, oldest first (one an app brought back to the front
     /// counts as new), as a JSON array of
     /// `{"app_id": .., "title": ..}`.
@@ -112,11 +122,25 @@ impl Request {
             Request::Act(Action::Scroll { at, down, right }) => {
                 format!("scroll {} {} {down} {right}\n", at.x, at.y)
             }
-            Request::Act(Action::Drag { from, to }) => {
-                format!("drag {} {} {} {}\n", from.x, from.y, to.x, to.y)
+            Request::Act(Action::Drag(points)) => {
+                let mut line = String::from("drag");
+                for p in points {
+                    line.push_str(&format!(" {} {}", p.x, p.y));
+                }
+                line.push('\n');
+                line
             }
             Request::Press(at) => format!("press {} {}\n", at.x, at.y),
+            Request::Moves(points) => {
+                let mut line = String::from("moves");
+                for p in points {
+                    line.push_str(&format!(" {} {}", p.x, p.y));
+                }
+                line.push('\n');
+                line
+            }
             Request::Release(at) => format!("release {} {}\n", at.x, at.y),
+            Request::Crop { left, top, side } => format!("crop {left} {top} {side}\n"),
             Request::Windows => "windows\n".to_owned(),
             Request::View(title) => format!("view {}\n", escape(title)),
         }
@@ -154,16 +178,26 @@ impl Request {
                 let [x, y] = words(rest)?;
                 Some(Request::Press(point(x, y)?))
             }
+            ("moves", _) => {
+                let pts = parse_points(rest, 1)?;
+                Some(Request::Moves(pts))
+            }
             ("release", _) => {
                 let [x, y] = words(rest)?;
                 Some(Request::Release(point(x, y)?))
             }
+            ("crop", _) => {
+                let [left, top, side] = words(rest)?;
+                let side: u32 = side.parse().ok()?;
+                (side > 0).then_some(Request::Crop {
+                    left: left.parse().ok()?,
+                    top: top.parse().ok()?,
+                    side,
+                })
+            }
             ("drag", _) => {
-                let [x1, y1, x2, y2] = words(rest)?;
-                Some(Request::Act(Action::Drag {
-                    from: point(x1, y1)?,
-                    to: point(x2, y2)?,
-                }))
+                let pts = parse_points(rest, 2)?;
+                Some(Request::Act(Action::Drag(pts)))
             }
             ("windows", "") => Some(Request::Windows),
             ("view", _) => unescape(rest).map(Request::View),
@@ -196,9 +230,14 @@ fn unescape(line: &str) -> Option<String> {
     Some(text)
 }
 
-/// Exactly `N` words.
+/// Exactly `N` words, without heap allocation.
 fn words<const N: usize>(text: &str) -> Option<[&str; N]> {
-    text.split(' ').collect::<Vec<_>>().try_into().ok()
+    let mut parts = text.split(' ');
+    let mut out = [""; N];
+    for slot in &mut out {
+        *slot = parts.next()?;
+    }
+    parts.next().is_none().then_some(out)
 }
 
 fn point(x: &str, y: &str) -> Option<Point> {
@@ -206,6 +245,25 @@ fn point(x: &str, y: &str) -> Option<Point> {
         x: x.parse().ok()?,
         y: y.parse().ok()?,
     })
+}
+
+/// Maximum coordinate pairs accepted in one `moves` or `drag` protocol line.
+const MAX_PROTO_POINTS: usize = 1024;
+
+fn parse_points(rest: &str, min: usize) -> Option<Vec<Point>> {
+    if rest.is_empty() {
+        return None;
+    }
+    let mut parts = rest.split(' ');
+    let mut pts = Vec::new();
+    while let Some(x) = parts.next() {
+        if pts.len() >= MAX_PROTO_POINTS {
+            return None;
+        }
+        let y = parts.next()?;
+        pts.push(point(x, y)?);
+    }
+    (pts.len() >= min).then_some(pts)
 }
 
 /// What has happened on a screen so far.
@@ -261,6 +319,8 @@ impl Renderer {
 pub enum Reply {
     /// A PNG of this many bytes follows.
     Png(usize),
+    /// Raw RGBA bytes of this length follow.
+    Raw(usize),
     Status(Status),
     /// The action is done: the app has the input. The number is
     /// [`Status::commits`] at that moment, to tell when the app has drawn its
@@ -276,6 +336,7 @@ impl Reply {
     pub fn line(&self) -> String {
         match self {
             Reply::Png(len) => format!("png {len}\n"),
+            Reply::Raw(len) => format!("raw {len}\n"),
             Reply::Status(Status {
                 windows,
                 commits,
@@ -303,6 +364,7 @@ impl Reply {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         match word {
             "png" => rest.parse().ok().map(Reply::Png),
+            "raw" => rest.parse().ok().map(Reply::Raw),
             "status" => {
                 let [
                     windows,

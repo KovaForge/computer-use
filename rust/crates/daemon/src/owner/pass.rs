@@ -15,8 +15,8 @@ use domain::limits::{Refusal as LimitRefusal, normalize_site};
 use domain::profiles::ProfileName;
 use domain::stop::{Effect, Event};
 use ports::{
-    Action, AppCommand, BoxFuture, Control, ControlTarget, InputGate, Launched, OpenedPage, Png,
-    PressedControl, Screen, ScreenError, ScreenProcess, WebPage,
+    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, InputGate, Launched,
+    OpenedPage, Png, PressedControl, Screen, ScreenError, ScreenProcess, WebPage,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -168,6 +168,31 @@ impl Screen for Pass {
             let acted = self.screen.act_gated(action, self).await;
             self.abort().await;
             acted
+        })
+    }
+
+    fn act_fast(&self, action: Action) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            let acted = self.screen.act_fast_gated(action, self).await;
+            self.abort().await;
+            acted
+        })
+    }
+
+    fn reference_crop(
+        &self,
+        x: u32,
+        y: u32,
+        side: u32,
+    ) -> BoxFuture<'_, Result<Option<CropPatch>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.reference_crop(x, y, side).await
         })
     }
 

@@ -23,18 +23,27 @@ const STILL: Duration = Duration::from_millis(50);
 const REACT: Duration = Duration::from_millis(200);
 /// The longest wait once it has read it, for a screen that never keeps still.
 const DRAW_LIMIT: Duration = Duration::from_secs(1);
+/// Initial fast poll while waiting for a responsive app to read input.
+const POLL_FAST: Duration = Duration::from_millis(1);
+/// How long to use [`POLL_FAST`] before backing off to [`POLL`].
+const FAST_WINDOW: Duration = Duration::from_millis(15);
 /// How often to look meanwhile.
 const POLL: Duration = Duration::from_millis(5);
 /// How many characters of text go to the app at a time: with Shift, about
 /// 15 kB of key events, which any app's connection holds.
 const TYPE_PART: usize = 100;
-/// How many moves a drag makes on its way.
-const DRAG_STEPS: u32 = 10;
+/// Maximum interpolated moves per segment of a drag.
+const MAX_SEG_STEPS: u32 = 10;
+/// Approximate pixel spacing between interpolated points along a drag segment.
+const DRAG_PIXEL_STEP: u32 = 20;
+/// How many drag motion points go in one compositor request before waiting
+/// for the app to read them (small enough that mid-drag stops still halt early).
+const MOVE_CHUNK: usize = 3;
 
 /// `action` as the requests it goes to the screen in, each sent once the app
-/// has read the one before. A drag goes as a press, moves and a release, so
-/// an app can start a drag while the button is down; both its ends are
-/// checked before anything is pressed.
+/// has read the one before. A drag goes as a press, chunked moves and a
+/// release, so an app can start a drag while the button is down; every
+/// waypoint is checked before anything is pressed.
 pub(crate) fn parts(action: Action) -> Result<Vec<Request>, ScreenError> {
     Ok(match action {
         Action::Type(text) if text.chars().count() > TYPE_PART => text
@@ -43,25 +52,47 @@ pub(crate) fn parts(action: Action) -> Result<Vec<Request>, ScreenError> {
             .chunks(TYPE_PART)
             .map(|part| Request::Act(Action::Type(part.iter().collect())))
             .collect(),
-        Action::Drag { from, to } => {
-            if let Some(why) = off_screen(from).or_else(|| off_screen(to)) {
-                return Err(ScreenError(why));
+        Action::Drag(points) => {
+            if points.len() < 2 {
+                return Err(ScreenError("a drag needs at least two points".to_owned()));
             }
-            let along = |a: u32, b: u32, step: u32| {
+            for &p in &points {
+                if let Some(why) = off_screen(p) {
+                    return Err(ScreenError(why));
+                }
+            }
+            let along = |a: u32, b: u32, step: u32, total: u32| {
                 let (a, b) = (i64::from(a), i64::from(b));
-                (a + (b - a) * i64::from(step) / i64::from(DRAG_STEPS)) as u32
+                (a + (b - a) * i64::from(step) / i64::from(total)) as u32
             };
-            let moves = (1..=DRAG_STEPS).map(|step| {
-                Request::Act(Action::Move(Point {
-                    x: along(from.x, to.x, step),
-                    y: along(from.y, to.y, step),
-                }))
-            });
-            [Request::Press(from)]
-                .into_iter()
-                .chain(moves)
-                .chain([Request::Release(to)])
-                .collect()
+            let mut moves = Vec::new();
+            for pair in points.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let dist = a.x.abs_diff(b.x).max(a.y.abs_diff(b.y));
+                if dist == 0 {
+                    continue;
+                }
+                let steps = dist.div_ceil(DRAG_PIXEL_STEP).clamp(1, MAX_SEG_STEPS);
+                for step in 1..=steps {
+                    moves.push(Point {
+                        x: along(a.x, b.x, step, steps),
+                        y: along(a.y, b.y, step, steps),
+                    });
+                }
+            }
+            let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+                return Err(ScreenError("a drag needs at least two points".to_owned()));
+            };
+            if moves.is_empty() {
+                moves.push(last);
+            }
+            let mut out = Vec::with_capacity(2 + moves.len().div_ceil(MOVE_CHUNK));
+            out.push(Request::Press(first));
+            for chunk in moves.chunks(MOVE_CHUNK) {
+                out.push(Request::Moves(chunk.to_vec()));
+            }
+            out.push(Request::Release(last));
+            out
         }
         action => vec![Request::Act(action)],
     })
@@ -78,7 +109,12 @@ impl ScreenChild {
         let start = Instant::now();
         while !gate.stopped() && self.status_on(pipe).await?.unread && start.elapsed() < READ_LIMIT
         {
-            tokio::time::sleep(POLL).await;
+            let step = if start.elapsed() < FAST_WINDOW {
+                POLL_FAST
+            } else {
+                POLL
+            };
+            tokio::time::sleep(step).await;
         }
         Ok(())
     }

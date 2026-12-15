@@ -10,7 +10,15 @@ use crate::registry::{CallError, Guard, Tool, ToolOutput, ToolSpec};
 pub struct Batch;
 
 /// The tools a step can be.
-const ACTIONS: [&str; 6] = ["click", "move", "type", "key", "scroll", "drag"];
+const ACTIONS: [&str; 7] = [
+    "click",
+    "move",
+    "type",
+    "key",
+    "scroll",
+    "drag",
+    "press_control",
+];
 
 /// The most steps one batch takes.
 const MAX_STEPS: usize = 50;
@@ -38,7 +46,7 @@ impl Tool for Batch {
                                     the tool, and its other members are that tool's own \
                                     arguments, e.g. {\"action\": \"click\", \"x\": 640, \"y\": \
                                     400}, {\"action\": \"type\", \"text\": \"Ada\"}, \
-                                    {\"action\": \"key\", \"keys\": \"Tab\"}.",
+                                    {\"action\": \"press_control\", \"name\": \"Save\"}.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -54,13 +62,11 @@ impl Tool for Batch {
         ToolSpec::new(
             "batch",
             "Do several actions on your screen in one call, in order: click, move, \
-             type, key, scroll or drag, each step with its tool's own arguments. Use \
-             it whenever you know the next steps without looking in between: filling \
-             in a form (click a field, type, Tab, type, Return), typing then pressing \
-             a key, or going through a menu. One batch takes one turn instead of one \
-             per step. Stops at the first step that fails and says which. It ends \
-             with a screenshot of your screen after the last step, so one call does \
-             the steps and shows you the result (`screenshot: false` leaves it out).",
+             type, key, scroll, drag or press_control, each step with its tool's own \
+             arguments. Use it whenever you know the next steps without looking in \
+             between: filling in a form, typing then pressing a key, or going through \
+             a menu. Stops at the first step that fails and says which. Ends with a \
+             screenshot after the last step (`screenshot: false` leaves it out).",
             schema,
         )
     }
@@ -82,19 +88,32 @@ impl Tool for Batch {
             if let Some(why) = screen.end_call().await {
                 return Ok(ToolOutput::error(why));
             }
-            let mut lines = Vec::new();
-            for (n, step) in (1..).zip(&steps) {
-                let output = match guard.call(step.action, step.args.clone()).await {
+            let total = steps.len();
+            let mut lines = Vec::with_capacity(total);
+            let mut iter = steps.into_iter().enumerate().peekable();
+            while let Some((idx, step)) = iter.next() {
+                let n = idx + 1;
+                let fast = match iter.peek().map(|(_, next)| next.action) {
+                    Some(next) if step.action == "drag" || step.action == "move" => {
+                        next != "press_control"
+                    }
+                    Some(next) if step.action != "press_control" => {
+                        !matches!(next, "press_control" | "click" | "scroll")
+                    }
+                    _ => false,
+                };
+                let output = match if fast {
+                    guard.call_fast(step.action, step.args).await
+                } else {
+                    guard.call(step.action, step.args).await
+                } {
                     Ok(output) => output,
                     Err(e) => ToolOutput::error(e.to_string()),
                 };
-                lines.push(format!(
-                    "Step {n} ({}): {}",
-                    step.action,
-                    output.joined_text().replace('\n', " ")
-                ));
+                let text = output.joined_text().replace('\n', " ");
+                lines.push(format!("Step {n} ({}): {text}", step.action));
                 if output.is_error {
-                    let left = steps.len() - n;
+                    let left = total - n;
                     if left > 0 {
                         lines.push(format!(
                             "The {left} step{} after step {n} weren't run.",
@@ -198,6 +217,14 @@ async fn check(guard: &Guard<'_>, n: usize, step: &Step) -> Result<(), CallError
     let Some(tool) = guard.tool(step.action) else {
         return Err(invalid(format!("step {n}: no tool `{}`", step.action)));
     };
+    if step.action == "press_control"
+        && step.args.get("id").is_none_or(Value::is_null)
+        && step.args.get("name").is_none_or(Value::is_null)
+    {
+        return Err(invalid(format!(
+            "step {n} (press_control): pass `id` or `name` to pick a control"
+        )));
+    }
     match tool.call(&Nothing, step.args.clone()).await {
         Err(CallError::InvalidArguments(why)) => {
             Err(invalid(format!("step {n} ({}): {why}", step.action)))

@@ -42,9 +42,8 @@ impl Tool for PressControl {
             "press_control",
             format!(
                 "Press a button, tab, link, checkbox or menu item — or fill an editable \
-                 field — by `id` (from `controls`) or by `name`, using accessibility \
-                 actions with a click fallback. Pass `text` to fill a field (`enter: \
-                 true` also presses Return). {}",
+                 field — by `id` (from `controls`) or by `name`, on native apps and web \
+                 pages. Pass `text` to fill a field (`enter: true` also presses Return). {}",
                 args::INPUT_HINT
             ),
             schema,

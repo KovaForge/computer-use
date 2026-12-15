@@ -23,6 +23,13 @@ impl Tool for Key {
                                     of together: Return, Escape, Tab, BackSpace, Delete, Up, \
                                     Page_Down, F5, ctrl+l, ctrl+shift+t, alt+Left, super+Return.",
                 },
+                "repeat": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 1,
+                    "description": "How many times to press the key (1 to 50). Default 1.",
+                },
                 "screenshot": args::screenshot_schema(),
             },
             "required": ["keys"],
@@ -48,10 +55,22 @@ impl Tool for Key {
     ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
         Box::pin(async move {
             let keys = args::string(&args, "keys")?;
-            Ok(match screen.act(Action::Key(keys.clone())).await {
-                Ok(()) => ToolOutput::text(format!("Pressed {keys}.")),
-                Err(e) => ToolOutput::error(format!("Couldn't press {keys}: {e}")),
-            })
+            let repeat = args::count(&args, "repeat", 1, (1, 50))?;
+            for i in 0..repeat {
+                let res = if i + 1 < repeat {
+                    screen.act_fast(Action::Key(keys.clone())).await
+                } else {
+                    screen.act(Action::Key(keys.clone())).await
+                };
+                if let Err(e) = res {
+                    return Ok(ToolOutput::error(format!("Couldn't press {keys}: {e}")));
+                }
+            }
+            Ok(ToolOutput::text(if repeat == 1 {
+                format!("Pressed {keys}.")
+            } else {
+                format!("Pressed {keys} {repeat} times.")
+            }))
         })
     }
 
@@ -67,6 +86,7 @@ impl Tool for Key {
                     Some(combo) if is_safe_combo_token(combo) => value.clone(),
                     _ => args::characters(value),
                 },
+                "repeat" if value.is_u64() => value.clone(),
                 "screenshot" if value.is_boolean() => value.clone(),
                 _ => args::characters(value),
             };

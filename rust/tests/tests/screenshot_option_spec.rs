@@ -136,8 +136,16 @@ fn the_schemas_have_a_boolean_screenshot_defaulting_to_false_but_open_url_and_ba
     actions.sort_unstable();
     assert_eq!(
         actions,
-        ["click", "drag", "key", "move", "scroll", "type"],
-        "a batch's steps stay the six input tools: {batch}"
+        [
+            "click",
+            "drag",
+            "key",
+            "move",
+            "press_control",
+            "scroll",
+            "type"
+        ],
+        "a batch's steps are the input tools: {batch}"
     );
 }
 
