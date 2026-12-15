@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adapters"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "domain",
  "futures-util",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "cli"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "adapters",
  "domain",
@@ -317,7 +317,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "daemon"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "adapters",
  "base64",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "proptest",
 ]
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "ports"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "domain",
 ]
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "screen"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "command-fds",
  "domain",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "shim"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "domain",
 ]
@@ -1595,7 +1595,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tools"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "domain",
  "png",
@@ -2052,7 +2052,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workspace-tests"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "adapters",
  "base64",
