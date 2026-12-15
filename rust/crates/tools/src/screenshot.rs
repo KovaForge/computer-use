@@ -8,15 +8,17 @@ use crate::registry::{CallError, Content, Effect, Tool, ToolOutput, ToolSpec};
 pub struct Screenshot;
 
 impl Tool for Screenshot {
+    fn name(&self) -> &'static str {
+        "screenshot"
+    }
+
     fn spec(&self) -> ToolSpec {
-        let schema = json!({"type": "object", "properties": {}});
-        ToolSpec {
-            name: "screenshot",
-            description: "Take a screenshot of your screen. Returns it as a 1280x800 PNG. \
-                          The screen is yours alone: no one else's windows are on it."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "screenshot",
+            "Take a screenshot of your screen. Returns it as a 1280x800 PNG. \
+             The screen is yours alone: no one else's windows are on it.",
+            json!({"type": "object", "properties": {}}),
+        )
     }
 
     fn effect(&self) -> Effect {
@@ -34,7 +36,7 @@ impl Tool for Screenshot {
                     content: vec![Content::Image(png)],
                     is_error: false,
                 },
-                Err(e) => ToolOutput::error(format!("couldn't take a screenshot: {e}")),
+                Err(e) => ToolOutput::error(format!("Couldn't take a screenshot: {e}")),
             })
         })
     }

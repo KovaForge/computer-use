@@ -17,11 +17,13 @@ pub fn characters(value: &Value) -> Value {
     json!({"characters": n})
 }
 
-fn invalid(why: String) -> CallError {
-    CallError::InvalidArguments(why)
+pub(crate) fn invalid(why: impl Into<String>) -> CallError {
+    CallError::InvalidArguments(why.into())
 }
 
-/// A required string.
+/// Shared concise suffix for input tool descriptions (mentions `screenshot` and `batch`).
+pub(crate) const INPUT_HINT: &str = "Pass `screenshot: true` to include a screenshot after. Use `batch` for several actions in a row.";
+
 pub fn string(args: &Map<String, Value>, name: &str) -> Result<String, CallError> {
     match args.get(name) {
         Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
@@ -30,6 +32,28 @@ pub fn string(args: &Map<String, Value>, name: &str) -> Result<String, CallError
         ))),
         None => Err(invalid(format!("`{name}` is required"))),
     }
+}
+
+/// An optional trimmed string; empty or whitespace-only becomes `None`.
+pub fn optional_string(args: &Map<String, Value>, name: &str) -> Result<Option<String>, CallError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok((!s.trim().is_empty()).then(|| s.clone())),
+        Some(other) => Err(invalid(format!("`{name}` must be a string, not {other}"))),
+    }
+}
+
+/// Ensures `text` contains no control characters other than `\n` and `\t`.
+pub fn check_typable(text: &str) -> Result<(), CallError> {
+    if let Some(c) = text
+        .chars()
+        .find(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(invalid(format!(
+            "`text` has the control character {c:?}; only \\n and \\t are allowed"
+        )));
+    }
+    Ok(())
 }
 
 /// An optional list of strings; none given is an empty list.

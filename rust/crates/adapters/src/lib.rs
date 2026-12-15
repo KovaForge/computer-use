@@ -8,6 +8,7 @@ mod desktop;
 mod hyprland;
 mod notifications;
 pub mod profiles;
+mod store;
 pub mod workflows;
 
 pub use clock::SystemClock;

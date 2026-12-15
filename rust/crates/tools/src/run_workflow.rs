@@ -10,19 +10,13 @@ use serde_json::{Map, Value, json};
 
 use crate::args;
 use crate::mismatch::{self, Check};
-use crate::registry::{Admit, CallError, Content, Effect, Guard, Tool, ToolOutput, ToolSpec};
+use crate::registry::{Admit, CallError, Effect, Guard, Tool, ToolOutput, ToolSpec};
 use crate::settle;
-use crate::workflow::{self, LoadError, Summary, Workflow};
+use crate::workflow::{self, LoadError, NO_STORE, Summary, Workflow};
 
 pub struct RunWorkflow;
 
-/// The daemon has nowhere to keep workflows.
-const NO_STORE: &str = "there is nowhere to keep workflows: neither HOME nor XDG_DATA_HOME is set";
-
-/// A bad `inputs`, after `invalid arguments: `.
 const BAD_INPUTS: &str = "`inputs` must be an object of input names to strings";
-
-/// The most workflows the description lists.
 const MAX_LISTED: usize = 100;
 
 /// The description before the listing.
@@ -37,6 +31,10 @@ const DESCRIPTION: &str = "Run a saved workflow: replay the steps of a task save
                            step works, it ends with a screenshot of your screen.";
 
 impl Tool for RunWorkflow {
+    fn name(&self) -> &'static str {
+        "run_workflow"
+    }
+
     fn spec(&self) -> ToolSpec {
         spec_with(listing(&[], 0))
     }
@@ -64,15 +62,6 @@ impl Tool for RunWorkflow {
         Effect::Unchecked
     }
 
-    /// Only the guard runs a workflow, through [`Tool::call_guarded`].
-    fn call<'a>(
-        &'a self,
-        _screen: &'a dyn Screen,
-        _args: Map<String, Value>,
-    ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
-        Box::pin(async { Err(CallError::UnknownTool("run_workflow".to_owned())) })
-    }
-
     fn call_guarded<'a>(
         &'a self,
         screen: &'a dyn Screen,
@@ -80,7 +69,7 @@ impl Tool for RunWorkflow {
         args: Map<String, Value>,
     ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
         Box::pin(async move {
-            let name = name(&args)?;
+            let name = workflow::parse_name(&args)?;
             let values = inputs(&args)?;
             let session = guard.session();
             let Some(store) = session.workflows() else {
@@ -142,11 +131,11 @@ fn spec_with(listing: String) -> ToolSpec {
         "required": ["name"],
         "additionalProperties": false,
     });
-    ToolSpec {
-        name: "run_workflow",
-        description: Cow::Owned(format!("{DESCRIPTION}{listing}")),
-        input_schema: schema.as_object().cloned().unwrap_or_default(),
-    }
+    ToolSpec::new(
+        "run_workflow",
+        Cow::Owned(format!("{DESCRIPTION}{listing}")),
+        schema,
+    )
 }
 
 /// The line that heads the listing, saying whose words follow.
@@ -179,24 +168,12 @@ fn listing(workflows: &[Summary], more: usize) -> String {
     text
 }
 
-fn invalid(why: impl Into<String>) -> CallError {
-    CallError::InvalidArguments(why.into())
-}
-
-/// The workflow's name.
-fn name(args: &Map<String, Value>) -> Result<WorkflowName, CallError> {
-    // A name that isn't a string is as bad as "": the text says what a name
-    // must be, without repeating it.
-    let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
-    WorkflowName::parse(name).map_err(|e| invalid(e.to_string()))
-}
-
 /// The inputs given: each name's string.
 fn inputs(args: &Map<String, Value>) -> Result<Map<String, Value>, CallError> {
     match args.get("inputs") {
         None | Some(Value::Null) => Ok(Map::new()),
         Some(Value::Object(inputs)) if inputs.values().all(Value::is_string) => Ok(inputs.clone()),
-        Some(_) => Err(invalid(BAD_INPUTS)),
+        Some(_) => Err(args::invalid(BAD_INPUTS)),
     }
 }
 
@@ -225,7 +202,7 @@ fn check_inputs(workflow: &Workflow, values: &Map<String, Value>) -> Result<(), 
         .collect();
     if !unknown.is_empty() {
         unknown.sort_unstable();
-        return Err(invalid(format!(
+        return Err(args::invalid(format!(
             "workflow \"{name}\" has no input {}",
             unknown.join(", ")
         )));
@@ -237,7 +214,7 @@ fn check_inputs(workflow: &Workflow, values: &Map<String, Value>) -> Result<(), 
         .filter(|input| !values.contains_key(*input))
         .collect();
     if !missing.is_empty() {
-        return Err(invalid(format!(
+        return Err(args::invalid(format!(
             "workflow \"{name}\" needs input {}",
             missing.join(", ")
         )));
@@ -267,7 +244,9 @@ async fn replay(
         if let Some(reference) = &step.reference
             && let Check::Differs(why) = mismatch::check(screen, reference, settle).await
         {
-            return Ok(with_screenshot(guard, ToolOutput::error(stopped(&why))).await);
+            return Ok(guard
+                .with_screenshot(ToolOutput::error(stopped(&why)))
+                .await);
         }
         let mut arguments = substitute(&step.arguments, values);
         if guard.tool(&step.tool).is_some_and(|t| t.takes_screenshot()) {
@@ -275,28 +254,18 @@ async fn replay(
         }
         let why = match guard.call(&step.tool, arguments).await {
             Ok(output) if !output.is_error => None,
-            Ok(output) => Some(texts(&output)),
+            Ok(output) => Some(output.joined_text()),
             Err(e) => Some(e.to_string()),
         };
         if let Some(why) = why {
-            return Ok(with_screenshot(guard, ToolOutput::error(stopped(&why))).await);
+            return Ok(guard
+                .with_screenshot(ToolOutput::error(stopped(&why)))
+                .await);
         }
         settle::wait(screen, settle).await;
     }
     let done = format!("done: {n} step{}", if n == 1 { "" } else { "s" });
-    Ok(with_screenshot(guard, ToolOutput::text(done)).await)
-}
-
-/// `output` followed by the content of a screenshot taken through the
-/// guard, a call of its own. A failed screenshot fails a run that worked.
-async fn with_screenshot(guard: &Guard<'_>, mut output: ToolOutput) -> ToolOutput {
-    let shot = match guard.call("screenshot", Map::new()).await {
-        Ok(shot) => shot,
-        Err(e) => ToolOutput::error(e.to_string()),
-    };
-    output.is_error |= shot.is_error;
-    output.content.extend(shot.content);
-    output
+    Ok(guard.with_screenshot(ToolOutput::text(done)).await)
 }
 
 /// A step's `arguments` with each `{"input": name}` replaced by that
@@ -312,17 +281,4 @@ fn substitute(arguments: &Map<String, Value>, values: &Map<String, Value>) -> Ma
             (key.clone(), value)
         })
         .collect()
-}
-
-/// What a step's call said, its texts joined by spaces.
-fn texts(output: &ToolOutput) -> String {
-    output
-        .content
-        .iter()
-        .filter_map(|c| match c {
-            Content::Text(text) => Some(text.as_str()),
-            Content::Image(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }

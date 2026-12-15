@@ -341,7 +341,7 @@ impl Workflow {
         store: &dyn Workflows,
         name: &WorkflowName,
     ) -> Result<Option<Workflow>, LoadError> {
-        let Some(checked) = check(store, name)? else {
+        let Some(checked) = check(store, name, true)? else {
             return Ok(None);
         };
         let mut steps = Vec::with_capacity(checked.steps.len());
@@ -363,7 +363,7 @@ impl Workflow {
         store: &dyn Workflows,
         name: &WorkflowName,
     ) -> Result<Option<Summary>, LoadError> {
-        Ok(check(store, name)?.map(|checked| Summary {
+        Ok(check(store, name, false)?.map(|checked| Summary {
             name: name.clone(),
             description: checked.description,
             inputs: checked.inputs,
@@ -371,10 +371,26 @@ impl Workflow {
     }
 }
 
+/// Shared error when neither HOME nor XDG_DATA_HOME is set.
+pub(crate) const NO_STORE: &str =
+    "there is nowhere to keep workflows: neither HOME nor XDG_DATA_HOME is set";
+
+/// Parses the `name` argument of a workflow tool without repeating bad input.
+pub(crate) fn parse_name(
+    args: &Map<String, Value>,
+) -> Result<WorkflowName, crate::registry::CallError> {
+    let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
+    WorkflowName::parse(name).map_err(|e| crate::args::invalid(e.to_string()))
+}
+
 /// Workflow `name`'s [`WORKFLOW_FILE`] from `store`, its version,
 /// description, inputs and number of steps checked; `None` if it isn't
 /// saved.
-fn check(store: &dyn Workflows, name: &WorkflowName) -> Result<Option<Checked>, LoadError> {
+fn check(
+    store: &dyn Workflows,
+    name: &WorkflowName,
+    need_steps: bool,
+) -> Result<Option<Checked>, LoadError> {
     let Some(bytes) = store.read(name, WORKFLOW_FILE).map_err(LoadError::Store)? else {
         return Ok(None);
     };
@@ -418,7 +434,11 @@ fn check(store: &dyn Workflows, name: &WorkflowName) -> Result<Option<Checked>, 
     Ok(Some(Checked {
         description: description.to_owned(),
         inputs,
-        steps: steps.clone(),
+        steps: if need_steps {
+            steps.clone()
+        } else {
+            Vec::new()
+        },
     }))
 }
 
@@ -530,7 +550,7 @@ fn reference_of(
         .read(name, image)
         .map_err(LoadError::Store)?
         .ok_or_else(|| LoadError::Unreadable(format!("step {i}'s image, {image}, is missing")))?;
-    let rgba = decode(&png).ok_or_else(|| {
+    let rgba = recording::decode_rgba_exact(&png, SIDE).ok_or_else(|| {
         LoadError::Unreadable(format!(
             "step {i}'s image, {image}, is not a {SIDE}×{SIDE} PNG"
         ))
@@ -550,41 +570,4 @@ fn encode(rgba: &[u8]) -> Result<Vec<u8>, png::EncodingError> {
         writer.finish()?;
     }
     Ok(png)
-}
-
-/// A 64×64 PNG's pixels, as 8-bit RGBA, rows top to bottom; `None` if it
-/// isn't one.
-fn decode(png: &[u8]) -> Option<Vec<u8>> {
-    let mut decoder = png::Decoder::new(png);
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().ok()?;
-    let mut frame = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut frame).ok()?;
-    if (info.width, info.height) != (SIDE, SIDE) {
-        return None;
-    }
-    let channels = match info.color_type {
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        png::ColorType::Indexed => return None,
-    };
-    let side = SIDE as usize;
-    let mut rgba = Vec::with_capacity(side * side * 4);
-    for row in 0..side {
-        let from = row * info.line_size;
-        let line = frame.get(from..from + side * channels)?;
-        for px in line.chunks_exact(channels) {
-            let pixel = match *px {
-                [g] => [g, g, g, 255],
-                [g, a] => [g, g, g, a],
-                [r, g, b] => [r, g, b, 255],
-                [r, g, b, a] => [r, g, b, a],
-                _ => return None,
-            };
-            rgba.extend_from_slice(&pixel);
-        }
-    }
-    Some(rgba)
 }

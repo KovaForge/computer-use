@@ -4,8 +4,8 @@
 use ports::{Action, AppCommand, BoxFuture, Launched, Png, Screen, ScreenError};
 use serde_json::{Map, Value, json};
 
-use crate::args;
-use crate::registry::{CallError, Content, Guard, Tool, ToolOutput, ToolSpec};
+use crate::args::{self, invalid};
+use crate::registry::{CallError, Guard, Tool, ToolOutput, ToolSpec};
 
 pub struct Batch;
 
@@ -22,6 +22,10 @@ struct Step {
 }
 
 impl Tool for Batch {
+    fn name(&self) -> &'static str {
+        "batch"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -43,32 +47,22 @@ impl Tool for Batch {
                         "required": ["action"],
                     },
                 },
-                "screenshot": {"type": "boolean", "default": true, "description": "End with a screenshot of the screen after the last step, if every step worked. On by default; pass false to leave it out."},
+                "screenshot": args::screenshot_on_schema(),
             },
             "required": ["steps"],
         });
-        ToolSpec {
-            name: "batch",
-            description: "Do several actions on your screen in one call, in order: click, move, \
-                          type, key, scroll or drag, each step with its tool's own arguments. Use \
-                          it whenever you know the next steps without looking in between: filling \
-                          in a form (click a field, type, Tab, type, Return), typing then pressing \
-                          a key, or going through a menu. One batch takes one turn instead of one \
-                          per step. Stops at the first step that fails and says which. It ends \
-                          with a screenshot of your screen after the last step, so one call does \
-                          the steps and shows you the result (`screenshot: false` leaves it out)."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
-    }
-
-    /// Only the guard runs a batch, through [`Tool::call_guarded`].
-    fn call<'a>(
-        &'a self,
-        _screen: &'a dyn Screen,
-        _args: Map<String, Value>,
-    ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
-        Box::pin(async { Err(CallError::UnknownTool("batch".to_owned())) })
+        ToolSpec::new(
+            "batch",
+            "Do several actions on your screen in one call, in order: click, move, \
+             type, key, scroll or drag, each step with its tool's own arguments. Use \
+             it whenever you know the next steps without looking in between: filling \
+             in a form (click a field, type, Tab, type, Return), typing then pressing \
+             a key, or going through a menu. One batch takes one turn instead of one \
+             per step. Stops at the first step that fails and says which. It ends \
+             with a screenshot of your screen after the last step, so one call does \
+             the steps and shows you the result (`screenshot: false` leaves it out).",
+            schema,
+        )
     }
 
     fn call_guarded<'a>(
@@ -94,7 +88,11 @@ impl Tool for Batch {
                     Ok(output) => output,
                     Err(e) => ToolOutput::error(e.to_string()),
                 };
-                lines.push(format!("Step {n} ({}): {}", step.action, texts(&output)));
+                lines.push(format!(
+                    "Step {n} ({}): {}",
+                    step.action,
+                    output.joined_text().replace('\n', " ")
+                ));
                 if output.is_error {
                     let left = steps.len() - n;
                     if left > 0 {
@@ -106,16 +104,12 @@ impl Tool for Batch {
                     return Ok(ToolOutput::error(lines.join("\n")));
                 }
             }
-            let mut output = ToolOutput::text(lines.join("\n"));
-            if screenshot {
-                let shot = match guard.call("screenshot", Map::new()).await {
-                    Ok(shot) => shot,
-                    Err(e) => ToolOutput::error(e.to_string()),
-                };
-                output.is_error = shot.is_error;
-                output.content.extend(shot.content);
-            }
-            Ok(output)
+            let output = ToolOutput::text(lines.join("\n"));
+            Ok(if screenshot {
+                guard.with_screenshot(output).await
+            } else {
+                output
+            })
         })
     }
 
@@ -151,10 +145,6 @@ fn logged_step(step: &Value) -> Value {
         logged.extend(tool.logged(&step.args));
     }
     Value::Object(logged)
-}
-
-fn invalid(why: String) -> CallError {
-    CallError::InvalidArguments(why)
 }
 
 /// The batch's steps, each an input tool's call.
@@ -214,19 +204,6 @@ async fn check(guard: &Guard<'_>, n: usize, step: &Step) -> Result<(), CallError
         }
         _ => Ok(()),
     }
-}
-
-/// What a step's call said, on one line.
-fn texts(output: &ToolOutput) -> String {
-    let texts: Vec<&str> = output
-        .content
-        .iter()
-        .filter_map(|c| match c {
-            Content::Text(text) => Some(text.as_str()),
-            Content::Image(_) => None,
-        })
-        .collect();
-    texts.join(" ").replace('\n', " ")
 }
 
 /// A screen that takes every input and does nothing: what a step's tool runs

@@ -67,14 +67,16 @@ pub fn session_bus(address: Option<&OsStr>, runtime_dir: Option<&OsStr>) -> Resu
 
 /// A D-Bus address value: bytes other than `[-0-9A-Za-z_/.\*]` as `%xx`.
 fn escape(value: &[u8]) -> String {
-    value
-        .iter()
-        .map(|&b| match b {
-            b'-' | b'_' | b'/' | b'.' | b'\\' | b'*' => (b as char).to_string(),
-            b if b.is_ascii_alphanumeric() => (b as char).to_string(),
-            b => format!("%{b:02x}"),
-        })
-        .collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(value.len());
+    for &b in value {
+        if matches!(b, b'-' | b'_' | b'/' | b'.' | b'\\' | b'*') || b.is_ascii_alphanumeric() {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02x}");
+        }
+    }
+    out
 }
 
 /// The notification service on the bus at `bus`; with no bus to use, every
@@ -333,45 +335,36 @@ impl Hearing {
                 (!old.is_empty()).then_some(Heard::Gone)
             }
             Type::Signal if self.service.is_none() || sender != self.service.as_deref() => None,
-            _ => hear(message, &mut self.waiting),
-        }
-    }
-}
-
-/// What `message` says, if it is news: an answer to a call, or the service's
-/// signal.
-fn hear(message: &Message, waiting: &mut HashMap<NonZeroU32, SessionId>) -> Option<Heard> {
-    let header = message.header();
-    match message.message_type() {
-        Type::MethodReturn => {
-            let session = waiting.remove(&header.reply_serial()?)?;
-            Some(match message.body().deserialize::<u32>() {
-                Ok(id) => Heard::Shown(session, id),
-                Err(e) => Heard::Failed(session, format!("the service's answer is wrong: {e}")),
-            })
-        }
-        Type::Error => {
-            let session = waiting.remove(&header.reply_serial()?)?;
-            let name = header
-                .error_name()
-                .map_or_else(String::new, |e| e.to_string());
-            let detail = message.body().deserialize::<String>().unwrap_or_default();
-            Some(Heard::Failed(session, format!("{name}: {detail}")))
-        }
-        Type::Signal if header.interface().is_some_and(|i| i.as_str() == INTERFACE) => {
-            let body = message.body();
-            match header.member()?.as_str() {
-                "ActionInvoked" => {
-                    let (id, key) = body.deserialize::<(u32, String)>().ok()?;
-                    Some(Heard::Action(id, key))
+            Type::Signal if header.interface().is_some_and(|i| i.as_str() == INTERFACE) => {
+                let body = message.body();
+                match header.member()?.as_str() {
+                    "ActionInvoked" => {
+                        let (id, key) = body.deserialize::<(u32, String)>().ok()?;
+                        Some(Heard::Action(id, key))
+                    }
+                    "NotificationClosed" => {
+                        let (id, _reason) = body.deserialize::<(u32, u32)>().ok()?;
+                        Some(Heard::Closed(id))
+                    }
+                    _ => None,
                 }
-                "NotificationClosed" => {
-                    let (id, _reason) = body.deserialize::<(u32, u32)>().ok()?;
-                    Some(Heard::Closed(id))
-                }
-                _ => None,
             }
+            Type::MethodReturn => {
+                let session = self.waiting.remove(&header.reply_serial()?)?;
+                Some(match message.body().deserialize::<u32>() {
+                    Ok(id) => Heard::Shown(session, id),
+                    Err(e) => Heard::Failed(session, format!("the service's answer is wrong: {e}")),
+                })
+            }
+            Type::Error => {
+                let session = self.waiting.remove(&header.reply_serial()?)?;
+                let name = header
+                    .error_name()
+                    .map_or_else(String::new, |e| e.to_string());
+                let detail = message.body().deserialize::<String>().unwrap_or_default();
+                Some(Heard::Failed(session, format!("{name}: {detail}")))
+            }
+            _ => None,
         }
-        _ => None,
     }
 }

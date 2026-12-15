@@ -1,22 +1,19 @@
 //! `save_workflow`: save the session's recorded steps as a named workflow,
 //! which `run_workflow` can run again later without the model.
 
-use domain::workflows::{BadName, WorkflowName};
+use domain::workflows::WorkflowName;
 use ports::{BoxFuture, Screen};
 use serde_json::{Map, Value, json};
 
-use crate::args;
+use crate::args::{self, invalid};
 use crate::recording::RecordedStep;
 use crate::registry::{CallError, Effect, Guard, Tool, ToolOutput, ToolSpec};
 use crate::workflow::{
-    self, Input, MAX_DESCRIPTION, MAX_INPUT_DESCRIPTION, MAX_INPUT_NAME, Naming, Workflow,
-    good_input_name,
+    self, Input, MAX_DESCRIPTION, MAX_INPUT_DESCRIPTION, MAX_INPUT_NAME, NO_STORE, Naming,
+    Workflow, good_input_name,
 };
 
 pub struct SaveWorkflow;
-
-/// Where workflows go when the daemon has nowhere to keep them.
-const NO_STORE: &str = "there is nowhere to keep workflows: neither HOME nor XDG_DATA_HOME is set";
 
 /// What a call asks for, its arguments checked.
 struct Request {
@@ -28,6 +25,10 @@ struct Request {
 }
 
 impl Tool for SaveWorkflow {
+    fn name(&self) -> &'static str {
+        "save_workflow"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -96,34 +97,23 @@ impl Tool for SaveWorkflow {
             "required": ["name", "description"],
             "additionalProperties": false,
         });
-        ToolSpec {
-            name: "save_workflow",
-            description: "Save the steps you did in this session (each action that worked: \
-                          click, type, key, open_url, ...) as a named workflow, so that \
-                          `run_workflow` can do them again later without deciding each step. \
-                          Typed texts and URLs become the workflow's inputs, unless listed in \
-                          `fixed`; those in `secret` are never written, and every run must give \
-                          them. Use `from_step` to leave out the steps before the task began: \
-                          each action's answer ends with its step number, as in (step 7). Name \
-                          each input with `inputs`, and say what it holds, so that another agent \
-                          can match a task to it."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "save_workflow",
+            "Save the steps you did in this session (each action that worked: \
+             click, type, key, open_url, ...) as a named workflow, so that \
+             `run_workflow` can do them again later without deciding each step. \
+             Typed texts and URLs become the workflow's inputs, unless listed in \
+             `fixed`; those in `secret` are never written, and every run must give \
+             them. Use `from_step` to leave out the steps before the task began: \
+             each action's answer ends with its step number, as in (step 7). Name \
+             each input with `inputs`, and say what it holds, so that another agent \
+             can match a task to it.",
+            schema,
+        )
     }
 
     fn effect(&self) -> Effect {
         Effect::Unchecked
-    }
-
-    /// Only the guard runs it, through [`Tool::call_guarded`]: it needs the
-    /// session.
-    fn call<'a>(
-        &'a self,
-        _screen: &'a dyn Screen,
-        _args: Map<String, Value>,
-    ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
-        Box::pin(async { Err(CallError::UnknownTool("save_workflow".to_owned())) })
     }
 
     fn call_guarded<'a>(
@@ -229,20 +219,13 @@ impl Tool for SaveWorkflow {
     }
 }
 
-fn invalid(why: impl Into<String>) -> CallError {
-    CallError::InvalidArguments(why.into())
-}
-
 /// The call's arguments, checked in order.
 fn request(args: &Map<String, Value>) -> Result<Request, CallError> {
-    // A name that isn't a string is as bad as "": the text says what a name
-    // may hold, and never repeats what was sent.
-    let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
-    let name = WorkflowName::parse(name).map_err(|e: BadName| invalid(e.to_string()))?;
+    let name = workflow::parse_name(args)?;
     let description = args
         .get("description")
         .and_then(Value::as_str)
-        .filter(|d| good_description(d))
+        .filter(|d| workflow::one_line(d, MAX_DESCRIPTION))
         .ok_or_else(|| {
             invalid(format!(
                 "`description` must be 1 to {MAX_DESCRIPTION} characters on one line, saying \
@@ -269,12 +252,6 @@ fn request(args: &Map<String, Value>) -> Result<Request, CallError> {
         fixed,
         secret,
     })
-}
-
-/// 1 to [`MAX_DESCRIPTION`] characters, no control characters, not only
-/// spaces.
-fn good_description(description: &str) -> bool {
-    workflow::one_line(description, MAX_DESCRIPTION)
 }
 
 /// The call's `inputs`, checked in item order against the steps saved and

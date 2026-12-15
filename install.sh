@@ -108,11 +108,11 @@ if [ -z "$FROM" ]; then
   info "1. download ${REF:-the latest release} for $ARCH into $LIB"
   info "2. enable the systemd user socket hypr-computer.socket (no sudo)"
   info "3. run a self-check (it clicks nothing and types no text); if it fails, put back what was there"
-  info "4. register the MCP server with: ${CLIENTS:-no clients}${CLIENTS:+, }and point any registered one at it"
+  info "4. register the MCP server with: ${CLIENTS:-no clients}, and point any registered one at it"
   [ "$PYTHON" = 1 ] && info "5. replace the Python version in $OLD, keeping your saved browser profiles"
   if [ "$DRY" = 1 ]; then info "[dry-run] nothing was changed"; exit 0; fi
   if [ "$YES" = 0 ]; then
-    [ -r /dev/tty ] || die "no terminal to confirm on; re-run with --yes"
+    ( : </dev/tty ) 2>/dev/null || die "no terminal to confirm on; re-run with --yes"
     printf '\nContinue? [Y/n] '; read -r ans </dev/tty || ans=n
     case "${ans:-y}" in y|Y|yes) ;; *) echo "aborted"; exit 1 ;; esac
   fi
@@ -469,7 +469,11 @@ remove_python() {
     done
     rmdir "$OLD" 2>/dev/null || true
   fi
-  info "removed $OLD${OLD:+; your saved browser profiles stay in $OLD/profiles}"
+  if [ -d "$OLD/profiles" ]; then
+    info "removed $OLD; your saved browser profiles stay in $OLD/profiles"
+  else
+    info "removed $OLD"
+  fi
 }
 
 # Puts the release in `$1` in $LIB: each file through a temp file and a

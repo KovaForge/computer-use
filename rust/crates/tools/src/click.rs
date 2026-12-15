@@ -9,6 +9,10 @@ use crate::registry::{CallError, Tool, ToolOutput, ToolSpec};
 pub struct Click;
 
 impl Tool for Click {
+    fn name(&self) -> &'static str {
+        "click"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -21,16 +25,14 @@ impl Tool for Click {
             },
             "required": ["x", "y"],
         });
-        ToolSpec {
-            name: "click",
-            description: "Click at (x, y) on your screen. Returns once the app has drawn its \
-                          response. With `screenshot: true`, the result also has a screenshot \
-                          taken after it, so you see the result without another call. For several \
-                          actions in a row, such as filling in a form, use `batch`: one call for \
-                          all of them."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "click",
+            format!(
+                "Click at (x, y) on your screen. Returns once the app has drawn its response. {}",
+                args::INPUT_HINT
+            ),
+            schema,
+        )
     }
 
     fn takes_screenshot(&self) -> bool {

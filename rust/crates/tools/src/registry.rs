@@ -43,6 +43,7 @@ const TOOLS: &[&dyn Tool] = &[
 
 /// One MCP tool. Private to this crate: callers go through [`Registry::call`].
 pub(crate) trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
     fn spec(&self) -> ToolSpec;
     /// What `tools/list` says about the tool to `session`. A tool whose
     /// description depends on the session's state overrides this and
@@ -60,13 +61,16 @@ pub(crate) trait Tool: Send + Sync {
     fn effect(&self) -> Effect {
         Effect::Input
     }
-    /// Runs the tool on the caller's screen. Only the guard calls this, once
-    /// the session has let the call through.
+    /// Runs the tool on the caller's screen. Tools composed of other tool calls
+    /// override [`Tool::call_guarded`] instead.
     fn call<'a>(
         &'a self,
-        screen: &'a dyn Screen,
-        args: Map<String, Value>,
-    ) -> BoxFuture<'a, Result<ToolOutput, CallError>>;
+        _screen: &'a dyn Screen,
+        _args: Map<String, Value>,
+    ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
+        let name = self.name().to_owned();
+        Box::pin(async move { Err(CallError::UnknownTool(name)) })
+    }
     /// Whether the tool takes `screenshot`: true ends a call that worked with
     /// a screenshot taken after it, by the guard, as a call of its own. Its
     /// schema says so with [`crate::args::screenshot_schema`].
@@ -130,6 +134,20 @@ pub struct ToolSpec {
     pub description: Cow<'static, str>,
     /// A JSON Schema object for the tool's arguments.
     pub input_schema: Map<String, Value>,
+}
+
+impl ToolSpec {
+    pub(crate) fn new(
+        name: &'static str,
+        description: impl Into<Cow<'static, str>>,
+        schema: Value,
+    ) -> Self {
+        Self {
+            name,
+            description: description.into(),
+            input_schema: schema.as_object().cloned().unwrap_or_default(),
+        }
+    }
 }
 
 /// Lets a session's tool calls through to its screen, and keeps its action
@@ -251,6 +269,18 @@ impl ToolOutput {
             is_error: true,
         }
     }
+
+    /// All text blocks joined by spaces.
+    pub(crate) fn joined_text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|c| match c {
+                Content::Text(text) => Some(text.as_str()),
+                Content::Image(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 /// Why a call couldn't be made at all.
@@ -314,7 +344,7 @@ impl Registry {
     pub fn only_reads(&self, name: &str) -> bool {
         self.tools
             .iter()
-            .any(|t| t.spec().name == name && t.effect() == Effect::Look)
+            .any(|t| t.name() == name && t.effect() == Effect::Look)
     }
 
     /// The guard: every tool call goes through here and nowhere else. Checks
@@ -339,7 +369,7 @@ impl Registry {
 
     /// The tool called `name`.
     pub(crate) fn tool(&self, name: &str) -> Option<&'static dyn Tool> {
-        self.tools.iter().find(|t| t.spec().name == name).copied()
+        self.tools.iter().find(|t| t.name() == name).copied()
     }
 
     /// [`Registry::call`], and how the call went, as its log record says.
@@ -451,6 +481,22 @@ impl<'a> Guard<'a> {
     /// The session the calls are made for.
     pub(crate) fn session(&self) -> &'a dyn Admit {
         self.session
+    }
+
+    /// Appends a guarded `screenshot` call's content to `output`.
+    pub(crate) fn with_screenshot<'b>(
+        &'b self,
+        mut output: ToolOutput,
+    ) -> BoxFuture<'b, ToolOutput> {
+        Box::pin(async move {
+            let shot = match self.call("screenshot", Map::new()).await {
+                Ok(shot) => shot,
+                Err(e) => ToolOutput::error(e.to_string()),
+            };
+            output.is_error |= shot.is_error;
+            output.content.extend(shot.content);
+            output
+        })
     }
 }
 
@@ -644,6 +690,9 @@ mod tests {
     struct Echo;
 
     impl Tool for Echo {
+        fn name(&self) -> &'static str {
+            "echo"
+        }
         fn spec(&self) -> ToolSpec {
             ToolSpec {
                 name: "echo",

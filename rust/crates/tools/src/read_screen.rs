@@ -8,16 +8,18 @@ use crate::registry::{CallError, Effect, Tool, ToolOutput, ToolSpec};
 pub struct ReadScreen;
 
 impl Tool for ReadScreen {
+    fn name(&self) -> &'static str {
+        "read_screen"
+    }
+
     fn spec(&self) -> ToolSpec {
-        let schema = json!({"type": "object", "properties": {}});
-        ToolSpec {
-            name: "read_screen",
-            description: "Read the visible text of the app in front via its accessibility tree \
-                          (without taking a screenshot). Skips password fields. If the app \
-                          publishes no accessibility text, use `screenshot` instead."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "read_screen",
+            "Read the visible text of the app or web page in front via its accessibility \
+             tree (without taking a screenshot). Skips password fields. If the app publishes \
+             no accessibility text, use `screenshot` instead.",
+            json!({"type": "object", "properties": {}}),
+        )
     }
 
     fn effect(&self) -> Effect {

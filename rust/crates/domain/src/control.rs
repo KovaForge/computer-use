@@ -58,8 +58,7 @@ impl Command {
             ("take", agent) if !agent.is_empty() => Some(Command::Take(agent.to_owned())),
             ("stop", agent) => Some(Command::StopOne(agent.to_owned())),
             ("resume", agent) => Some(Command::ResumeOne(agent.to_owned())),
-            ("log", "") => None,
-            ("log", agent) => Some(Command::Log(agent.to_owned())),
+            ("log", agent) if !agent.is_empty() => Some(Command::Log(agent.to_owned())),
             _ => None,
         }
     }

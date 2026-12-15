@@ -8,8 +8,10 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use domain::SessionId;
+use domain::limits::{Refusal as LimitRefusal, normalize_site};
 use domain::profiles::ProfileName;
 use domain::stop::{Effect, Event};
 use ports::{
@@ -18,6 +20,8 @@ use ports::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+
+use crate::limits::LimitsFile;
 
 use super::Msg;
 use super::profiles::Browse;
@@ -29,6 +33,7 @@ pub(super) struct Pass {
     /// The call's number in its session.
     call: u64,
     screen: Arc<dyn ScreenProcess>,
+    limits: Arc<LimitsFile>,
     tx: mpsc::UnboundedSender<Msg>,
     /// The call was told to abort: it gives no more input.
     stopped: AtomicBool,
@@ -46,6 +51,7 @@ impl Pass {
         id: SessionId,
         call: u64,
         screen: Arc<dyn ScreenProcess>,
+        limits: Arc<LimitsFile>,
         tx: mpsc::UnboundedSender<Msg>,
         took_over: bool,
         stop: CancellationToken,
@@ -54,6 +60,7 @@ impl Pass {
             id,
             call,
             screen,
+            limits,
             tx,
             stopped: AtomicBool::new(false),
             over: AtomicBool::new(false),
@@ -179,7 +186,7 @@ impl Screen for Pass {
     }
 
     /// Opening a page changes the screen as an input does, so it is asked
-    /// for as one.
+    /// for as one. Also verifies the landing URL after redirects against site limits.
     fn open_page(&self, mut page: WebPage) -> BoxFuture<'_, Result<OpenedPage, ScreenError>> {
         Box::pin(async move {
             (page.profile, page.lock) = match self.profile(page.profile).await {
@@ -193,8 +200,23 @@ impl Screen for Pass {
             }
             let screen = self.screen.clone();
             let gate = Arc::new(Stop(self.stop.clone()));
-            self.unless_stopped(async move { screen.open_page_gated(page, gate).await })
-                .await
+            let opened = self
+                .unless_stopped(async move { screen.open_page_gated(page, gate).await })
+                .await?;
+            let is_web = ["http://", "https://"].iter().any(|scheme| {
+                opened
+                    .url
+                    .get(..scheme.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+            });
+            if is_web {
+                let host = normalize_site(&opened.url).unwrap_or_default();
+                let now = SystemTime::now();
+                if !self.limits.load(now).allows_site(&host, now) {
+                    return Err(ScreenError(LimitRefusal::Site { host }.to_string()));
+                }
+            }
+            Ok(opened)
         })
     }
 

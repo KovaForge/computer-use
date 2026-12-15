@@ -133,6 +133,23 @@ pub(crate) async fn reference(
 /// The 64×64 window of `shot` centred on (`x`, `y`), moved inward to stay
 /// on the screen. Decodes only the rows down to the window's last.
 fn window(shot: &Png, x: u32, y: u32) -> Option<Reference> {
+    let (width, height) = png_dimensions(&shot.0)?;
+    let start = |at: u32, size: u32| at.saturating_sub(SIDE / 2).min(size.saturating_sub(SIDE));
+    let (left, top) = (start(x, width), start(y, height));
+    let rgba = crop_rgba(shot, left, top, SIDE)?;
+    Some(Reference { left, top, rgba })
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let decoder = png::Decoder::new(bytes);
+    let reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    Some((info.width, info.height))
+}
+
+/// Decodes a `side`×`side` 8-bit RGBA crop of `shot` starting at (`left`, `top`).
+/// Off-image pixels are zeroed. Stops decoding right after row `top + side`.
+pub(crate) fn crop_rgba(shot: &Png, left: u32, top: u32, side: u32) -> Option<Vec<u8>> {
     let mut decoder = png::Decoder::new(shot.0.as_slice());
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
@@ -140,40 +157,25 @@ fn window(shot: &Png, x: u32, y: u32) -> Option<Reference> {
         let info = reader.info();
         (info.width, info.height, info.interlaced)
     };
-    let channels = match reader.output_color_type().0 {
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        png::ColorType::Indexed => return None,
-    };
-    let start = |at: u32, size: u32| at.saturating_sub(SIDE / 2).min(size.saturating_sub(SIDE));
-    let (left, top) = (start(x, width), start(y, height));
-    let side = SIDE as usize;
-    let mut rgba = vec![0; side * side * 4];
+    let channels = color_channels(reader.output_color_type().0)?;
+    let side_usize = side as usize;
+    let mut rgba = vec![0; side_usize * side_usize * 4];
     let mut put = |row: u32, data: &[u8]| {
-        let Some(at) = row.checked_sub(top).filter(|r| *r < SIDE) else {
+        let Some(at) = row.checked_sub(top).filter(|r| *r < side) else {
             return;
         };
-        for col in 0..SIDE.min(width.saturating_sub(left)) {
+        for col in 0..side.min(width.saturating_sub(left)) {
             let from = (left + col) as usize * channels;
-            let Some(px) = data.get(from..from + channels) else {
+            let Some(pixel) = data.get(from..from + channels).and_then(to_rgba) else {
                 return;
             };
-            let pixel = match *px {
-                [g] => [g, g, g, 255],
-                [g, a] => [g, g, g, a],
-                [r, g, b] => [r, g, b, 255],
-                [r, g, b, a] => [r, g, b, a],
-                _ => return,
-            };
-            let to = (at as usize * side + col as usize) * 4;
+            let to = (at as usize * side_usize + col as usize) * 4;
             if let Some(out) = rgba.get_mut(to..to + 4) {
                 out.copy_from_slice(&pixel);
             }
         }
     };
-    let last = top.saturating_add(SIDE).min(height);
+    let last = top.saturating_add(side).min(height);
     if interlaced {
         let mut frame = vec![0; reader.output_buffer_size()];
         let line = reader.next_frame(&mut frame).ok()?.line_size;
@@ -187,5 +189,34 @@ fn window(shot: &Png, x: u32, y: u32) -> Option<Reference> {
             put(row, data.data());
         }
     }
-    Some(Reference { left, top, rgba })
+    Some(rgba)
+}
+
+/// Decodes a PNG that must be exactly `side`×`side`, returning 8-bit RGBA.
+pub(crate) fn decode_rgba_exact(bytes: &[u8], side: u32) -> Option<Vec<u8>> {
+    let (w, h) = png_dimensions(bytes)?;
+    if (w, h) != (side, side) {
+        return None;
+    }
+    crop_rgba(&Png(bytes.to_vec()), 0, 0, side)
+}
+
+fn color_channels(color: png::ColorType) -> Option<usize> {
+    match color {
+        png::ColorType::Grayscale => Some(1),
+        png::ColorType::GrayscaleAlpha => Some(2),
+        png::ColorType::Rgb => Some(3),
+        png::ColorType::Rgba => Some(4),
+        png::ColorType::Indexed => None,
+    }
+}
+
+fn to_rgba(px: &[u8]) -> Option<[u8; 4]> {
+    match *px {
+        [g] => Some([g, g, g, 255]),
+        [g, a] => Some([g, g, g, a]),
+        [r, g, b] => Some([r, g, b, 255]),
+        [r, g, b, a] => Some([r, g, b, a]),
+        _ => None,
+    }
 }

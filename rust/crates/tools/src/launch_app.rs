@@ -9,6 +9,10 @@ use crate::registry::{CallError, Effect, Tool, ToolOutput, ToolSpec};
 pub struct LaunchApp;
 
 impl Tool for LaunchApp {
+    fn name(&self) -> &'static str {
+        "launch_app"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -25,14 +29,13 @@ impl Tool for LaunchApp {
             },
             "required": ["app"],
         });
-        ToolSpec {
-            name: "launch_app",
-            description: "Start an installed app on your screen. Returns once its window is \
-                          there: it fills the screen, in front of any other. The app, and \
-                          everything it starts, ends with your session."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "launch_app",
+            "Start an installed app on your screen. Returns once its window is \
+             there: it fills the screen, in front of any other. The app, and \
+             everything it starts, ends with your session.",
+            schema,
+        )
     }
 
     fn effect(&self) -> Effect {

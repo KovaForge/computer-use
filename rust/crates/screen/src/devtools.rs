@@ -183,12 +183,16 @@ async fn read(
     let mut chunk = vec![0; 64 << 10];
     while let Ok(n @ 1..) = from.read(&mut chunk).await {
         buffer.extend_from_slice(&chunk[..n]);
-        while let Some(end) = buffer.iter().position(|b| *b == 0) {
-            let message: Vec<u8> = buffer.drain(..=end).collect();
-            let Ok(message) = serde_json::from_slice::<Value>(&message[..end]) else {
-                continue;
-            };
-            deliver(message, &waiting, &events);
+        let mut pos = 0;
+        while let Some(rel) = buffer[pos..].iter().position(|b| *b == 0) {
+            let end = pos + rel;
+            if let Ok(message) = serde_json::from_slice::<Value>(&buffer[pos..end]) {
+                deliver(message, &waiting, &events);
+            }
+            pos = end + 1;
+        }
+        if pos > 0 {
+            buffer.drain(..pos);
         }
         if buffer.len() > MAX_MESSAGE {
             break;

@@ -77,7 +77,7 @@ impl ActionLog {
         SessionLog {
             log: self.clone(),
             session: id.get(),
-            file: self.dir.join(format!("{name}.jsonl")),
+            file: self.file(id.get()),
             name,
             agent: OnceLock::new(),
             pictures: AtomicU64::new(0),

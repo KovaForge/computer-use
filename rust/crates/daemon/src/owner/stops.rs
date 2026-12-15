@@ -161,18 +161,20 @@ impl State {
             }
         }
         self.finish_calls();
-        let stops = &self.stops;
-        for waiter in &mut self.stop_waiters {
-            waiter
-                .sessions
-                .retain(|id| stops.get(*id).is_some_and(|s| s.run == Run::Stopping));
-        }
-        let (done, waiting) = std::mem::take(&mut self.stop_waiters)
-            .into_iter()
-            .partition(|w| w.sessions.is_empty());
-        self.stop_waiters = waiting;
-        for waiter in done {
-            let _ = waiter.reply.send(Reply::Done(waiter.answer));
+        if !self.stop_waiters.is_empty() {
+            let stops = &self.stops;
+            for waiter in &mut self.stop_waiters {
+                waiter
+                    .sessions
+                    .retain(|id| stops.get(*id).is_some_and(|s| s.run == Run::Stopping));
+            }
+            let (done, waiting) = std::mem::take(&mut self.stop_waiters)
+                .into_iter()
+                .partition(|w| w.sessions.is_empty());
+            self.stop_waiters = waiting;
+            for waiter in done {
+                let _ = waiter.reply.send(Reply::Done(waiter.answer));
+            }
         }
         self.admit_waiting();
     }
@@ -249,7 +251,15 @@ impl State {
                     live.call_stopped = stopped.clone();
                     (live.calls, std::mem::take(&mut live.taken_over))
                 });
-                let pass = Pass::new(id, call, screen, self.tx.clone(), took_over, stopped);
+                let pass = Pass::new(
+                    id,
+                    call,
+                    screen,
+                    self.limits.clone(),
+                    self.tx.clone(),
+                    took_over,
+                    stopped,
+                );
                 Ok(Arc::new(pass) as Arc<dyn Screen>)
             }
             _ => Err(stopped()),

@@ -23,39 +23,38 @@ impl Settle {
     };
 }
 
-/// Waits, from now (the step's call just returned), until two looks in a
-/// row at `screen` show the same pixels, until `settle.limit` has passed, or
-/// until a look fails, whichever comes first. The looks are the replay's
-/// own: not calls, so not logged, recorded or shown.
+/// Waits until two looks in a row at `screen` show the same pixels, until
+/// `settle.limit` has passed, or until a look fails.
 pub(crate) async fn wait(screen: &dyn Screen, settle: Settle) {
     let end = Instant::now() + settle.limit;
-    let Some(mut before) = look(screen).await else {
+    let Ok(mut prev_shot) = screen.screenshot().await else {
+        return;
+    };
+    let Some(mut prev_pixels) = decode(&prev_shot) else {
         return;
     };
     loop {
-        // Real time, not the sum of the intervals: a slow look counts.
         let next = Instant::now() + settle.interval;
         if next >= end {
-            // It hasn't settled: the wait ends at the limit, not before.
             sleep_until(end).await;
             return;
         }
         sleep_until(next).await;
-        let Some(now) = look(screen).await else {
+        let Ok(shot) = screen.screenshot().await else {
             return;
         };
-        if now == before {
+        if shot == prev_shot {
             return;
         }
-        before = now;
+        let Some(now_pixels) = decode(&shot) else {
+            return;
+        };
+        if now_pixels == prev_pixels {
+            return;
+        }
+        prev_shot = shot;
+        prev_pixels = now_pixels;
     }
-}
-
-/// The screen's pixels now: its size and 8-bit samples; `None` if there is
-/// no screenshot or it won't decode.
-async fn look(screen: &dyn Screen) -> Option<Pixels> {
-    let shot = screen.screenshot().await.ok()?;
-    decode(&shot)
 }
 
 #[derive(PartialEq, Eq)]
