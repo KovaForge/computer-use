@@ -127,26 +127,6 @@ impl ScreenChild {
         since: u64,
         gate: &dyn InputGate,
     ) -> Result<(), ScreenError> {
-        self.settle_inner(pipe, Some(since), gate).await
-    }
-
-    /// Waits until apps stop drawing (`idle >= STILL`) without the 200ms
-    /// `REACT` wait — for operations that already painted (e.g. `open_url`
-    /// after `TWO_FRAMES`).
-    pub(crate) async fn settle_idle(
-        &self,
-        pipe: &mut Option<Pipe>,
-        gate: &dyn InputGate,
-    ) -> Result<(), ScreenError> {
-        self.settle_inner(pipe, None, gate).await
-    }
-
-    async fn settle_inner(
-        &self,
-        pipe: &mut Option<Pipe>,
-        since: Option<u64>,
-        gate: &dyn InputGate,
-    ) -> Result<(), ScreenError> {
         let start = Instant::now();
         let mut read = None;
         while !gate.stopped() {
@@ -159,11 +139,8 @@ impl ScreenChild {
                 None => now - start >= READ_LIMIT,
                 Some(read) => {
                     let still = status.idle.min(now - read);
-                    let ready = match since {
-                        Some(before) => status.commits > before || now - read >= REACT,
-                        None => true,
-                    };
-                    (still >= STILL && ready) || now - read >= DRAW_LIMIT
+                    let drew = status.commits > since;
+                    (still >= STILL && (drew || now - read >= REACT)) || now - read >= DRAW_LIMIT
                 }
             };
             if settled {

@@ -134,6 +134,7 @@ impl ScreenChild {
         if gate.stopped() {
             return Ok(());
         }
+        let before_paint = self.status().await?.commits;
         if let Some(watched) = watch
             .latest
             .and_then(|tab| watch.tabs.get(tab))
@@ -147,7 +148,7 @@ impl ScreenChild {
             // A page that can't paint now still gets its turn.
             let _ = unless_stopped(gate, timeout(PAINT_TIME, paint)).await;
         }
-        self.settled_idle(gate).await
+        self.settled_since(before_paint, gate).await
     }
 }
 
