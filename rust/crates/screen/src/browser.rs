@@ -134,6 +134,7 @@ impl ScreenChild {
             return Err(ScreenError("the call was stopped".to_owned()));
         }
         browser.active = Some(tab.clone());
+        let before_nav = self.status().await?.commits;
         let opened = browser.navigate(&tab, &page.url).await?;
         if on_start_page {
             // The history holds only pages the agent opened: Back can't
@@ -151,7 +152,7 @@ impl ScreenChild {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
-        self.settled_idle(&Open).await?;
+        self.settled_since(before_nav, &Open).await?;
         Ok(opened)
     }
 

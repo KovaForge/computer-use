@@ -443,13 +443,6 @@ impl ScreenChild {
         Ok(first)
     }
 
-    /// Waits for apps to stop drawing (`idle >= STILL`) without the 200ms
-    /// `REACT` wait — for operations that already painted.
-    pub(crate) async fn settled_idle(&self, gate: &dyn InputGate) -> Result<(), ScreenError> {
-        let mut pipe = self.pipe.lock().await;
-        self.settle_idle(&mut pipe, gate).await
-    }
-
     /// Waits for apps to draw past `since` and settle, or `REACT` if unchanged.
     pub(crate) async fn settled_since(
         &self,
