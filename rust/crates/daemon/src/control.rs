@@ -42,19 +42,12 @@ async fn answer(stream: UnixStream, owner: Owner, log: Arc<ActionLog>) {
     )
     .await;
     let reply = match (asked, Command::parse(&line)) {
-        (Ok(Ok(_)), Some(Command::Watch)) => owner.watch().await,
-        (Ok(Ok(_)), Some(Command::Stop)) => owner.stop_all().await,
-        (Ok(Ok(_)), Some(Command::Resume)) => owner.resume_all().await,
-        (Ok(Ok(_)), Some(Command::Status)) => owner.status().await,
-        (Ok(Ok(_)), Some(Command::StopOne(agent))) => owner.stop_one(agent).await,
-        (Ok(Ok(_)), Some(Command::ResumeOne(agent))) => owner.resume_one(agent).await,
-        (Ok(Ok(_)), Some(Command::Give)) => owner.give().await,
-        (Ok(Ok(_)), Some(Command::Take(agent))) => owner.take(agent).await,
         (Ok(Ok(_)), Some(Command::Log(agent))) => Some(
             tokio::task::spawn_blocking(move || log.show(&agent))
                 .await
                 .unwrap_or_else(|_| Reply::Refused("The action log couldn't be read.".to_owned())),
         ),
+        (Ok(Ok(_)), Some(cmd)) => owner.control(cmd).await,
         (Ok(Ok(_)), None) => Some(Reply::Refused(format!(
             "unknown command {:?}",
             line.trim_end()

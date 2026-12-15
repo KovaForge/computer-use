@@ -442,22 +442,38 @@ fn socket(report: &mut Report) {
 
 /// A Chromium-family browser for open_url.
 fn browser(report: &mut Report) {
-    if let Some(given) = std::env::var_os("HYPR_COMPUTER_BROWSER").filter(|b| !b.is_empty()) {
-        return report.pass(&format!(
-            "browser: {} (HYPR_COMPUTER_BROWSER)",
-            Path::new(&given).display()
-        ));
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = CHROMIUM_PROGRAMS.iter().find_map(|name| {
-        std::env::split_paths(&path)
+    let is_exec = |p: &Path| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    let find_on_path = |name: &Path| {
+        std::env::split_paths(&path_env)
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(name))
-            .find(|p| {
-                p.metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
-    });
+            .find(|p| is_exec(p))
+    };
+    if let Some(given) = std::env::var_os("HYPR_COMPUTER_BROWSER").filter(|b| !b.is_empty()) {
+        let path = Path::new(&given);
+        let resolved = if path.components().count() == 1 {
+            find_on_path(path)
+        } else {
+            is_exec(path).then(|| path.to_path_buf())
+        };
+        if let Some(found) = resolved {
+            return report.pass(&format!(
+                "browser: {} (HYPR_COMPUTER_BROWSER)",
+                found.display()
+            ));
+        }
+        return report.warn(&format!(
+            "HYPR_COMPUTER_BROWSER ({}) is missing or not executable: open_url won't work",
+            path.display()
+        ));
+    }
+    let found = CHROMIUM_PROGRAMS
+        .iter()
+        .find_map(|name| find_on_path(Path::new(name)));
     match found {
         Some(program) => report.pass(&format!("browser: {}", program.display())),
         None => report.warn(&format!(

@@ -4,6 +4,8 @@
 //! read keys through the keymap the seat sends them, so they read those
 //! characters as typed, with no input method.
 
+use std::collections::HashMap;
+
 use smithay::input::keyboard::xkb::{self, Keycode, Keysym};
 
 /// The US layout, from xkbcommon's own files: what the `evdev` rules give
@@ -27,8 +29,8 @@ pub struct Key {
 pub struct Keymap {
     context: xkb::Context,
     us: Compiled,
-    /// The keymap the seat has: the US layout plus `added`.
-    current: Compiled,
+    /// Present only once non-US symbols have been added; otherwise `us` is used.
+    current: Option<Compiled>,
     added: Vec<Keysym>,
     /// The names of the keys the US layout leaves unused, for `added`.
     spare: Vec<String>,
@@ -51,7 +53,7 @@ impl Keymap {
             .ok_or("the US keymap has no Shift key")?
             .code;
         Ok(Keymap {
-            current: Compiled::new(&context, &source(&[], &[]))?,
+            current: None,
             context,
             us,
             added: Vec::new(),
@@ -67,7 +69,7 @@ impl Keymap {
 
     /// The key that types `sym` in the keymap the seat has now.
     pub fn find(&self, sym: Keysym) -> Option<Key> {
-        self.current.find(sym)
+        self.current.as_ref().unwrap_or(&self.us).find(sym)
     }
 
     pub fn on_us_keyboard(&self, sym: Keysym) -> bool {
@@ -87,7 +89,7 @@ impl Keymap {
             return Ok(false);
         }
         let text = source(syms, &self.spare);
-        self.current = Compiled::new(&self.context, &text)?;
+        self.current = Some(Compiled::new(&self.context, &text)?);
         self.added = syms.to_vec();
         Ok(true)
     }
@@ -108,11 +110,10 @@ fn source(added: &[Keysym], spare: &[String]) -> String {
     format!("xkb_keymap {{\n    {US_LAYOUT}{keys}\n    }};\n}};\n")
 }
 
-/// A keymap, and what its keys type with and without Shift.
+/// A keymap with a pre-indexed O(1) symbol lookup table (plain before shifted).
 struct Compiled {
     keymap: xkb::Keymap,
-    plain: xkb::State,
-    shifted: xkb::State,
+    lookup: HashMap<Keysym, Key>,
 }
 
 impl Compiled {
@@ -128,24 +129,19 @@ impl Compiled {
         let mut shifted = xkb::State::new(&keymap);
         let shift = 1 << keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
         shifted.update_mask(shift, 0, 0, 0, 0, 0);
-        Ok(Compiled {
-            keymap,
-            plain,
-            shifted,
-        })
+        let codes = keymap.min_keycode().raw()..=keymap.max_keycode().raw();
+        let mut lookup = HashMap::with_capacity(256);
+        for (shift, state) in [(false, &plain), (true, &shifted)] {
+            for code in codes.clone().map(Keycode::new) {
+                if let [sym] = state.key_get_syms(code) {
+                    lookup.entry(*sym).or_insert(Key { code, shift });
+                }
+            }
+        }
+        Ok(Compiled { keymap, lookup })
     }
 
-    /// The key that types `sym`, by itself if one does, or with Shift.
-    /// Some keys' second symbol needs another modifier (Pause's Break needs
-    /// Ctrl): those don't count.
     fn find(&self, sym: Keysym) -> Option<Key> {
-        let codes = self.keymap.min_keycode().raw()..=self.keymap.max_keycode().raw();
-        [(false, &self.plain), (true, &self.shifted)]
-            .into_iter()
-            .find_map(|(shift, state)| {
-                codes.clone().map(Keycode::new).find_map(|code| {
-                    (state.key_get_syms(code) == [sym]).then_some(Key { code, shift })
-                })
-            })
+        self.lookup.get(&sym).copied()
     }
 }

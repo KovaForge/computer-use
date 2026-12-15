@@ -84,6 +84,15 @@ const BROWSERS: &[&str] = &[
 /// Whether `name`, a program's file name or a window's app id, is a password manager or a password prompt.
 /// Case-insensitive; true when it contains any of a fixed list of names.
 pub fn is_password_manager(name: &str) -> bool {
+    if name.is_ascii() {
+        let bytes = name.as_bytes();
+        return PASSWORD_MANAGERS.iter().any(|known| {
+            let needle = known.as_bytes();
+            bytes
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+        });
+    }
     let name = name.to_lowercase();
     PASSWORD_MANAGERS.iter().any(|known| name.contains(known))
 }
@@ -91,6 +100,6 @@ pub fn is_password_manager(name: &str) -> bool {
 /// Whether `program` (a file name, or a path, whose file name counts) is a web browser, which only open_url
 /// may start, pointed at the proxy. Case-insensitive, the whole file name.
 pub fn is_browser(program: &str) -> bool {
-    let name = program.rsplit('/').next().unwrap_or(program).to_lowercase();
-    BROWSERS.contains(&name.as_str())
+    let name = program.rsplit('/').next().unwrap_or(program);
+    BROWSERS.iter().any(|b| b.eq_ignore_ascii_case(name))
 }

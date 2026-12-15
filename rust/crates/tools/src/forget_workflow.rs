@@ -1,17 +1,19 @@
 //! `forget_workflow`: delete a saved workflow and its reference images.
 
-use domain::workflows::WorkflowName;
 use ports::{BoxFuture, Screen};
 use serde_json::{Map, Value, json};
 
+use crate::args::invalid;
 use crate::registry::{CallError, Effect, Guard, Tool, ToolOutput, ToolSpec};
+use crate::workflow::{self, NO_STORE};
 
 pub struct ForgetWorkflow;
 
-/// Where workflows go when the daemon has nowhere to keep them.
-const NO_STORE: &str = "there is nowhere to keep workflows: neither HOME nor XDG_DATA_HOME is set";
-
 impl Tool for ForgetWorkflow {
+    fn name(&self) -> &'static str {
+        "forget_workflow"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -24,28 +26,16 @@ impl Tool for ForgetWorkflow {
             "required": ["name"],
             "additionalProperties": false,
         });
-        ToolSpec {
-            name: "forget_workflow",
-            description: "Delete a saved workflow and its reference images. This is final: \
-                          the name is free to save again, but the workflow can't be brought \
-                          back."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "forget_workflow",
+            "Delete a saved workflow and its reference images. This is final: \
+             the name is free to save again, but the workflow can't be brought back.",
+            schema,
+        )
     }
 
     fn effect(&self) -> Effect {
         Effect::Unchecked
-    }
-
-    /// Only the guard runs it, through [`Tool::call_guarded`]: it needs the
-    /// session.
-    fn call<'a>(
-        &'a self,
-        _screen: &'a dyn Screen,
-        _args: Map<String, Value>,
-    ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
-        Box::pin(async { Err(CallError::UnknownTool("forget_workflow".to_owned())) })
     }
 
     fn call_guarded<'a>(
@@ -56,15 +46,11 @@ impl Tool for ForgetWorkflow {
     ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
         Box::pin(async move {
             if let Some(extra) = args.keys().find(|k| *k != "name") {
-                return Err(CallError::InvalidArguments(format!(
+                return Err(invalid(format!(
                     "`{extra}` isn't an argument of forget_workflow: it takes only `name`"
                 )));
             }
-            // A name that isn't a string is as bad as "": the text says what a
-            // name may hold, and never repeats what was sent.
-            let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
-            let name = WorkflowName::parse(name)
-                .map_err(|e| CallError::InvalidArguments(e.to_string()))?;
+            let name = workflow::parse_name(&args)?;
             let Some(store) = guard.session().workflows() else {
                 return Ok(ToolOutput::error(NO_STORE));
             };

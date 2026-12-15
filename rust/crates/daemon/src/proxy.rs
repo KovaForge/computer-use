@@ -152,14 +152,20 @@ async fn read_head(
     mut buffer: Vec<u8>,
 ) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
     let mut chunk = [0; 4096];
+    let mut scanned = 0usize;
     loop {
-        if let Some(end) = find(&buffer, b"\r\n\r\n") {
+        if let Some(rel) = find(&buffer[scanned..], b"\r\n\r\n") {
+            let end = scanned + rel;
+            if end + 4 > MAX_HEAD {
+                return Ok(None);
+            }
             let rest = buffer.split_off(end + 4);
             return Ok(Some((buffer, rest)));
         }
         if buffer.len() > MAX_HEAD {
             return Ok(None);
         }
+        scanned = buffer.len().saturating_sub(3);
         match from.read(&mut chunk).await? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => buffer.extend_from_slice(&chunk[..n]),
@@ -233,9 +239,13 @@ fn closing(head: &[u8]) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Connects to `host` on `port`, but never to the proxy itself.
+/// Connects to `host` on `port` within a shared `CONNECT_TIME` budget,
+/// bounding each individual address attempt so a blackholed IPv6 address
+/// still falls back to IPv4, and never connecting to the proxy itself.
 async fn connect(host: &str, port: u16, own: SocketAddr) -> Result<TcpStream, String> {
-    let addresses = timeout(CONNECT_TIME, lookup_host((host, port)))
+    const PER_ADDR: Duration = Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + CONNECT_TIME;
+    let addresses = tokio::time::timeout_at(deadline, lookup_host((host, port)))
         .await
         .map_err(|_| format!("looking up {host} took too long"))?
         .map_err(|e| format!("can't find {host}: {e}"))?;
@@ -246,7 +256,12 @@ async fn connect(host: &str, port: u16, own: SocketAddr) -> Result<TcpStream, St
         if address.port() == own.port() && (ip.is_loopback() || ip.is_unspecified()) {
             continue;
         }
-        match timeout(CONNECT_TIME, TcpStream::connect(address)).await {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!("connecting to {host} took too long"));
+        }
+        let attempt = deadline.min(now + PER_ADDR);
+        match tokio::time::timeout_at(attempt, TcpStream::connect(address)).await {
             Ok(Ok(site)) => return Ok(site),
             Ok(Err(e)) => last = format!("can't connect to {host}: {e}"),
             Err(_) => last = format!("connecting to {host} took too long"),
@@ -258,13 +273,15 @@ async fn connect(host: &str, port: u16, own: SocketAddr) -> Result<TcpStream, St
 /// The proxy's page for a refused site: 403, naming the host.
 async fn refuse(client: &mut TcpStream, host: &str, why: &str) {
     let host = escape(host);
-    let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Blocked by hypr-computer: \
-         {host}</title></head><body style=\"font-family:sans-serif;margin:3em\">\
-         <h1>hypr-computer blocked {host}</h1><p>{}</p></body></html>",
-        escape(why)
-    );
-    respond(client, 403, "Forbidden", &body).await;
+    error_page(
+        client,
+        403,
+        "Forbidden",
+        &format!("Blocked by hypr-computer: {host}"),
+        &format!("hypr-computer blocked {host}"),
+        why,
+    )
+    .await;
 }
 
 /// An error page for a request the proxy didn't serve.
@@ -274,9 +291,28 @@ async fn answer(client: &mut TcpStream, status: u16, why: &str) {
         431 => "Request Header Fields Too Large",
         _ => "Bad Gateway",
     };
+    error_page(
+        client,
+        status,
+        reason,
+        "hypr-computer's proxy",
+        &format!("hypr-computer's proxy: {reason}"),
+        why,
+    )
+    .await;
+}
+
+async fn error_page(
+    client: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    title: &str,
+    heading: &str,
+    why: &str,
+) {
     let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>hypr-computer's proxy</title>\
-         </head><body><h1>hypr-computer's proxy: {reason}</h1><p>{}</p></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
+         <body style=\"font-family:sans-serif;margin:3em\"><h1>{heading}</h1><p>{}</p></body></html>",
         escape(why)
     );
     respond(client, status, reason, &body).await;

@@ -9,6 +9,10 @@ use crate::registry::{CallError, Tool, ToolOutput, ToolSpec};
 pub struct Key;
 
 impl Tool for Key {
+    fn name(&self) -> &'static str {
+        "key"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -23,15 +27,14 @@ impl Tool for Key {
             },
             "required": ["keys"],
         });
-        ToolSpec {
-            name: "key",
-            description: "Press a key or key combination in the app on your screen. With \
-                          `screenshot: true`, the result also has a screenshot taken after it, so \
-                          you see the result without another call. For several actions in a row, \
-                          such as filling in a form, use `batch`: one call for all of them."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "key",
+            format!(
+                "Press a key or key combination in the app on your screen. {}",
+                args::INPUT_HINT
+            ),
+            schema,
+        )
     }
 
     fn takes_screenshot(&self) -> bool {
@@ -53,18 +56,35 @@ impl Tool for Key {
     }
 
     /// A key that may type a character may be one of a password, typed a
-    /// key at a time: it is kept as one character. Shortcuts are kept whole.
+    /// key at a time: it is kept as one character. Known shortcuts are kept whole;
+    /// unexpected fields or malformed values are redacted to their length.
     fn logged(&self, args: &Map<String, Value>) -> Map<String, Value> {
-        let mut logged = args.clone();
-        if let Some(keys) = logged.get_mut("keys") {
-            match keys.as_str() {
-                Some(combo) if may_type_a_character(combo) => *keys = json!({"characters": 1}),
-                Some(_) => {}
-                None => *keys = args::characters(keys),
-            }
+        let mut logged = Map::new();
+        for (key, value) in args {
+            let safe = match key.as_str() {
+                "keys" => match value.as_str() {
+                    Some(combo) if may_type_a_character(combo) => json!({"characters": 1}),
+                    Some(combo) if is_safe_combo_token(combo) => value.clone(),
+                    _ => args::characters(value),
+                },
+                "screenshot" if value.is_boolean() => value.clone(),
+                _ => args::characters(value),
+            };
+            logged.insert(key.clone(), safe);
         }
         logged
     }
+}
+
+/// Whether `combo` looks like a genuine key/shortcut token (short ASCII
+/// keysym parts without whitespace), not an arbitrary secret pasted after `ctrl+`.
+fn is_safe_combo_token(combo: &str) -> bool {
+    !combo.is_empty()
+        && combo.len() <= 40
+        && !combo.chars().any(char::is_whitespace)
+        && combo
+            .split('+')
+            .all(|part| part.is_empty() || (part.len() <= 16 && part.is_ascii()))
 }
 
 /// Whether pressing `combo` may type a character, as one key of a password

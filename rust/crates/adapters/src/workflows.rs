@@ -20,9 +20,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use domain::workflows::WorkflowName;
 use ports::{WorkflowStoreError, Workflows};
 
-/// The mode of every folder of the store.
-const PRIVATE_DIR: u32 = 0o700;
-/// The mode of every file in it.
+use crate::store::{PRIVATE_DIR, ensure_private_dirs, is_folder, list_folders};
+
 const PRIVATE_FILE: u32 = 0o600;
 
 /// The folder that holds the workflows.
@@ -60,14 +59,7 @@ impl WorkflowStore {
 
     /// Makes the store's folder and the one above it, open to the user only.
     fn make_dirs(&self) -> Result<(), WorkflowStoreError> {
-        let data = self.dir.parent().unwrap_or(&self.dir);
-        if let Some(above) = data.parent() {
-            fs::create_dir_all(above).map_err(|e| io_error(above, &e))?;
-        }
-        for dir in [data, &self.dir] {
-            private_folder(dir).map_err(|e| io_error(dir, &e))?;
-        }
-        Ok(())
+        ensure_private_dirs(&self.dir, io_error)
     }
 
     /// Writes `files` into a new folder `at`, 0700, each file 0600.
@@ -90,20 +82,7 @@ impl WorkflowStore {
 impl Workflows for WorkflowStore {
     fn names(&self) -> Result<Vec<WorkflowName>, WorkflowStoreError> {
         let _serialised = self.serialised();
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io_error(&self.dir, &e)),
-        };
-        let mut names: Vec<WorkflowName> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = WorkflowName::parse(entry.file_name().to_str()?).ok()?;
-                is_folder(&entry.path()).then_some(name)
-            })
-            .collect();
-        names.sort();
-        Ok(names)
+        list_folders(&self.dir, |s| WorkflowName::parse(s).ok(), io_error)
     }
 
     fn read(&self, name: &WorkflowName, file: &str) -> Result<Option<Vec<u8>>, WorkflowStoreError> {
@@ -205,11 +184,6 @@ fn plain(file: &str) -> bool {
     !file.is_empty() && !file.starts_with('.') && !file.contains(['/', '\0'])
 }
 
-/// Whether `path` is a folder itself, not a link to one.
-fn is_folder(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-}
-
 /// Removes whatever is at `path`, if anything: a folder with all it holds,
 /// or a file or a link (not what it points to).
 fn remove_entry(path: &Path) -> io::Result<()> {
@@ -236,18 +210,6 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Flushes a folder's entries to disk.
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
-}
-
-/// Makes `dir` if it is missing, and leaves it open to the user only.
-fn private_folder(dir: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(PRIVATE_DIR).create(dir) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-        _ => {}
-    }
-    if fs::metadata(dir)?.permissions().mode() & 0o7777 != PRIVATE_DIR {
-        fs::set_permissions(dir, Permissions::from_mode(PRIVATE_DIR))?;
-    }
-    Ok(())
 }
 
 fn io_error(path: &Path, e: &io::Error) -> WorkflowStoreError {

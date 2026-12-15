@@ -92,10 +92,11 @@ impl Request {
             Some('/') => path.to_owned(),
             _ => format!("/{path}"),
         };
+        use std::fmt::Write;
         let mut out = format!("{method} {path} {version}\r\n");
         for (name, value) in headers {
-            if !HOP_BY_HOP.contains(&name.to_ascii_lowercase().as_str()) {
-                out.push_str(&format!("{name}: {value}\r\n"));
+            if !HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+                let _ = write!(out, "{name}: {value}\r\n");
             }
         }
         let shown = if host.contains(':') {
@@ -104,9 +105,9 @@ impl Request {
             host.clone()
         };
         if port == 80 {
-            out.push_str(&format!("Host: {shown}\r\n"));
+            let _ = write!(out, "Host: {shown}\r\n");
         } else {
-            out.push_str(&format!("Host: {shown}:{port}\r\n"));
+            let _ = write!(out, "Host: {shown}:{port}\r\n");
         }
         out.push_str("Connection: close\r\n\r\n");
         Ok(Request {
@@ -153,10 +154,15 @@ fn authority(text: &str, default: Option<u16>) -> Result<(String, u16), String> 
 
 /// Exactly three words, one space apart.
 fn words(line: &str) -> Result<[&str; 3], String> {
-    line.split(' ')
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| format!("{line:?} isn't a request line"))
+    let mut parts = line.split(' ');
+    let bad = || format!("{line:?} isn't a request line");
+    let a = parts.next().ok_or_else(bad)?;
+    let b = parts.next().ok_or_else(bad)?;
+    let c = parts.next().ok_or_else(bad)?;
+    if parts.next().is_some() {
+        return Err(bad());
+    }
+    Ok([a, b, c])
 }
 
 /// A method or header name.

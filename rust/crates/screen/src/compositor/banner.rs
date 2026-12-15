@@ -28,8 +28,6 @@ pub struct Banner {
     strips: [Strip; 4],
     /// One pixel of [`COLOUR`], stretched over each strip.
     colour: wl_buffer::WlBuffer,
-    /// Where the picture is in the window, and its size.
-    picture: ((i32, i32), (i32, i32)),
     shown: bool,
 }
 
@@ -60,7 +58,6 @@ impl Banner {
         Self {
             strips: [strip(), strip(), strip(), strip()],
             colour,
-            picture: ((0, 0), (1, 1)),
             shown: false,
         }
     }
@@ -68,7 +65,6 @@ impl Banner {
     /// Follows the picture to `picture`, its place and size in the window.
     /// The strips move with the window's next commit.
     pub fn lay_out(&mut self, picture: ((i32, i32), (i32, i32))) {
-        self.picture = picture;
         let ((x, y), (w, h)) = picture;
         let edge = EDGE.min(w / 2).min(h / 2).max(1);
         let rects = [

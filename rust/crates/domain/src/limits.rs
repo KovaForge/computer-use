@@ -40,11 +40,10 @@ impl Allow {
 /// What an agent asks for, as the guard sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action<'a> {
-    /// A tool that only reads the screen: screenshot.
+    /// A tool that only reads the screen: screenshot, controls, read_screen.
     Look,
-    /// Input to the app whose window is in front: click, move, type, key, scroll, drag. `app` is that app's
-    /// name (the file name of the program launch_app started, or [`BROWSER`]); `None` with no window in
-    /// front, or one no launch of the agent's made.
+    /// Input to the app whose window is in front: click, move, type, key, scroll, drag, press_control, batch.
+    /// `app` is the program file name launch_app started (or [`BROWSER`]); `None` if no window is in front.
     Input { app: Option<&'a str> },
     /// launch_app of `program`: a file name, or a path, whose file name counts.
     Launch { program: &'a str },
@@ -176,7 +175,7 @@ impl Limits {
                         name: name.to_owned(),
                     });
                 }
-                if is_browser(program) {
+                if is_browser(name) {
                     return Err(Refusal::Browser {
                         program: name.to_owned(),
                     });
@@ -213,19 +212,29 @@ impl Limits {
 
 /// Whether the app limit `apps` names `app`.
 fn names(apps: &BTreeSet<String>, app: &str) -> Result<(), Refusal> {
-    let app_lower = app.to_lowercase();
-    if apps.iter().any(|a| a.to_lowercase() == app_lower) {
-        Ok(())
-    } else {
-        Err(Refusal::App {
-            app: app.to_owned(),
-        })
+    if apps.contains(app) || apps.iter().any(|a| a.eq_ignore_ascii_case(app)) {
+        return Ok(());
     }
+    if !app.is_ascii() {
+        let app_lower = app.to_lowercase();
+        if apps.iter().any(|a| a.to_lowercase() == app_lower) {
+            return Ok(());
+        }
+    }
+    Err(Refusal::App {
+        app: app.to_owned(),
+    })
 }
 
 /// Whether the site limit `sites`, if there is one, lists `host`.
 fn lists(sites: Option<&BTreeSet<String>>, host: &str) -> bool {
-    sites.is_none_or(|sites| sites.iter().any(|site| site_matches(site, host)))
+    let Some(sites) = sites else {
+        return true;
+    };
+    let Some(norm_host) = normalize_site(host) else {
+        return false;
+    };
+    site::matches_any(sites, &norm_host)
 }
 
 /// The file name of `program`, a file name or a path.

@@ -43,12 +43,28 @@ pub fn site_matches(site: &str, host: &str) -> bool {
     let (Some(site), Some(host)) = (normalize_site(site), normalize_site(host)) else {
         return false;
     };
-    if is_ip(&site) || is_ip(&host) {
+    matches_normalized(&site, &host, is_ip(&host))
+}
+
+/// Fast path when `norm_host` is already normalized (called once per proxy request).
+pub(super) fn matches_any(sites: &std::collections::BTreeSet<String>, norm_host: &str) -> bool {
+    let host_is_ip = is_ip(norm_host);
+    sites.iter().any(|site| {
+        if is_host_name(site) {
+            matches_normalized(site, norm_host, host_is_ip)
+        } else {
+            normalize_site(site).is_some_and(|s| matches_normalized(&s, norm_host, host_is_ip))
+        }
+    })
+}
+
+fn matches_normalized(site: &str, host: &str, host_is_ip: bool) -> bool {
+    if host_is_ip || is_ip(site) {
         return site == host;
     }
     host == site
         || host
-            .strip_suffix(site.as_str())
+            .strip_suffix(site)
             .is_some_and(|sub| sub.ends_with('.'))
 }
 

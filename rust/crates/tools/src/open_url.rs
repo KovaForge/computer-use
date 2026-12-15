@@ -4,12 +4,16 @@ use domain::profiles::ProfileName;
 use ports::{BoxFuture, Screen, WebPage};
 use serde_json::{Map, Value, json};
 
-use crate::args;
+use crate::args::{self, invalid};
 use crate::registry::{CallError, Effect, Tool, ToolOutput, ToolSpec};
 
 pub struct OpenUrl;
 
 impl Tool for OpenUrl {
+    fn name(&self) -> &'static str {
+        "open_url"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -34,20 +38,18 @@ impl Tool for OpenUrl {
             },
             "required": ["url"],
         });
-        ToolSpec {
-            name: "open_url",
-            description:
-                "Open a web page in the browser on your screen. Returns once the page has \
-                          loaded and is in front, with a screenshot of the page, so you see it \
-                          without another call (`screenshot: false` leaves it out). The browser \
-                          starts the first time, with a fresh profile of your session's own: \
-                          cookies last until your session ends. With `profile`, it starts on a \
-                          profile the user saved instead, and what you sign in to is kept there. \
-                          With `private`, the page opens in a private window, which has none of \
-                          them."
-                    .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "open_url",
+            "Open a web page in the browser on your screen. Returns once the page has \
+             loaded and is in front, with a screenshot of the page, so you see it \
+             without another call (`screenshot: false` leaves it out). The browser \
+             starts the first time, with a fresh profile of your session's own: \
+             cookies last until your session ends. With `profile`, it starts on a \
+             profile the user saved instead, and what you sign in to is kept there. \
+             With `private`, the page opens in a private window, which has none of \
+             them.",
+            schema,
+        )
     }
 
     fn effect(&self) -> Effect {
@@ -69,15 +71,7 @@ impl Tool for OpenUrl {
     ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
         Box::pin(async move {
             let url = web_url(&args)?;
-            let private = match args.get("private") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(private)) => *private,
-                Some(other) => {
-                    return Err(CallError::InvalidArguments(format!(
-                        "`private` must be true or false, not {other}"
-                    )));
-                }
-            };
+            let private = args::flag(&args, "private")?;
             let page = WebPage {
                 url: url.clone(),
                 private,
@@ -90,8 +84,7 @@ impl Tool for OpenUrl {
                     page.url, page.title
                 )),
                 Ok(page) => ToolOutput::text(format!(
-                    "Opened {} ({:?}), but it was still loading when I stopped waiting. \
-                     Take a screenshot to see how far it got.",
+                    "Opened {} ({:?}), still loading when the wait ended.",
                     page.url, page.title
                 )),
                 Err(e) => ToolOutput::error(format!("Couldn't open {url}: {e}")),
@@ -143,7 +136,6 @@ fn origin(url: &str) -> Option<String> {
 /// schemes (`file:`, `javascript:`, `chrome:` and the like) reach past the
 /// web, so they are refused before any browser starts.
 fn web_url(args: &Map<String, Value>) -> Result<String, CallError> {
-    let invalid = |why: String| CallError::InvalidArguments(why);
     let url = match args.get("url") {
         Some(Value::String(url)) => url,
         Some(other) => {
@@ -152,12 +144,12 @@ fn web_url(args: &Map<String, Value>) -> Result<String, CallError> {
             )));
         }
         None => {
-            return Err(invalid(
-                "`url` is required: an http:// or https:// URL".to_owned(),
-            ));
+            return Err(invalid("`url` is required: an http:// or https:// URL"));
         }
     };
-    if has_host(url) {
+    let valid_web = !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && origin(url).is_some_and(|o| o.starts_with("http://") || o.starts_with("https://"));
+    if valid_web {
         Ok(url.clone())
     } else {
         Err(invalid(format!(
@@ -171,31 +163,12 @@ fn profile(args: &Map<String, Value>) -> Result<Option<ProfileName>, CallError> 
     match args.get("profile") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(name)) => ProfileName::parse(name).map(Some).map_err(|why| {
-            CallError::InvalidArguments(format!(
+            invalid(format!(
                 "`profile` must be the name of a profile the user made: {why}"
             ))
         }),
-        Some(other) => Err(CallError::InvalidArguments(format!(
+        Some(other) => Err(invalid(format!(
             "`profile` must be a string, the name of a profile the user made, not {other}"
         ))),
     }
-}
-
-fn has_host(url: &str) -> bool {
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host_port.split(':').next().unwrap_or_default(),
-    };
-    !host.is_empty()
 }

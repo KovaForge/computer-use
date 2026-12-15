@@ -17,6 +17,10 @@ const DIRECTIONS: [(&str, (i32, i32)); 4] = [
 ];
 
 impl Tool for Scroll {
+    fn name(&self) -> &'static str {
+        "scroll"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -29,15 +33,14 @@ impl Tool for Scroll {
             },
             "required": ["x", "y"],
         });
-        ToolSpec {
-            name: "scroll",
-            description: "Scroll with the mouse wheel over (x, y) on your screen. With \
-                          `screenshot: true`, the result also has a screenshot taken after it, so \
-                          you see the result without another call. For several actions in a row, \
-                          such as filling in a form, use `batch`: one call for all of them."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "scroll",
+            format!(
+                "Scroll with the mouse wheel over (x, y) on your screen. {}",
+                args::INPUT_HINT
+            ),
+            schema,
+        )
     }
 
     fn takes_screenshot(&self) -> bool {

@@ -3,12 +3,16 @@
 use ports::{BoxFuture, ControlTarget, Screen};
 use serde_json::{Map, Value, json};
 
-use crate::args;
+use crate::args::{self, invalid};
 use crate::registry::{CallError, Tool, ToolOutput, ToolSpec};
 
 pub struct PressControl;
 
 impl Tool for PressControl {
+    fn name(&self) -> &'static str {
+        "press_control"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -34,16 +38,17 @@ impl Tool for PressControl {
                 "screenshot": args::screenshot_schema(),
             }
         });
-        ToolSpec {
-            name: "press_control",
-            description: "Press a button, tab, link, checkbox or menu item — or fill an editable \
-                          field — by `id` (from `controls`) or by `name`, using accessibility \
-                          actions with a click fallback. Pass `text` to fill a field (`enter: \
-                          true` also presses Return). With `screenshot: true`, ends with a \
-                          screenshot of your screen."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "press_control",
+            format!(
+                "Press a button, tab, link, checkbox or menu item — or fill an editable \
+                 field — by `id` (from `controls`) or by `name`, using accessibility \
+                 actions with a click fallback. Pass `text` to fill a field (`enter: \
+                 true` also presses Return). {}",
+                args::INPUT_HINT
+            ),
+            schema,
+        )
     }
 
     fn takes_screenshot(&self) -> bool {
@@ -63,9 +68,7 @@ impl Tool for PressControl {
                         .and_then(|n| u32::try_from(n).ok())
                         .filter(|n| *n >= 1)
                         .ok_or_else(|| {
-                            CallError::InvalidArguments(format!(
-                                "`id` must be a whole number >= 1, not {v}"
-                            ))
+                            invalid(format!("`id` must be a whole number >= 1, not {v}"))
                         })?,
                 ),
             };
@@ -73,7 +76,7 @@ impl Tool for PressControl {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
                 Some(other) => {
-                    return Err(CallError::InvalidArguments(format!(
+                    return Err(invalid(format!(
                         "`name` must be a non-empty string, not {other}"
                     )));
                 }
@@ -90,20 +93,11 @@ impl Tool for PressControl {
             let text = match args.get("text") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => {
-                    if let Some(c) = s
-                        .chars()
-                        .find(|c| c.is_control() && !matches!(c, '\n' | '\t'))
-                    {
-                        return Err(CallError::InvalidArguments(format!(
-                            "`text` has the control character {c:?}; only \\n and \\t are allowed"
-                        )));
-                    }
+                    args::check_typable(s)?;
                     Some(s.clone())
                 }
                 Some(other) => {
-                    return Err(CallError::InvalidArguments(format!(
-                        "`text` must be a string, not {other}"
-                    )));
+                    return Err(invalid(format!("`text` must be a string, not {other}")));
                 }
             };
             let enter = args::flag(&args, "enter")?;
@@ -114,15 +108,15 @@ impl Tool for PressControl {
         })
     }
 
-    /// `text` may hold sensitive input: keep only its character count in the
-    /// action log, just as `type` does.
+    /// Keep only non-secret known arguments; redact `text` and any unknown key
+    /// so a misspelled key can never leak sensitive input to the action log.
     fn logged(&self, args: &Map<String, Value>) -> Map<String, Value> {
         args.iter()
             .map(|(name, value)| {
-                let kept = if name == "text" {
-                    args::characters(value)
-                } else {
-                    value.clone()
+                let kept = match name.as_str() {
+                    "id" | "name" => value.clone(),
+                    "enter" | "screenshot" if value.is_boolean() => value.clone(),
+                    _ => args::characters(value),
                 };
                 (name.clone(), kept)
             })

@@ -207,14 +207,4 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
     }
 }
 
-impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &wl_data_device_manager::WlDataDeviceManager,
-        _: wl_data_device_manager::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(State: wl_data_device_manager::WlDataDeviceManager);

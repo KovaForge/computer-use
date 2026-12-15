@@ -17,8 +17,7 @@ use std::path::{Path, PathBuf};
 
 use domain::profiles::ProfileName;
 
-/// The mode of every folder of the profiles: the user's alone.
-const PRIVATE: u32 = 0o700;
+use crate::store::{PRIVATE_DIR as PRIVATE, ensure_private_dirs, is_folder, list_folders};
 
 /// Why a profile couldn't be made, found or deleted, in words for the user.
 #[derive(Debug)]
@@ -70,13 +69,7 @@ impl ProfileStore {
 
     /// Makes profile `name`, empty.
     pub fn create(&self, name: &ProfileName) -> Result<PathBuf, StoreError> {
-        let data = self.dir.parent().unwrap_or(&self.dir);
-        if let Some(above) = data.parent() {
-            fs::create_dir_all(above).map_err(|e| io_error(above, &e))?;
-        }
-        for dir in [data, &self.dir] {
-            private_folder(dir).map_err(|e| io_error(dir, &e))?;
-        }
+        ensure_private_dirs(&self.dir, io_error)?;
         let folder = self.folder(name);
         match DirBuilder::new().mode(PRIVATE).create(&folder) {
             Ok(()) => {}
@@ -93,20 +86,7 @@ impl ProfileStore {
 
     /// Every profile's name, sorted.
     pub fn list(&self) -> Result<Vec<ProfileName>, StoreError> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io_error(&self.dir, &e)),
-        };
-        let mut names: Vec<ProfileName> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = ProfileName::parse(entry.file_name().to_str()?).ok()?;
-                is_folder(&entry.path()).then_some(name)
-            })
-            .collect();
-        names.sort();
-        Ok(names)
+        list_folders(&self.dir, |s| ProfileName::parse(s).ok(), io_error)
     }
 
     /// Deletes profile `name` and every file in it, unless it is in use.
@@ -150,23 +130,6 @@ impl ProfileLock {
     pub fn share(&self) -> io::Result<OwnedFd> {
         Ok(self.0.try_clone()?.into())
     }
-}
-
-/// Whether `path` is a folder itself, not a link to one.
-fn is_folder(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-}
-
-/// Makes `dir` if it is missing, and leaves it open to the user only.
-fn private_folder(dir: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(PRIVATE).create(dir) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-        _ => {}
-    }
-    if fs::metadata(dir)?.permissions().mode() & 0o7777 != PRIVATE {
-        fs::set_permissions(dir, Permissions::from_mode(PRIVATE))?;
-    }
-    Ok(())
 }
 
 fn io_error(path: &Path, e: &io::Error) -> StoreError {

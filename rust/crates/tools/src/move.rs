@@ -9,6 +9,10 @@ use crate::registry::{CallError, Tool, ToolOutput, ToolSpec};
 pub struct Move;
 
 impl Tool for Move {
+    fn name(&self) -> &'static str {
+        "move"
+    }
+
     fn spec(&self) -> ToolSpec {
         let schema = json!({
             "type": "object",
@@ -19,16 +23,14 @@ impl Tool for Move {
             },
             "required": ["x", "y"],
         });
-        ToolSpec {
-            name: "move",
-            description: "Move the pointer to (x, y) on your screen without clicking, e.g. to \
-                          hover over something. With `screenshot: true`, the result also has a \
-                          screenshot taken after it, so you see the result without another call. \
-                          For several actions in a row, such as filling in a form, use `batch`: \
-                          one call for all of them."
-                .into(),
-            input_schema: schema.as_object().cloned().unwrap_or_default(),
-        }
+        ToolSpec::new(
+            "move",
+            format!(
+                "Move the pointer to (x, y) on your screen without clicking (e.g. hover). {}",
+                args::INPUT_HINT
+            ),
+            schema,
+        )
     }
 
     fn takes_screenshot(&self) -> bool {

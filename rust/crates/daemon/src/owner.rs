@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use adapters::profiles::{ProfileLock, ProfileStore};
 use adapters::workflows::WorkflowStore;
-use domain::control::Reply;
+use domain::control::{Command, Reply};
 use domain::lifecycle::{Effect, Event, SessionState};
 use domain::limits::{Action, Refusal as LimitRefusal};
 use domain::notice::Notices;
@@ -31,7 +31,6 @@ use tokio_util::sync::CancellationToken;
 use tools::{Admit, Call, Recording, Refusal};
 use tracing::info;
 
-use crate::landing::Landing;
 use crate::limits::LimitsFile;
 use crate::log::{ActionLog, SessionLog};
 
@@ -71,24 +70,10 @@ enum Msg {
     Heard(Heard),
     /// The service didn't answer a session's notice in time.
     NoticeTimeout(SessionId),
-    /// `hypr-computer watch`.
-    Watch(oneshot::Sender<Reply>),
-    /// `hypr-computer stop`.
-    StopAll(oneshot::Sender<Reply>),
-    /// `hypr-computer resume`.
-    ResumeAll(oneshot::Sender<Reply>),
-    /// `hypr-computer status`.
-    Status(oneshot::Sender<Reply>),
-    /// `hypr-computer stop <agent>`.
-    StopOne(String, oneshot::Sender<Reply>),
-    /// `hypr-computer resume <agent>`.
-    ResumeOne(String, oneshot::Sender<Reply>),
+    /// A `hypr-computer` CLI control command.
+    Control(Command, oneshot::Sender<Reply>),
     /// The user gave an input in a session's live view.
     User(SessionId, UserInput),
-    /// `hypr-computer give`.
-    Give(oneshot::Sender<Reply>),
-    /// `hypr-computer take <agent>`.
-    Take(String, oneshot::Sender<Reply>),
     Stop,
     /// Stopping, the owner has waited long enough for the notification
     /// service's answers.
@@ -174,6 +159,7 @@ impl Owner {
             sessions: Sessions::new(),
             clock,
             screens,
+            limits: limits.clone(),
             desktop,
             tx: tx.clone(),
             stops: Stops::new(),
@@ -218,55 +204,10 @@ impl Owner {
         })
     }
 
-    /// `hypr-computer watch`: takes the user to the live views. `None` only
-    /// if the owner has stopped.
-    pub async fn watch(&self) -> Option<Reply> {
-        self.ask(Msg::Watch).await
-    }
-
-    /// `hypr-computer stop`: answers once every agent is stopped. `None`
-    /// only if the owner has stopped.
-    pub async fn stop_all(&self) -> Option<Reply> {
-        self.ask(Msg::StopAll).await
-    }
-
-    /// `hypr-computer resume`. `None` only if the owner has stopped.
-    pub async fn resume_all(&self) -> Option<Reply> {
-        self.ask(Msg::ResumeAll).await
-    }
-
-    /// `hypr-computer status`: which agents are working, stopped or taken
-    /// over. `None` only if the owner has stopped.
-    pub async fn status(&self) -> Option<Reply> {
-        self.ask(Msg::Status).await
-    }
-
-    /// `hypr-computer stop <agent>`: answers once that agent is stopped.
-    /// `None` only if the owner has stopped.
-    pub async fn stop_one(&self, agent: String) -> Option<Reply> {
-        self.ask(|reply| Msg::StopOne(agent, reply)).await
-    }
-
-    /// `hypr-computer resume <agent>`. `None` only if the owner has stopped.
-    pub async fn resume_one(&self, agent: String) -> Option<Reply> {
-        self.ask(|reply| Msg::ResumeOne(agent, reply)).await
-    }
-
-    /// `hypr-computer give`: hands back the screen the user took over.
-    /// `None` only if the owner has stopped.
-    pub async fn give(&self) -> Option<Reply> {
-        self.ask(Msg::Give).await
-    }
-
-    /// `hypr-computer take <agent>`: takes over that agent's screen. `None`
-    /// only if the owner has stopped.
-    pub async fn take(&self, agent: String) -> Option<Reply> {
-        self.ask(|reply| Msg::Take(agent, reply)).await
-    }
-
-    async fn ask(&self, msg: impl FnOnce(oneshot::Sender<Reply>) -> Msg) -> Option<Reply> {
+    /// Runs a `hypr-computer` control command on the owner; `None` if stopped.
+    pub async fn control(&self, command: Command) -> Option<Reply> {
         let (reply, answer) = oneshot::channel();
-        self.tx.send(msg(reply)).ok()?;
+        self.tx.send(Msg::Control(command, reply)).ok()?;
         answer.await.ok()
     }
 
@@ -348,8 +289,7 @@ impl Admit for Gate {
             self.tx
                 .send(Msg::ToolCall(self.id, reply))
                 .map_err(|_| stopping())?;
-            let screen = answer.await.map_err(|_| stopping())??;
-            Ok(Arc::new(Landing::new(screen, self.limits.clone())) as Arc<dyn Screen>)
+            answer.await.map_err(|_| stopping())?
         })
     }
 
@@ -376,6 +316,7 @@ struct State {
     sessions: Sessions<Live>,
     clock: Arc<dyn Clock>,
     screens: Arc<dyn Screens>,
+    limits: Arc<LimitsFile>,
     desktop: Arc<dyn Desktop>,
     /// For the screen tasks to report back on.
     tx: mpsc::UnboundedSender<Msg>,
@@ -432,17 +373,20 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Msg>, mut state: State) {
             Msg::Screen(id, news) => state.news(id, news),
             Msg::Heard(heard) => state.heard(heard),
             Msg::NoticeTimeout(id) => state.notice_timeout(id),
-            Msg::Watch(reply) => state.watch(reply),
-            Msg::StopAll(reply) => state.stop_all(reply),
-            Msg::ResumeAll(reply) => state.resume_all(reply),
-            Msg::Status(reply) => {
-                let _ = reply.send(state.status());
-            }
-            Msg::StopOne(agent, reply) => state.stop_one(&agent, reply),
-            Msg::ResumeOne(agent, reply) => state.resume_one(&agent, reply),
+            Msg::Control(cmd, reply) => match cmd {
+                Command::Watch => state.watch(reply),
+                Command::Stop => state.stop_all(reply),
+                Command::Resume => state.resume_all(reply),
+                Command::Status => {
+                    let _ = reply.send(state.status());
+                }
+                Command::StopOne(agent) => state.stop_one(&agent, reply),
+                Command::ResumeOne(agent) => state.resume_one(&agent, reply),
+                Command::Give => state.give(reply),
+                Command::Take(agent) => state.take(&agent, reply),
+                Command::Log(_) => {}
+            },
             Msg::User(id, input) => state.user_input(id, input),
-            Msg::Give(reply) => state.give(reply),
-            Msg::Take(agent, reply) => state.take(&agent, reply),
             Msg::Stop => stopping = true,
             Msg::GiveUp => return,
         }

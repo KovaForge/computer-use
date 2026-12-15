@@ -211,7 +211,7 @@ impl<K: Copy + Ord> Views<K> {
 
     /// Ready and named session `k` asks for its view, once in its life.
     fn ask(&mut self, k: K) -> Vec<Effect<K>> {
-        let room = self.shown().len() < self.limit;
+        let room = self.sessions.values().filter(|s| s.view.shown()).count() < self.limit;
         let Some(session) = self.sessions.get_mut(&k) else {
             return Vec::new();
         };
