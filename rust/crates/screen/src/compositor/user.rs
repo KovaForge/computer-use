@@ -356,10 +356,15 @@ impl State {
 
     /// Lets go of everything the user holds down on the screen.
     fn release_user(&mut self) {
-        for code in std::mem::take(&mut self.user.held_buttons) {
+        let buttons = std::mem::take(&mut self.user.held_buttons);
+        let keys = std::mem::take(&mut self.user.held_keys);
+        if buttons.is_empty() && keys.is_empty() {
+            return;
+        }
+        for code in buttons {
             self.user_button(code, false);
         }
-        for code in std::mem::take(&mut self.user.held_keys) {
+        for code in keys {
             self.user_key(code, false);
         }
         self.input_given();

@@ -20,6 +20,7 @@ mod dmabuf;
 mod handlers;
 mod keyboard;
 mod keymap;
+mod overlay;
 mod pointer;
 mod reading;
 mod requests;
