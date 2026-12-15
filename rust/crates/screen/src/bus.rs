@@ -31,9 +31,12 @@ const BUS_WAIT: Duration = Duration::from_secs(2);
 const BUS_POLL: Duration = Duration::from_millis(10);
 
 /// What a screen's private buses hold while the screen is alive.
+#[derive(Default)]
 pub(crate) struct ScreenBus {
     /// Address of the screen's private AT-SPI bus (`unix:path=...`), if up.
     pub(crate) a11y_address: Option<String>,
+    /// Cached client connection to the private AT-SPI bus (reconnectable on error).
+    pub(crate) a11y_conn: tokio::sync::Mutex<Option<zbus::Connection>>,
     /// Keeps `org.a11y.Bus` and `org.a11y.Status` exported on the private
     /// session bus for the lifetime of the screen.
     _a11y_portal: Option<zbus::Connection>,
@@ -83,19 +86,13 @@ impl ScreenChild {
 async fn start_buses(screen_dir: &Path, wayland_socket: &Path, group: Pid) -> ScreenBus {
     let Some(dbus_daemon) = find_program(&["dbus-daemon"], &["/usr/bin/dbus-daemon"]) else {
         debug!("dbus-daemon not found; skipping isolated screen bus");
-        return ScreenBus {
-            a11y_address: None,
-            _a11y_portal: None,
-        };
+        return ScreenBus::default();
     };
 
     let runtime = screen_dir.join("run");
     if let Err(e) = ensure_private_dir(&runtime) {
         warn!("can't create {}: {e}", runtime.display());
-        return ScreenBus {
-            a11y_address: None,
-            _a11y_portal: None,
-        };
+        return ScreenBus::default();
     }
 
     let session_sock = runtime.join("bus");
@@ -110,10 +107,7 @@ async fn start_buses(screen_dir: &Path, wayland_socket: &Path, group: Pid) -> Sc
     let session_conf = screen_dir.join("dbus.conf");
     if let Err(e) = write_bus_config(&session_conf, &session_sock, &session_services) {
         warn!("can't write {}: {e}", session_conf.display());
-        return ScreenBus {
-            a11y_address: None,
-            _a11y_portal: None,
-        };
+        return ScreenBus::default();
     }
 
     let env = BusEnv {
@@ -126,10 +120,7 @@ async fn start_buses(screen_dir: &Path, wayland_socket: &Path, group: Pid) -> Sc
     };
     if let Err(e) = spawn_bus(&dbus_daemon, &session_conf, &session_sock, &env).await {
         warn!("can't start isolated session bus: {e}");
-        return ScreenBus {
-            a11y_address: None,
-            _a11y_portal: None,
-        };
+        return ScreenBus::default();
     }
 
     let (a11y_address, a11y_portal) = start_a11y_bus(
@@ -144,6 +135,7 @@ async fn start_buses(screen_dir: &Path, wayland_socket: &Path, group: Pid) -> Sc
 
     ScreenBus {
         a11y_address,
+        a11y_conn: tokio::sync::Mutex::new(None),
         _a11y_portal: a11y_portal,
     }
 }
@@ -328,6 +320,9 @@ async fn spawn_bus(
     env: &BusEnv<'_>,
 ) -> io::Result<()> {
     let mut cmd = Command::new(dbus_daemon);
+    for name in USERS_SESSION {
+        cmd.env_remove(name);
+    }
     cmd.args(["--nofork", "--config-file"])
         .arg(conf)
         .env("WAYLAND_DISPLAY", env.wayland_socket)
@@ -344,21 +339,18 @@ async fn spawn_bus(
     if let Some(cfg) = env.portal_config {
         cmd.env("XDG_CONFIG_HOME", cfg);
     }
-    for name in USERS_SESSION {
-        if *name != "DBUS_SESSION_BUS_ADDRESS" {
-            cmd.env_remove(name);
-        }
-    }
     for (name, value) in WAYLAND_VARS {
         cmd.env(name, value);
     }
     let mut child = cmd.spawn()?;
-    tokio::spawn(async move {
-        let _ = child.wait().await;
-    });
-
     let start = Instant::now();
-    while !socket.exists() {
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(io::Error::other(format!(
+                "dbus-daemon exited ({status}) before creating {}",
+                socket.display()
+            )));
+        }
         if start.elapsed() >= BUS_WAIT {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -371,6 +363,9 @@ async fn spawn_bus(
         }
         tokio::time::sleep(BUS_POLL).await;
     }
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
     Ok(())
 }
 

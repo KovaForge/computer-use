@@ -76,6 +76,8 @@ pub(crate) struct Browser {
     tab: Option<Tab>,
     /// The tab private pages open in, in a window of its own.
     private_tab: Option<Tab>,
+    /// The tab most recently navigated or brought to front.
+    active: Option<Tab>,
     /// The private windows' browser context: off the record, with cookies of
     /// its own, all gone with the browser.
     private: Option<String>,
@@ -131,6 +133,7 @@ impl ScreenChild {
         if gate.stopped() {
             return Err(ScreenError("the call was stopped".to_owned()));
         }
+        browser.active = Some(tab.clone());
         let opened = browser.navigate(&tab, &page.url).await?;
         if on_start_page {
             // The history holds only pages the agent opened: Back can't
@@ -148,7 +151,7 @@ impl ScreenChild {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
-        self.settled(&Open).await?;
+        self.settled_idle(&Open).await?;
         Ok(opened)
     }
 
@@ -262,6 +265,7 @@ impl ScreenChild {
                 devtools: Arc::new(devtools),
                 tab: None,
                 private_tab: None,
+                active: None,
                 private: None,
                 no_window_yet: matches!(launched, Launched::NoWindow { .. }).then_some(before),
                 saved: saved.is_some(),
@@ -341,6 +345,19 @@ impl Browser {
     pub(crate) fn tabs(&self) -> Option<(Arc<DevTools>, Vec<Tab>)> {
         let tabs: Vec<Tab> = self.tab.iter().chain(&self.private_tab).cloned().collect();
         (!self.devtools.closed() && !tabs.is_empty()).then(|| (self.devtools.clone(), tabs))
+    }
+
+    /// Its DevTools pipe and the active tab, if still running.
+    pub(crate) fn active_tab(&self) -> Option<(Arc<DevTools>, Tab)> {
+        if self.devtools.closed() {
+            return None;
+        }
+        let tab = self
+            .active
+            .as_ref()
+            .or(self.tab.as_ref())
+            .or(self.private_tab.as_ref())?;
+        Some((self.devtools.clone(), tab.clone()))
     }
 
     /// The tab `private` or normal pages open in: the last one, if it is
@@ -463,12 +480,49 @@ impl Browser {
             .await?;
         let deadline = Instant::now() + LOAD_TIME;
         let mut events = self.devtools.events();
+        // Auto-accept any `beforeunload` dialog while navigating so dirty web
+        // apps (editors, canvases, forms) don't stall `open_url` for 22s.
+        // RAII guard ensures the task is aborted even if `navigate` is cancelled.
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let mut dialog_events = self.devtools.events();
+        let dismisser = AbortOnDrop(tokio::spawn({
+            let devtools = self.devtools.clone();
+            let sid = tab.session.clone();
+            async move {
+                loop {
+                    match dialog_events.recv().await {
+                        Ok(event) if event.method == CLOSED => break,
+                        Ok(event)
+                            if event.method == "Page.javascriptDialogOpening"
+                                && event.session.as_deref() == Some(sid.as_str())
+                                && event.params["type"] == "beforeunload" =>
+                        {
+                            let _ = devtools
+                                .call(
+                                    "Page.handleJavaScriptDialog",
+                                    json!({"accept": true}),
+                                    Some(&sid),
+                                )
+                                .await;
+                        }
+                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }
+        }));
         // Answered once the server has answered: a slow one is still loading.
         let navigated = self
             .devtools
             .call_within(LOAD_TIME, "Page.navigate", json!({"url": url}), session)
-            .await?;
-        let navigated = navigated.unwrap_or_default();
+            .await;
+        drop(dismisser);
+        let navigated = navigated?.unwrap_or_default();
         if let Some(error) = navigated["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(ScreenError(format!(
                 "the browser couldn't load it: {error}"
