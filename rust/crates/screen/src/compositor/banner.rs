@@ -101,10 +101,14 @@ impl Banner {
 }
 
 impl State {
-    /// Shows or hides the view's banner, if there is a view.
+    /// Shows or hides the view's banner, if there is a view, and hides the
+    /// agent overlay while the user has the screen.
     pub fn show_banner(&mut self, shown: bool) {
         if let Some(view) = &mut self.view {
             view.banner.show(shown);
+            if shown {
+                view.overlay.hide();
+            }
         }
         self.flush_view();
     }
