@@ -8,6 +8,8 @@ use crate::registry::{CallError, Effect, Tool, ToolOutput, ToolSpec};
 
 pub struct Controls;
 
+const DEFAULT_LIMIT: u32 = 150;
+
 impl Tool for Controls {
     fn name(&self) -> &'static str {
         "controls"
@@ -24,16 +26,22 @@ impl Tool for Controls {
                 "role": {
                     "type": "string",
                     "description": "Only list controls whose role contains this word (e.g. button, text, link, menu item)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "default": DEFAULT_LIMIT,
+                    "description": "Maximum controls to return (default 150)."
                 }
             }
         });
         ToolSpec::new(
             "controls",
-            "List interactive controls (buttons, fields, links, tabs, menu items) \
-             of the app in front via its accessibility tree, with numbered ids and \
-             center coordinates. Use `press_control` with an id or name to press or \
-             fill a control without guessing pixels. If the app publishes no \
-             accessibility tree, use `screenshot` instead.",
+            "List interactive controls (buttons, fields, links, tabs, menu items) of the \
+             app or web page in front, with numbered ids and center coordinates. Use \
+             `press_control` with an id or name to press or fill without guessing pixels. \
+             If the app publishes no accessibility tree, use `screenshot` instead.",
             schema,
         )
     }
@@ -50,12 +58,21 @@ impl Tool for Controls {
         Box::pin(async move {
             let find = args::optional_string(&args, "find")?;
             let role = args::optional_string(&args, "role")?;
+            let limit = args::count(&args, "limit", DEFAULT_LIMIT, (1, 500))? as usize;
             Ok(match screen.controls(find, role).await {
                 Ok(Some(list)) if list.is_empty() => {
                     ToolOutput::text("No matching accessibility controls found.")
                 }
                 Ok(Some(list)) => {
-                    let lines: Vec<String> = list.iter().map(format_control).collect();
+                    let total = list.len();
+                    let mut lines: Vec<String> =
+                        list.iter().take(limit).map(format_control).collect();
+                    if total > limit {
+                        lines.push(format!(
+                            "… ({} more controls; filter with `find` or `role`)",
+                            total - limit
+                        ));
+                    }
                     ToolOutput::text(lines.join("\n"))
                 }
                 Ok(None) => ToolOutput::text(

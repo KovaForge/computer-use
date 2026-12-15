@@ -265,23 +265,30 @@ impl State {
         else {
             return;
         };
+        let memory = match view.memory.try_clone() {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("hypr-computer-screen: the live view can't draw: {e}");
+                return;
+            }
+        };
         // Argb8888 is what the desktop calls Xrgb8888: B, G, R, then a byte
         // it ignores.
-        let pixels = match self.pixels(Fourcc::Argb8888) {
-            Ok(pixels) => pixels,
+        let wrote = self.with_pixels(Fourcc::Argb8888, |pixels| {
+            memory.write_all_at(pixels, (free * FRAME_BYTES) as u64)
+        });
+        match wrote {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("hypr-computer-screen: the live view can't draw: {e}");
+                return;
+            }
             Err(why) => {
                 eprintln!("hypr-computer-screen: the live view can't draw: {why}");
                 return;
             }
-        };
-        let Some(view) = &mut self.view else { return };
-        if let Err(e) = view
-            .memory
-            .write_all_at(&pixels, (free * FRAME_BYTES) as u64)
-        {
-            eprintln!("hypr-computer-screen: the live view can't draw: {e}");
-            return;
         }
+        let Some(view) = &mut self.view else { return };
         view.busy[free] = true;
         view.wanted = false;
         view.shown = Some(frame);

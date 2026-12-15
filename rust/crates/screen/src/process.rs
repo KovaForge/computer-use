@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use domain::SessionId;
 use ports::{
-    Action, AppCommand, BoxFuture, Control, ControlTarget, InputGate, Launched, OpenedPage, Png,
-    PressedControl, Screen, ScreenError, ScreenProcess, Screens, UserInput, ViewNotice, WebPage,
+    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, InputGate, Launched,
+    OpenedPage, Png, PressedControl, Screen, ScreenError, ScreenProcess, Screens, UserInput,
+    ViewNotice, WebPage,
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -185,6 +186,7 @@ pub(crate) struct Pipe {
 /// What the screen answered.
 enum Answer {
     Png(Vec<u8>),
+    Raw(Vec<u8>),
     Status(Status),
     Done(u64),
 }
@@ -224,9 +226,21 @@ impl Pipe {
                     .map_err(|e| ScreenError(format!("can't read from the screen: {e}")))?;
                 Ok(Ok(Answer::Png(bytes)))
             }
+            (Request::Crop { .. }, Some(Reply::Raw(len))) if len <= MAX_REPLY => {
+                let mut bytes = vec![0; len];
+                self.stdout
+                    .read_exact(&mut bytes)
+                    .await
+                    .map_err(|e| ScreenError(format!("can't read from the screen: {e}")))?;
+                Ok(Ok(Answer::Raw(bytes)))
+            }
             (Request::Status, Some(Reply::Status(status))) => Ok(Ok(Answer::Status(status))),
             (
-                Request::Act(_) | Request::Press(_) | Request::Release(_) | Request::View(_),
+                Request::Act(_)
+                | Request::Press(_)
+                | Request::Moves(_)
+                | Request::Release(_)
+                | Request::View(_),
                 Some(Reply::Done(commits)),
             ) => Ok(Ok(Answer::Done(commits))),
             (_, Some(Reply::Error(why))) => Ok(Err(why)),
@@ -288,7 +302,31 @@ impl ScreenChild {
         }
     }
 
-    /// Does `action` and waits for the app's response, as [`Self::act_then_settle`];
+    async fn crop_patch(&self, x: u32, y: u32, side: u32) -> Result<CropPatch, ScreenError> {
+        let (width, height) = SIZE;
+        let expected = (side as usize)
+            .checked_mul(side as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| ScreenError(format!("invalid crop side {side}")))?;
+        let start = |at: u32, size: u32| at.saturating_sub(side / 2).min(size.saturating_sub(side));
+        let (left, top) = (start(x, width), start(y, height));
+        match self
+            .ask_on(
+                &mut *self.pipe.lock().await,
+                &Request::Crop { left, top, side },
+            )
+            .await?
+        {
+            Answer::Raw(rgba) if rgba.len() == expected => Ok(CropPatch { left, top, rgba }),
+            Answer::Raw(rgba) => Err(ScreenError(format!(
+                "the screen returned {} crop bytes, expected {expected}",
+                rgba.len()
+            ))),
+            _ => Err(mismatch()),
+        }
+    }
+
+    /// Does `action` and waits for the app's response, as [`Self::act_batch_then_settle`];
     /// then, if the browser was in front and the input sent one of its tabs
     /// to a new page, waits until that page has loaded (see `navigation`).
     pub(crate) async fn act_and_settle(
@@ -296,45 +334,90 @@ impl ScreenChild {
         action: Action,
         gate: &dyn InputGate,
     ) -> Result<(), ScreenError> {
-        let watch = self.watch_navigation().await;
-        self.act_then_settle(action, gate).await?;
+        let watch = if matches!(action, Action::Move(_) | Action::Drag(_)) {
+            None
+        } else {
+            self.watch_navigation().await
+        };
+        self.act_batch_then_settle(vec![action], gate).await?;
         match watch {
             Some(watch) => self.follow_navigation(watch, gate).await,
             None => Ok(()),
         }
     }
 
-    /// Does `action`, asking `gate` before each of its inputs but a release,
-    /// then holds the pipe until the screen has settled, so no other call
-    /// sees the screen before the app has drawn its response. Refused, it
-    /// releases the button it holds, if any, and fails.
-    async fn act_then_settle(
+    /// Does `action` through `gate` and waits only for the app to read it
+    /// (skipping `settle`), used for intermediate steps of a `batch`.
+    pub(crate) async fn act_fast(
         &self,
         action: Action,
         gate: &dyn InputGate,
     ) -> Result<(), ScreenError> {
+        let watch = if matches!(action, Action::Move(_) | Action::Drag(_)) {
+            None
+        } else {
+            self.watch_navigation().await
+        };
+        {
+            let mut pipe = self.pipe.lock().await;
+            self.send_parts(&mut pipe, vec![action], gate).await?;
+            self.wait_read(&mut pipe, gate).await?;
+        }
+        match watch {
+            Some(watch) => self.follow_navigation(watch, gate).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Does `actions`, asking `gate` before each input part (except release),
+    /// waiting for the app to read between parts, and settling once at the end.
+    async fn act_batch_then_settle(
+        &self,
+        actions: Vec<Action>,
+        gate: &dyn InputGate,
+    ) -> Result<(), ScreenError> {
         let mut pipe = self.pipe.lock().await;
-        let mut since = 0;
-        // Where the left button is held down.
+        let first = self.send_parts(&mut pipe, actions, gate).await?;
+        if let Some(since) = first {
+            self.settle(&mut pipe, since, gate).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends every part of `actions` through `gate` on `pipe`, returning the
+    /// commit count before the first part was processed by the app.
+    async fn send_parts(
+        &self,
+        pipe: &mut Option<Pipe>,
+        actions: Vec<Action>,
+        gate: &dyn InputGate,
+    ) -> Result<Option<u64>, ScreenError> {
+        let mut all_parts = Vec::new();
+        for action in actions {
+            all_parts.extend(parts(action)?);
+        }
+        let mut first = None;
         let mut held = None;
-        for (n, part) in parts(action)?.into_iter().enumerate() {
+        for (n, part) in all_parts.into_iter().enumerate() {
             if n > 0 {
-                self.wait_read(&mut pipe, gate).await?;
+                self.wait_read(pipe, gate).await?;
             }
             let release = matches!(part, Request::Release(_));
             if !release && !gate.ask(matches!(part, Request::Press(_))).await {
                 if let Some(at) = held {
-                    self.ask_on(&mut pipe, &Request::Release(at)).await?;
+                    self.ask_on(pipe, &Request::Release(at)).await?;
                 }
                 return Err(ScreenError("the input was stopped".to_owned()));
             }
-            since = match self.ask_on(&mut pipe, &part).await? {
+            let commits = match self.ask_on(pipe, &part).await? {
                 Answer::Done(commits) => commits,
                 _ => return Err(mismatch()),
             };
-            held = match part {
-                Request::Press(at) => Some(at),
-                Request::Act(Action::Move(at)) if held.is_some() => Some(at),
+            first.get_or_insert(commits);
+            held = match &part {
+                Request::Press(at) => Some(*at),
+                Request::Act(Action::Move(at)) if held.is_some() => Some(*at),
+                Request::Moves(pts) if held.is_some() => pts.last().copied().or(held),
                 Request::Release(_) => None,
                 _ => held,
             };
@@ -342,7 +425,7 @@ impl ScreenChild {
                 gate.released().await;
             }
         }
-        self.settle(&mut pipe, since, gate).await
+        Ok(first)
     }
 
     /// Waits until what the apps are drawing now is on the screen, so the
@@ -419,6 +502,19 @@ impl Screen for ScreenChild {
 
     fn act(&self, action: Action) -> BoxFuture<'_, Result<(), ScreenError>> {
         Box::pin(self.act_and_settle(action, &Open))
+    }
+
+    fn act_fast(&self, action: Action) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(self.act_fast(action, &Open))
+    }
+
+    fn reference_crop(
+        &self,
+        x: u32,
+        y: u32,
+        side: u32,
+    ) -> BoxFuture<'_, Result<Option<CropPatch>, ScreenError>> {
+        Box::pin(async move { self.crop_patch(x, y, side).await.map(Some) })
     }
 
     fn launch(&self, app: AppCommand) -> BoxFuture<'_, Result<Launched, ScreenError>> {
@@ -520,6 +616,14 @@ impl ScreenProcess for ScreenChild {
         gate: &'a dyn InputGate,
     ) -> BoxFuture<'a, Result<(), ScreenError>> {
         Box::pin(self.act_and_settle(action, gate))
+    }
+
+    fn act_fast_gated<'a>(
+        &'a self,
+        action: Action,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<(), ScreenError>> {
+        Box::pin(self.act_fast(action, gate))
     }
 
     fn open_page_gated(

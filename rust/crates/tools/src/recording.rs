@@ -67,7 +67,6 @@ pub struct Reference {
 }
 
 impl Recording {
-    /// Empty.
     pub fn new() -> Self {
         Self::default()
     }
@@ -120,12 +119,18 @@ pub(crate) async fn reference(
     args: &Map<String, Value>,
     screen: &dyn Screen,
 ) -> Option<Reference> {
-    let (x, y) = match tool {
-        "click" | "scroll" => ("x", "y"),
-        "drag" => ("x1", "y1"),
+    let target = match tool {
+        "click" | "scroll" => args::point(args, "x", "y").ok()?,
+        "drag" => crate::drag::parse_points(args).ok()?.into_iter().next()?,
         _ => return None,
     };
-    let target = args::point(args, x, y).ok()?;
+    if let Ok(Some(patch)) = screen.reference_crop(target.x, target.y, SIDE).await {
+        return Some(Reference {
+            left: patch.left,
+            top: patch.top,
+            rgba: patch.rgba,
+        });
+    }
     let shot = screen.screenshot().await.ok()?;
     window(&shot, target.x, target.y)
 }

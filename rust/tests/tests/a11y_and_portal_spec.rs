@@ -163,4 +163,31 @@ fn press_control_redacts_text_in_the_action_log() {
         json!({"characters": secret.len()}),
         "{logged_press}"
     );
+
+    // Unknown/misspelled keys are redacted too so secrets never leak to disk.
+    let typo_secret = "never-log-this-typo-secret";
+    let _ = shim.call("press_control", json!({"id": 1, "value": typo_secret}));
+    let entries: Vec<String> = fs::read_dir(&log_dir)
+        .unwrap()
+        .filter_map(|e| fs::read_to_string(e.ok()?.path()).ok())
+        .collect();
+    let combined = entries.join("\n");
+    assert!(
+        !combined.contains(typo_secret),
+        "press_control leaked unknown key into the action log: {combined}"
+    );
+}
+
+#[test]
+fn press_control_requires_id_or_name() {
+    let env = Env::new();
+    let _daemon = Daemon::start(&env);
+    let mut shim = agent(&env);
+
+    let reply = shim.call("press_control", json!({}));
+    assert_eq!(
+        reply["isError"],
+        json!(true),
+        "missing id and name must fail cleanly: {reply}"
+    );
 }

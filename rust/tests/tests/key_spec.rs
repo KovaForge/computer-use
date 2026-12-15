@@ -180,3 +180,73 @@ fn a_key_combination_reaches_a_terminal() {
         "ctrl+d didn't end cat's input"
     );
 }
+
+#[test]
+fn key_repeat_presses_multiple_times_and_rejects_bad_repeat() {
+    let mut a = Agent::with_probe();
+    a.probe.wait_keyboard_focus();
+
+    for bad in [json!(0), json!(51), json!(-1), json!("3")] {
+        let mark = a.probe.mark();
+        let reply = a
+            .shim
+            .call("key", json!({"keys": "BackSpace", "repeat": bad}));
+        assert!(
+            reply.is_error(),
+            "bad repeat {bad} must fail: {}",
+            reply.raw
+        );
+        let events = a.probe.settle(mark);
+        assert!(
+            non_modifier_presses(&events).is_empty(),
+            "bad repeat sent keys: {events:?}"
+        );
+    }
+
+    let mark = a.probe.mark();
+    let ok = a
+        .shim
+        .call("key", json!({"keys": "BackSpace", "repeat": 4}));
+    assert!(!ok.is_error(), "repeat=4 failed: {}", ok.raw);
+    a.probe.wait_for(mark, |e| {
+        non_modifier_presses(e).len() >= 4 && all_keys_released(e)
+    });
+    let events = a.probe.settle(mark);
+    let names: Vec<String> = non_modifier_presses(&events)
+        .into_iter()
+        .map(|(_, name, _)| name)
+        .collect();
+    assert_eq!(
+        names,
+        ["BackSpace", "BackSpace", "BackSpace", "BackSpace"],
+        "expected 4 BackSpace presses: {events:?}"
+    );
+}
+
+#[test]
+fn batch_rejects_invalid_press_control_before_running_earlier_steps() {
+    let mut a = Agent::with_probe();
+    a.probe.wait_keyboard_focus();
+    let mark = a.probe.mark();
+
+    let reply = a.shim.call(
+        "batch",
+        json!({
+            "steps": [
+                {"action": "key", "keys": "a"},
+                {"action": "press_control"}
+            ],
+            "screenshot": false
+        }),
+    );
+    assert!(
+        reply.is_error(),
+        "batch with invalid press_control step must fail: {}",
+        reply.raw
+    );
+    let events = a.probe.settle(mark);
+    assert!(
+        non_modifier_presses(&events).is_empty(),
+        "step 1 ran despite invalid step 2: {events:?}"
+    );
+}

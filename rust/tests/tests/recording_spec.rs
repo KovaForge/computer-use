@@ -404,6 +404,13 @@ async fn a_drag_has_its_reference_around_where_it_presses() {
     let got = only_reference(&s);
     assert_eq!((got.left, got.top), (1216, 736));
     assert_eq!(got, expected(1275, 795, 0));
+    let s = Session::new();
+    s.ok(
+        "drag",
+        json!({"points": [[400, 250], [520, 280], [640, 220]]}),
+    )
+    .await;
+    assert_eq!(only_reference(&s), expected(400, 250, 0));
 }
 
 #[tokio::test]

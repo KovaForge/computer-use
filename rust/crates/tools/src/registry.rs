@@ -379,6 +379,16 @@ impl Registry {
         name: &str,
         args: Map<String, Value>,
     ) -> (Result<ToolOutput, CallError>, Outcome) {
+        self.call_logged_mode(session, name, args, true).await
+    }
+
+    async fn call_logged_mode(
+        &self,
+        session: &dyn Admit,
+        name: &str,
+        args: Map<String, Value>,
+        settle: bool,
+    ) -> (Result<ToolOutput, CallError>, Outcome) {
         let tool = self.tool(name);
         // A screenshot after the call, which the tool checks it may take.
         let shot = tool.is_some_and(|t| {
@@ -402,10 +412,10 @@ impl Registry {
             // A `screenshot` that isn't true, false or null is bad arguments
             // before anything else, so it is never read as one or the other.
             Some(tool) if tool.takes_screenshot() => match args::flag(&args, "screenshot") {
-                Ok(_) => run(self, tool, name, session, args).await,
+                Ok(_) => run(self, tool, name, session, args, settle).await,
                 Err(e) => (Err(e), Outcome::Invalid),
             },
-            Some(tool) => run(self, tool, name, session, args).await,
+            Some(tool) => run(self, tool, name, session, args, settle).await,
             None => (
                 Err(CallError::UnknownTool(name.to_owned())),
                 Outcome::Invalid,
@@ -464,8 +474,30 @@ impl<'a> Guard<'a> {
         name: &'b str,
         args: Map<String, Value>,
     ) -> BoxFuture<'b, Result<ToolOutput, CallError>> {
+        self.call_mode(name, args, true)
+    }
+
+    /// Calls tool `name` through the guard without waiting for the screen to
+    /// settle after input (for intermediate steps of a `batch`).
+    pub(crate) fn call_fast<'b>(
+        &'b self,
+        name: &'b str,
+        args: Map<String, Value>,
+    ) -> BoxFuture<'b, Result<ToolOutput, CallError>> {
+        self.call_mode(name, args, false)
+    }
+
+    fn call_mode<'b>(
+        &'b self,
+        name: &'b str,
+        args: Map<String, Value>,
+        settle: bool,
+    ) -> BoxFuture<'b, Result<ToolOutput, CallError>> {
         Box::pin(async move {
-            let (answer, result) = self.registry.call_logged(self.session, name, args).await;
+            let (answer, result) = self
+                .registry
+                .call_logged_mode(self.session, name, args, settle)
+                .await;
             if result == Outcome::Stopped {
                 self.stopped.store(true, Ordering::SeqCst);
             }
@@ -574,6 +606,26 @@ impl Drop for Record<'_> {
     }
 }
 
+/// Routes [`Screen::act`] to [`Screen::act_fast`] for intermediate `batch` steps.
+struct FastScreen<'a>(&'a dyn Screen);
+
+impl Screen for FastScreen<'_> {
+    fn screenshot(&self) -> BoxFuture<'_, Result<Png, ports::ScreenError>> {
+        self.0.screenshot()
+    }
+
+    fn act(&self, action: ports::Action) -> BoxFuture<'_, Result<(), ports::ScreenError>> {
+        self.0.act_fast(action)
+    }
+
+    fn launch(
+        &self,
+        app: ports::AppCommand,
+    ) -> BoxFuture<'_, Result<ports::Launched, ports::ScreenError>> {
+        self.0.launch(app)
+    }
+}
+
 /// Runs `tool`, called `name`, if `session` lets it, and says how that
 /// went. A recorded tool's call that worked is added to the session's
 /// recording, with the reference image taken before the tool acted.
@@ -583,6 +635,7 @@ async fn run(
     name: &str,
     session: &dyn Admit,
     args: Map<String, Value>,
+    settle: bool,
 ) -> (Result<ToolOutput, CallError>, Outcome) {
     let screen = match session.admit_call().await {
         Ok(screen) => screen,
@@ -614,7 +667,13 @@ async fn run(
         session,
         stopped: AtomicBool::new(false),
     };
-    let output = tool.call_guarded(screen.as_ref(), &guard, args).await;
+    let fast_screen = FastScreen(screen.as_ref());
+    let target_screen: &dyn Screen = if settle {
+        screen.as_ref()
+    } else {
+        &fast_screen
+    };
+    let output = tool.call_guarded(target_screen, &guard, args).await;
     if let Some(why) = screen.end_call().await {
         return (Ok(ToolOutput::error(why)), Outcome::Stopped);
     }
