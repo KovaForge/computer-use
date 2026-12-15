@@ -282,9 +282,12 @@ impl Screen for Pass {
                 self.abort().await;
                 return Err(self.refused());
             }
-            let screen = self.screen.clone();
-            self.unless_stopped(async move { screen.press_control(target, text, enter).await })
-                .await
+            let pressed = self
+                .screen
+                .press_control_gated(target, text, enter, self)
+                .await;
+            self.abort().await;
+            pressed
         })
     }
 

@@ -59,6 +59,8 @@ struct Watched {
     following: Option<Following>,
     /// It was closed, crashed or detached.
     gone: bool,
+    /// A JS modal dialog is currently open on this tab, blocking `Runtime.evaluate`.
+    dialog_open: bool,
 }
 
 /// A navigation to a new document in a tab's main frame.
@@ -88,6 +90,7 @@ impl ScreenChild {
                     tab,
                     following: None,
                     gone: false,
+                    dialog_open: false,
                 })
                 .collect(),
             deadline: Instant::now() + LOAD_TIME,
@@ -105,7 +108,12 @@ impl ScreenChild {
         gate: &dyn InputGate,
     ) -> Result<(), ScreenError> {
         watch.catch_up();
-        let sessions: Vec<String> = watch.tabs.iter().map(|w| w.tab.session.clone()).collect();
+        let sessions: Vec<String> = watch
+            .tabs
+            .iter()
+            .filter(|w| !w.gone && !w.dialog_open)
+            .map(|w| w.tab.session.clone())
+            .collect();
         for session in &sessions {
             if gate.stopped() {
                 return Ok(());
@@ -129,7 +137,7 @@ impl ScreenChild {
         if let Some(watched) = watch
             .latest
             .and_then(|tab| watch.tabs.get(tab))
-            .filter(|w| !w.gone)
+            .filter(|w| !w.gone && !w.dialog_open)
         {
             let paint = watch.devtools.call(
                 "Runtime.evaluate",
@@ -139,7 +147,7 @@ impl ScreenChild {
             // A page that can't paint now still gets its turn.
             let _ = unless_stopped(gate, timeout(PAINT_TIME, paint)).await;
         }
-        self.settled(gate).await
+        self.settled_idle(gate).await
     }
 }
 
@@ -272,6 +280,16 @@ impl Watch {
                 if let Some(following) = &mut watched.following {
                     following.done = true;
                 }
+            }
+            // A JS modal dialog blocks load events and `Runtime.evaluate`: return immediately so the agent sees it.
+            "Page.javascriptDialogOpening" => {
+                watched.dialog_open = true;
+                if let Some(following) = &mut watched.following {
+                    following.done = true;
+                }
+            }
+            "Page.javascriptDialogClosed" => {
+                watched.dialog_open = false;
             }
             // The tab went away: nothing more will load in it.
             "Target.detachedFromTarget"

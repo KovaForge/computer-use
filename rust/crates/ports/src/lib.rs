@@ -379,6 +379,18 @@ pub trait ScreenProcess: Screen {
         page: WebPage,
         gate: Arc<dyn InputGate>,
     ) -> BoxFuture<'_, Result<OpenedPage, ScreenError>>;
+    /// `Screen::press_control`, asking `gate` before any injected input so a
+    /// stop interrupts mid-flight fills or clicks.
+    fn press_control_gated<'a>(
+        &'a self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
+        let _ = gate;
+        self.press_control(target, text, enter)
+    }
     /// `Effect::Teardown`: kills the screen and everything it started, waits
     /// until they are gone, and removes the files they leave. Needs nothing
     /// from the screen itself.
