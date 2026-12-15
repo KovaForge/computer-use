@@ -2,8 +2,11 @@
 //! or SIGINT.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -93,16 +96,32 @@ pub async fn run(
     );
     let catalog = Arc::new(Catalog::new(Registry::builtin()));
     let sessions = TaskTracker::new();
+    // Socket-activated daemons (owned_path is None) can exit cleanly after
+    // their last session ends if an update replaced the binary on disk: the
+    // next connection starts the updated daemon via systemd.
+    let exe_watch = owned_path
+        .is_none()
+        .then(|| ExeWatch::current(stop.clone()))
+        .flatten();
     let commands = tokio::spawn(control::serve(control, owner.clone(), log.clone()));
 
     loop {
         tokio::select! {
+            biased;
             () = stop.cancelled() => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let sweeping = log.clone();
                     tokio::task::spawn_blocking(move || sweeping.sweep());
-                    sessions.spawn(session(stream, owner.clone(), catalog.clone(), log.clone(), stop.child_token()));
+                    let exe_guard = exe_watch.as_ref().map(ExeWatch::enter);
+                    sessions.spawn(session(
+                        stream,
+                        owner.clone(),
+                        catalog.clone(),
+                        log.clone(),
+                        stop.child_token(),
+                        exe_guard,
+                    ));
                 }
                 Err(e) => {
                     // Usually out of file descriptors; don't spin.
@@ -186,6 +205,7 @@ async fn session(
     catalog: Arc<Catalog>,
     log: Arc<ActionLog>,
     stop: CancellationToken,
+    _exe_guard: Option<ExeGuard>,
 ) {
     let connection = stop.child_token();
     let Some(ticket) = owner.open(connection.clone()).await else {
@@ -230,6 +250,55 @@ async fn session(
     // Its requests still queued or running stop with it.
     ended.cancel();
     ticket.end(reason);
+}
+
+/// Identity of the daemon binary as it was when started.
+struct ExeWatch {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    active: AtomicUsize,
+    stop: CancellationToken,
+}
+
+impl ExeWatch {
+    fn current(stop: CancellationToken) -> Option<Arc<Self>> {
+        let path = std::env::current_exe().ok()?;
+        let meta = std::fs::metadata(&path).ok()?;
+        Some(Arc::new(Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            active: AtomicUsize::new(0),
+            stop,
+        }))
+    }
+
+    fn replaced(&self) -> bool {
+        std::fs::metadata(&self.path)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) != (self.dev, self.ino))
+    }
+
+    fn enter(self: &Arc<Self>) -> ExeGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        ExeGuard(Arc::clone(self))
+    }
+}
+
+struct ExeGuard(Arc<ExeWatch>);
+
+impl Drop for ExeGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1
+            && !self.0.stop.is_cancelled()
+            && self.0.replaced()
+        {
+            info!(
+                "daemon binary replaced on disk; exiting after last session so the next connection starts it"
+            );
+            self.0.stop.cancel();
+        }
+    }
 }
 
 /// An agent's connection, which cancels `hung_up` once the agent has closed
