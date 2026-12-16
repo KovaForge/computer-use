@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use domain::limits::is_browser;
 use ports::{
@@ -31,16 +31,23 @@ const TEXT_IFACE: &str = "org.a11y.atspi.Text";
 const EDITABLE_TEXT_IFACE: &str = "org.a11y.atspi.EditableText";
 
 const WALK_TIMEOUT: Duration = Duration::from_secs(3);
+const AX_CACHE_TTL: Duration = Duration::from_millis(500);
 const MAX_NODES: usize = 500;
+const MAX_CDP_SCAN_NODES: usize = 5000;
+const MAX_ATSPI_NODES: usize = 1500;
 const MAX_DEPTH: usize = 32;
 const MAX_VALUE_CHARS: usize = 160;
 const MAX_READ_BYTES: usize = 16 * 1024;
 const MAX_CDP_BOUNDS: usize = 80;
 
 // AT-SPI2 state bits & role codes (atspi-constants.h).
+const STATE_ACTIVE: u32 = 1;
 const STATE_DEFUNCT: u32 = 6;
 const STATE_EDITABLE: u32 = 7;
 const STATE_ENABLED: u32 = 8;
+const STATE_EXPANDED: u32 = 10;
+const STATE_MODAL: u32 = 16;
+const STATE_SELECTED: u32 = 23;
 const STATE_SENSITIVE: u32 = 24;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
@@ -52,16 +59,38 @@ const STATE_LABELS: &[(u32, &str)] = &[
     (20, "pressed"),
 ];
 
+const ROLE_ALERT: u32 = 2;
+const ROLE_CHECK_MENU_ITEM: u32 = 8;
+const ROLE_DIALOG: u32 = 16;
 const ROLE_FRAME: u32 = 23;
+const ROLE_MENU: u32 = 33;
+const ROLE_MENU_BAR: u32 = 34;
+const ROLE_MENU_ITEM: u32 = 35;
 const ROLE_PASSWORD_TEXT: u32 = 40;
+const ROLE_POPUP_MENU: u32 = 41;
+const ROLE_RADIO_MENU_ITEM: u32 = 45;
 const ROLE_WINDOW: u32 = 69;
 const ROLE_APPLICATION: u32 = 75;
+const ROLE_DOCUMENT_TEXT: u32 = 94;
 const ROLE_DOCUMENT_WEB: u32 = 95;
 
 #[derive(Default)]
 pub(crate) struct A11yCache {
     front_pid: Option<u32>,
+    tab_session: Option<String>,
     entries: Vec<CachedControl>,
+    ax_snapshot: Option<CachedAxSnapshot>,
+}
+
+#[derive(Clone)]
+struct CachedAxSnapshot {
+    front_pid: Option<u32>,
+    tab_session: String,
+    commits: u64,
+    fetched_at: Instant,
+    trees: Arc<Vec<FrameTreeNodes>>,
+    viewport: PageViewport,
+    pw_labels: Arc<HashSet<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +133,7 @@ enum ControlBackend {
         session: String,
         backend_node_id: i64,
         viewport: PageViewport,
+        in_child_frame: bool,
     },
 }
 
@@ -185,43 +215,122 @@ fn secret_err(control: &Control) -> ScreenError {
 }
 
 impl ScreenChild {
+    pub(crate) fn clear_a11y_cache(&self) {
+        if let Ok(mut cache) = self.a11y.lock() {
+            cache.front_pid = None;
+            cache.tab_session = None;
+            cache.entries.clear();
+            cache.ax_snapshot = None;
+        }
+    }
+
+    fn clear_ax_snapshot(&self) {
+        if let Ok(mut cache) = self.a11y.lock() {
+            cache.ax_snapshot = None;
+        }
+    }
+
+    async fn cdp_ax_snapshot(&self, devtools: &DevTools, tab: &Tab) -> Option<CachedAxSnapshot> {
+        let status = self.status().await.ok()?;
+        if let Ok(cache) = self.a11y.lock()
+            && let Some(snap) = &cache.ax_snapshot
+            && snap.front_pid == status.front
+            && snap.tab_session == tab.session
+            && snap.commits == status.commits
+            && snap.fetched_at.elapsed() < AX_CACHE_TTL
+        {
+            return Some(snap.clone());
+        }
+        let (trees, (viewport, pw_labels)) = tokio::join!(
+            cdp_fetch_frame_trees(devtools, &tab.session),
+            cdp_page_meta(devtools, &tab.session),
+        );
+        let snap = CachedAxSnapshot {
+            front_pid: status.front,
+            tab_session: tab.session.clone(),
+            commits: status.commits,
+            fetched_at: Instant::now(),
+            trees: Arc::new(trees?),
+            viewport,
+            pw_labels: Arc::new(pw_labels),
+        };
+        if let Ok(mut cache) = self.a11y.lock() {
+            cache.ax_snapshot = Some(snap.clone());
+        }
+        Some(snap)
+    }
+
     pub(crate) async fn list_controls(
         &self,
         find: Option<String>,
         role: Option<String>,
     ) -> Result<Option<Vec<Control>>, ScreenError> {
-        let Some((front_pid, entries)) = self.scan_controls().await? else {
+        let Some((front_pid, tab_session, devtools, mut entries)) = self.scan_controls().await?
+        else {
             return Ok(None);
         };
-        let find_lc = find.as_deref().map(str::to_lowercase);
-        let role_lc = role.as_deref().map(str::to_lowercase);
-        let filtered: Vec<Control> = entries
+        let find_lc = find
+            .as_deref()
+            .map(|q| normalize_ws(q).to_lowercase())
+            .filter(|q| !q.is_empty());
+        let matched_indices: Vec<usize> = entries
             .iter()
-            .map(|e| &e.control)
-            .filter(|c| {
-                role_lc
-                    .as_deref()
-                    .is_none_or(|r| c.role.to_lowercase().contains(r))
+            .enumerate()
+            .filter(|(_, e)| {
+                let c = &e.control;
+                role.as_deref().is_none_or(|r| role_matches(&c.role, r))
                     && find_lc.as_deref().is_none_or(|q| {
                         c.name.to_lowercase().contains(q)
                             || c.value
                                 .as_deref()
-                                .is_some_and(|v| v.to_lowercase().contains(q))
+                                .is_some_and(|v| normalize_ws(v).to_lowercase().contains(q))
                     })
             })
-            .cloned()
+            .map(|(idx, _)| idx)
+            .collect();
+
+        // Populate CDP screen coordinates AFTER filtering so we don't waste up
+        // to 80 CDP round trips on discarded nodes and filtered matches past #80
+        // always get live `@x,y` bounds.
+        if let Some(devtools) = &devtools {
+            for &idx in matched_indices.iter().take(MAX_CDP_BOUNDS) {
+                if let Some(entry) = entries.get_mut(idx)
+                    && let ControlBackend::Cdp {
+                        session,
+                        backend_node_id,
+                        viewport,
+                        in_child_frame,
+                    } = &entry.backend
+                {
+                    entry.control.center = cdp_node_center(
+                        devtools,
+                        session,
+                        *backend_node_id,
+                        *viewport,
+                        *in_child_frame,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let filtered: Vec<Control> = matched_indices
+            .into_iter()
+            .filter_map(|idx| entries.get(idx).map(|e| e.control.clone()))
             .collect();
         if let Ok(mut cache) = self.a11y.lock() {
             cache.front_pid = front_pid;
+            cache.tab_session = tab_session;
             cache.entries = entries;
         }
         Ok(Some(filtered))
     }
 
     pub(crate) async fn read_screen_text(&self) -> Result<Option<String>, ScreenError> {
-        if let Some((devtools, tab)) = self.front_browser_tab().await
-            && let Some(lines) = cdp_read_text(&devtools, &tab).await
+        if let Some((devtools, tab)) = self.front_browser_tab().await?
+            && let Some(snap) = self.cdp_ax_snapshot(&devtools, &tab).await
         {
+            let lines = cdp_read_text_from_snapshot(&snap);
             return Ok(format_lines(lines));
         }
         let Some((conn, app_bus, app_path)) = self.front_accessible().await? else {
@@ -242,6 +351,9 @@ impl ScreenChild {
     ) -> Result<PressedControl, ScreenError> {
         let chosen = match target {
             ControlTarget::Id(id) => {
+                // Sync active browser tab and fail fast if a JS dialog is open
+                // or renderer crashed (also clears stale cached IDs on tab change).
+                let _ = self.front_browser_tab().await?;
                 let current_front = self.status().await?.front;
                 self.a11y
                     .lock()
@@ -258,7 +370,7 @@ impl ScreenChild {
                     })?
             }
             ControlTarget::Name(query) => {
-                let Some((front_pid, entries)) = self.scan_controls().await? else {
+                let Some((front_pid, tab_session, _, entries)) = self.scan_controls().await? else {
                     return Err(ScreenError(
                         "the front app exposes no accessibility controls; use `click` or `type`"
                             .to_owned(),
@@ -270,6 +382,7 @@ impl ScreenChild {
                 let matched = match_by_name(&entries, &query)?;
                 if let Ok(mut cache) = self.a11y.lock() {
                     cache.front_pid = front_pid;
+                    cache.tab_session = tab_session;
                     cache.entries = entries;
                 }
                 matched
@@ -292,11 +405,12 @@ impl ScreenChild {
             return Err(secret_err(&chosen.control));
         }
 
-        match chosen.backend {
+        let res = match chosen.backend {
             ControlBackend::Cdp {
                 session,
                 backend_node_id,
                 viewport,
+                ..
             } => {
                 self.press_cdp_control(
                     &chosen.control,
@@ -327,7 +441,10 @@ impl ScreenChild {
                 )
                 .await
             }
-        }
+        };
+        // Pressing/filling may mutate the DOM even without a full navigation.
+        self.clear_ax_snapshot();
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -341,7 +458,7 @@ impl ScreenChild {
         enter: bool,
         gate: &dyn InputGate,
     ) -> Result<PressedControl, ScreenError> {
-        let Some((devtools, tab)) = self.front_browser_tab().await else {
+        let Some((devtools, tab)) = self.front_browser_tab().await? else {
             return Err(ScreenError(
                 "the browser is no longer the front window; call `controls` again".to_owned(),
             ));
@@ -351,40 +468,76 @@ impl ScreenChild {
                 "the active browser tab changed; call `controls` again".to_owned(),
             ));
         }
-        if text.is_some() && cdp_is_password_node(&devtools, session, backend_node_id).await? {
-            return Err(secret_err(control));
+        if text.is_some() {
+            match cdp_check_password_node(&devtools, session, backend_node_id).await? {
+                PasswordCheck::Gone => return Err(stale_control_err(control.id)),
+                PasswordCheck::Password => return Err(secret_err(control)),
+                PasswordCheck::Regular => {}
+            }
         }
 
         require_gate(gate).await?;
-        let _ = devtools
-            .call(
-                "DOM.scrollIntoViewIfNeeded",
-                json!({"backendNodeId": backend_node_id}),
-                Some(session),
-            )
-            .await;
 
-        let live_center = cdp_node_center(&devtools, session, backend_node_id, viewport).await;
+        // Handle `<option>` selection or filling a `<select>` without leaving a
+        // dangling native dropdown popup open.
+        if matches!(control.role.as_str(), "combo box" | "list item") {
+            match cdp_inspect_select_or_option(&devtools, session, backend_node_id, text.as_deref())
+                .await
+            {
+                SelectAction::Gone => return Err(stale_control_err(control.id)),
+                SelectAction::Error(msg) => return Err(ScreenError(msg)),
+                SelectAction::ReadyToApply => {
+                    let watch = self.watch_navigation().await;
+                    let before = self.status().await?.commits;
+                    let summary = cdp_apply_select_or_option(
+                        &devtools,
+                        session,
+                        backend_node_id,
+                        control,
+                        text.as_deref(),
+                    )
+                    .await?;
+                    let _ = self.settled_since(before, gate).await;
+                    if let Some(watch) = watch {
+                        let _ = self.follow_navigation(watch, gate).await;
+                    }
+                    return Ok(PressedControl { summary });
+                }
+                SelectAction::NotSelect => {}
+            }
+        }
+
+        // Verify live node connectivity, scroll out from under any sticky header
+        // if occluded, and compute exact top-level screen coordinates (including
+        // across same-origin iframes). Never fall back to stale cached coordinates.
+        let target = cdp_prepare_target(&devtools, session, backend_node_id, viewport).await;
 
         if let Some(new_text) = text {
-            if live_center.is_none() {
-                require_gate(gate).await?;
-                devtools
-                    .call(
-                        "DOM.focus",
-                        json!({"backendNodeId": backend_node_id}),
-                        Some(session),
-                    )
-                    .await
-                    .map_err(|e| {
-                        ScreenError(format!(
-                            "couldn't focus control #{} ({:?}): {e}; call `controls` again",
-                            control.id, control.name
-                        ))
-                    })?;
+            match target {
+                TargetStatus::Gone => return Err(stale_control_err(control.id)),
+                TargetStatus::Ready(at) => {
+                    self.act_batch_and_settle(fill_actions(Some(at), &new_text, enter), gate)
+                        .await?;
+                }
+                TargetStatus::Occluded | TargetStatus::NoBounds => {
+                    require_gate(gate).await?;
+                    devtools
+                        .call(
+                            "DOM.focus",
+                            json!({"backendNodeId": backend_node_id}),
+                            Some(session),
+                        )
+                        .await
+                        .map_err(|e| {
+                            ScreenError(format!(
+                                "couldn't focus control #{} ({:?}): {e}; call `controls` again",
+                                control.id, control.name
+                            ))
+                        })?;
+                    self.act_batch_and_settle(fill_actions(None, &new_text, enter), gate)
+                        .await?;
+                }
             }
-            self.act_batch_and_settle(fill_actions(live_center, &new_text, enter), gate)
-                .await?;
             let suffix = if enter { " and pressed Return" } else { "" };
             return Ok(PressedControl {
                 summary: format!(
@@ -397,43 +550,52 @@ impl ScreenChild {
             });
         }
 
-        if let Some(at) = live_center.or(control.center) {
-            self.act_and_settle(
-                Action::Click {
-                    at,
-                    button: Button::Left,
-                    count: 1,
-                },
-                gate,
-            )
-            .await?;
-            return Ok(PressedControl {
-                summary: format!(
-                    "Clicked {} {:?} (#{}) at ({}, {}).",
-                    control.role, control.name, control.id, at.x, at.y
-                ),
-            });
+        match target {
+            TargetStatus::Gone => Err(stale_control_err(control.id)),
+            TargetStatus::Ready(at) => {
+                self.act_and_settle(
+                    Action::Click {
+                        at,
+                        button: Button::Left,
+                        count: 1,
+                    },
+                    gate,
+                )
+                .await?;
+                Ok(PressedControl {
+                    summary: format!(
+                        "Clicked {} {:?} (#{}) at ({}, {}).",
+                        control.role, control.name, control.id, at.x, at.y
+                    ),
+                })
+            }
+            TargetStatus::Occluded | TargetStatus::NoBounds => {
+                require_gate(gate).await?;
+                let watch = self.watch_navigation().await;
+                let before = self.status().await?.commits;
+                if !cdp_dom_click(&devtools, session, backend_node_id).await {
+                    let why = if matches!(target, TargetStatus::Occluded) {
+                        "is occluded by another element and couldn't be activated"
+                    } else {
+                        "has no visible bounds and couldn't be activated"
+                    };
+                    return Err(ScreenError(format!(
+                        "control #{} ({} {:?}) {why}",
+                        control.id, control.role, control.name
+                    )));
+                }
+                let _ = self.settled_since(before, gate).await;
+                if let Some(watch) = watch {
+                    let _ = self.follow_navigation(watch, gate).await;
+                }
+                Ok(PressedControl {
+                    summary: format!(
+                        "Pressed {} {:?} (#{}) via browser.",
+                        control.role, control.name, control.id
+                    ),
+                })
+            }
         }
-
-        require_gate(gate).await?;
-        let watch = self.watch_navigation().await;
-        let before = self.status().await?.commits;
-        if !cdp_dom_click(&devtools, session, backend_node_id).await {
-            return Err(ScreenError(format!(
-                "control #{} ({} {:?}) has no visible bounds and couldn't be activated",
-                control.id, control.role, control.name
-            )));
-        }
-        let _ = self.settled_since(before, gate).await;
-        if let Some(watch) = watch {
-            let _ = self.follow_navigation(watch, gate).await;
-        }
-        Ok(PressedControl {
-            summary: format!(
-                "Pressed {} {:?} (#{}) via browser.",
-                control.role, control.name, control.id
-            ),
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -536,16 +698,33 @@ impl ScreenChild {
         })
     }
 
-    async fn front_browser_tab(&self) -> Option<(Arc<DevTools>, Tab)> {
-        let front = self.status().await.ok()?.front?;
+    async fn front_browser_tab(&self) -> Result<Option<(Arc<DevTools>, Tab)>, ScreenError> {
+        let Some(front) = self.status().await.ok().and_then(|s| s.front) else {
+            return Ok(None);
+        };
         if !self.apps.of(front).is_some_and(|app| is_browser(&app)) {
-            return None;
+            return Ok(None);
         }
-        self.browser
-            .lock()
-            .await
-            .as_ref()
-            .and_then(crate::browser::Browser::active_tab)
+        let mut guard = self.browser.lock().await;
+        let Some(browser) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let Some((devtools, tab, block)) = browser.sync_active_tab().await else {
+            return Ok(None);
+        };
+        drop(guard);
+        if let Ok(mut cache) = self.a11y.lock()
+            && cache.tab_session.as_deref() != Some(tab.session.as_str())
+        {
+            cache.front_pid = None;
+            cache.tab_session = None;
+            cache.entries.clear();
+            cache.ax_snapshot = None;
+        }
+        if let Some(block) = block {
+            return Err(ScreenError(block.agent_message()));
+        }
+        Ok(Some((devtools, tab)))
     }
 
     async fn connect_a11y(&self) -> Result<Option<Connection>, ScreenError> {
@@ -604,14 +783,29 @@ impl ScreenChild {
             .flatten())
     }
 
+    #[allow(clippy::type_complexity)]
     async fn scan_controls(
         &self,
-    ) -> Result<Option<(Option<u32>, Vec<CachedControl>)>, ScreenError> {
+    ) -> Result<
+        Option<(
+            Option<u32>,
+            Option<String>,
+            Option<Arc<DevTools>>,
+            Vec<CachedControl>,
+        )>,
+        ScreenError,
+    > {
         let front_pid = self.status().await?.front;
-        if let Some((devtools, tab)) = self.front_browser_tab().await
-            && let Some(entries) = cdp_scan_controls(&devtools, &tab).await
+        if let Some((devtools, tab)) = self.front_browser_tab().await?
+            && let Some(snap) = self.cdp_ax_snapshot(&devtools, &tab).await
         {
-            return Ok(Some((front_pid, entries)));
+            let entries = cdp_scan_controls_from_snapshot(&tab, &snap);
+            return Ok(Some((
+                front_pid,
+                Some(tab.session),
+                Some(devtools),
+                entries,
+            )));
         }
         let Some((conn, app_bus, app_path)) = self.front_accessible().await? else {
             return Ok(None);
@@ -619,7 +813,7 @@ impl ScreenChild {
         let found = timeout(WALK_TIMEOUT, collect_controls(&conn, app_bus, app_path))
             .await
             .unwrap_or_default();
-        Ok(Some((front_pid, found)))
+        Ok(Some((front_pid, None, None, found)))
     }
 }
 
@@ -639,28 +833,123 @@ fn has_ancestor(mut pid: u32, target: u32) -> bool {
     false
 }
 
+fn stale_control_err(id: u32) -> ScreenError {
+    ScreenError(format!(
+        "Control #{id} is no longer on the page (the page changed); call controls again."
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Chromium DevTools (CDP) Accessibility Bridge
 // ---------------------------------------------------------------------------
 
-async fn cdp_fetch_tree(devtools: &DevTools, session: &str) -> Option<Vec<Value>> {
-    let reply = timeout(
-        WALK_TIMEOUT,
-        devtools.call("Accessibility.getFullAXTree", json!({}), Some(session)),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    reply["nodes"].as_array().cloned()
+struct FrameTreeNodes {
+    is_child: bool,
+    nodes: Vec<Value>,
 }
 
-async fn cdp_resolve_and_call(
+fn is_same_origin_frame(main_origin: &str, child_origin: &str, child_url: &str) -> bool {
+    if child_url == "about:blank"
+        || child_url == "about:srcdoc"
+        || child_url.starts_with("javascript:")
+    {
+        return true;
+    }
+    !main_origin.is_empty()
+        && main_origin != "null"
+        && main_origin != "://"
+        && child_origin == main_origin
+}
+
+fn collect_same_origin_child_frames(node: &Value, main_origin: &str, out: &mut Vec<String>) {
+    let Some(children) = node["childFrames"].as_array() else {
+        return;
+    };
+    for child in children {
+        let frame = &child["frame"];
+        let id = frame["id"].as_str().unwrap_or_default();
+        let origin = frame["securityOrigin"].as_str().unwrap_or_default();
+        let url = frame["url"].as_str().unwrap_or_default();
+        if !id.is_empty() && is_same_origin_frame(main_origin, origin, url) {
+            out.push(id.to_owned());
+            collect_same_origin_child_frames(child, main_origin, out);
+        }
+    }
+}
+
+async fn cdp_same_origin_child_frame_ids(devtools: &DevTools, session: &str) -> Vec<String> {
+    let Ok(Ok(reply)) = timeout(
+        Duration::from_secs(1),
+        devtools.call("Page.getFrameTree", json!({}), Some(session)),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let root = &reply["frameTree"];
+    let main_origin = root["frame"]["securityOrigin"].as_str().unwrap_or_default();
+    let mut ids = Vec::new();
+    collect_same_origin_child_frames(root, main_origin, &mut ids);
+    ids
+}
+
+fn take_nodes(mut reply: Value) -> Option<Vec<Value>> {
+    match reply.as_object_mut()?.remove("nodes")? {
+        Value::Array(nodes) => Some(nodes),
+        _ => None,
+    }
+}
+
+async fn cdp_fetch_frame_trees(devtools: &DevTools, session: &str) -> Option<Vec<FrameTreeNodes>> {
+    let (main_reply, child_ids) = tokio::join!(
+        timeout(
+            WALK_TIMEOUT,
+            devtools.call("Accessibility.getFullAXTree", json!({}), Some(session)),
+        ),
+        cdp_same_origin_child_frame_ids(devtools, session),
+    );
+    let main_nodes = take_nodes(main_reply.ok()?.ok()?)?;
+    let mut trees = Vec::with_capacity(1 + child_ids.len());
+    trees.push(FrameTreeNodes {
+        is_child: false,
+        nodes: main_nodes,
+    });
+    for frame_id in child_ids.into_iter().take(16) {
+        if let Ok(Ok(reply)) = timeout(
+            Duration::from_secs(1),
+            devtools.call(
+                "Accessibility.getFullAXTree",
+                json!({"frameId": frame_id}),
+                Some(session),
+            ),
+        )
+        .await
+            && let Some(nodes) = take_nodes(reply)
+            && !nodes.is_empty()
+        {
+            trees.push(FrameTreeNodes {
+                is_child: true,
+                nodes,
+            });
+        }
+    }
+    Some(trees)
+}
+
+enum ResolveCall {
+    Gone,
+    Failed,
+    Value(Value),
+}
+
+async fn cdp_resolve_and_call_args(
     devtools: &DevTools,
     session: &str,
     backend_node_id: i64,
     function_decl: &str,
-) -> Option<Value> {
-    let resolved = timeout(
+    arguments: Value,
+) -> ResolveCall {
+    let resolved = match timeout(
         Duration::from_secs(1),
         devtools.call(
             "DOM.resolveNode",
@@ -669,20 +958,31 @@ async fn cdp_resolve_and_call(
         ),
     )
     .await
-    .ok()?
-    .ok()?;
-    let object_id = resolved["object"]["objectId"].as_str()?;
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            let msg = e.0.to_lowercase();
+            if msg.contains("no node with given id") || msg.contains("could not find node") {
+                return ResolveCall::Gone;
+            }
+            return ResolveCall::Failed;
+        }
+        Err(_) => return ResolveCall::Failed,
+    };
+    let Some(object_id) = resolved["object"]["objectId"].as_str() else {
+        return ResolveCall::Gone;
+    };
+    let mut params = json!({
+        "objectId": object_id,
+        "functionDeclaration": function_decl,
+        "returnByValue": true
+    });
+    if arguments.is_array() {
+        params["arguments"] = arguments;
+    }
     let res = timeout(
         Duration::from_secs(1),
-        devtools.call(
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": object_id,
-                "functionDeclaration": function_decl,
-                "returnByValue": true
-            }),
-            Some(session),
-        ),
+        devtools.call("Runtime.callFunctionOn", params, Some(session)),
     )
     .await;
     let _ = devtools
@@ -692,10 +992,34 @@ async fn cdp_resolve_and_call(
             Some(session),
         )
         .await;
-    let res = res.ok()?.ok()?;
-    res["exceptionDetails"]
-        .is_null()
-        .then(|| res["result"]["value"].clone())
+    let Ok(Ok(res)) = res else {
+        return ResolveCall::Failed;
+    };
+    if res["exceptionDetails"].is_null() {
+        ResolveCall::Value(res["result"]["value"].clone())
+    } else {
+        ResolveCall::Failed
+    }
+}
+
+async fn cdp_resolve_and_call(
+    devtools: &DevTools,
+    session: &str,
+    backend_node_id: i64,
+    function_decl: &str,
+) -> Option<Value> {
+    match cdp_resolve_and_call_args(
+        devtools,
+        session,
+        backend_node_id,
+        function_decl,
+        Value::Null,
+    )
+    .await
+    {
+        ResolveCall::Value(v) => Some(v),
+        ResolveCall::Gone | ResolveCall::Failed => None,
+    }
 }
 
 async fn cdp_page_meta(devtools: &DevTools, session: &str) -> (PageViewport, HashSet<String>) {
@@ -749,27 +1073,283 @@ return {dpr,vw:innerWidth||1280,vh:innerHeight||800,cx:Math.max(0,outerWidth-inn
     (vp, pw)
 }
 
-async fn cdp_is_password_node(
+enum PasswordCheck {
+    Gone,
+    Password,
+    Regular,
+}
+
+async fn cdp_check_password_node(
     devtools: &DevTools,
     session: &str,
     backend_node_id: i64,
-) -> Result<bool, ScreenError> {
+) -> Result<PasswordCheck, ScreenError> {
     const JS: &str = r#"function(){try{
+if(!this||this.isConnected===false)return 'gone';
 const g=Element.prototype.getAttribute, t=(g.call(this,'type')||'').toLowerCase(), a=(g.call(this,'autocomplete')||'').toLowerCase();
-if(t==='password'||a==='current-password'||a==='new-password'||a==='one-time-code')return true;
+if(t==='password'||a==='current-password'||a==='new-password'||a==='one-time-code')return 'password';
 const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'type');
-if(d&&d.get&&this instanceof HTMLInputElement&&String(d.get.call(this)||'').toLowerCase()==='password')return true;
-const s=getComputedStyle(this);return !!(s&&s.webkitTextSecurity&&s.webkitTextSecurity!=='none');
-}catch(_){return true;}}"#;
-    cdp_resolve_and_call(devtools, session, backend_node_id, JS)
-        .await
-        .and_then(|v| v.as_bool())
-        .ok_or_else(|| {
-            ScreenError(
+if(d&&d.get&&this instanceof HTMLInputElement&&String(d.get.call(this)||'').toLowerCase()==='password')return 'password';
+const s=getComputedStyle(this);
+if(s&&s.webkitTextSecurity&&s.webkitTextSecurity!=='none')return 'password';
+return 'regular';
+}catch(_){return 'password';}}"#;
+    match cdp_resolve_and_call_args(devtools, session, backend_node_id, JS, Value::Null).await {
+        ResolveCall::Gone => Ok(PasswordCheck::Gone),
+        ResolveCall::Value(v) => match v.as_str() {
+            Some("gone") => Ok(PasswordCheck::Gone),
+            Some("regular") => Ok(PasswordCheck::Regular),
+            Some("password") => Ok(PasswordCheck::Password),
+            _ => Err(ScreenError(
                 "couldn't verify whether the target web field is a password input; call `controls` again"
                     .to_owned(),
-            )
-        })
+            )),
+        },
+        ResolveCall::Failed => Err(ScreenError(
+            "couldn't verify whether the target web field is a password input; call `controls` again"
+                .to_owned(),
+        )),
+    }
+}
+
+enum SelectAction {
+    Gone,
+    NotSelect,
+    ReadyToApply,
+    Error(String),
+}
+
+async fn cdp_inspect_select_or_option(
+    devtools: &DevTools,
+    session: &str,
+    backend_node_id: i64,
+    text: Option<&str>,
+) -> SelectAction {
+    const JS: &str = r#"function(wanted){
+if(!this||this.isConnected===false)return {status:'gone'};
+const tag=(this.tagName||'').toUpperCase();
+if(tag==='OPTION'&&wanted===null){
+  const sel=this.closest('select');
+  if(!sel)return {status:'not_select'};
+  if(this.disabled||sel.disabled)return {status:'err',msg:'option or select is disabled'};
+  return {status:'ready'};
+}
+if(tag==='SELECT'&&wanted!==null){
+  if(this.disabled)return {status:'err',msg:'select is disabled'};
+  const q=String(wanted).trim().toLowerCase();
+  const opts=Array.from(this.options||[]);
+  const findOpt=exact=>opts.find(o=>{
+    if(o.disabled)return false;
+    const t=(o.text||'').trim().toLowerCase();
+    const l=(o.label||'').trim().toLowerCase();
+    const v=(o.value||'').trim().toLowerCase();
+    return exact ? (t===q||l===q||v===q) : (q.length>0&&(t.includes(q)||l.includes(q)||v.includes(q)));
+  });
+  const m=findOpt(true)||findOpt(false);
+  if(!m){
+    const avail=opts.slice(0,12).map(o=>JSON.stringify((o.text||o.value||'').trim())).join(', ');
+    return {status:'err',msg:'no option matching '+JSON.stringify(wanted)+'; available options: '+avail};
+  }
+  return {status:'ready'};
+}
+return {status:'not_select'};
+}"#;
+    let args = json!([{"value": text}]);
+    match cdp_resolve_and_call_args(devtools, session, backend_node_id, JS, args).await {
+        ResolveCall::Gone => SelectAction::Gone,
+        ResolveCall::Failed => SelectAction::NotSelect,
+        ResolveCall::Value(v) => match v["status"].as_str() {
+            Some("gone") => SelectAction::Gone,
+            Some("ready") => SelectAction::ReadyToApply,
+            Some("err") => SelectAction::Error(
+                v["msg"]
+                    .as_str()
+                    .unwrap_or("couldn't select option")
+                    .to_owned(),
+            ),
+            _ => SelectAction::NotSelect,
+        },
+    }
+}
+
+async fn cdp_apply_select_or_option(
+    devtools: &DevTools,
+    session: &str,
+    backend_node_id: i64,
+    control: &Control,
+    text: Option<&str>,
+) -> Result<String, ScreenError> {
+    const JS: &str = r#"function(wanted){
+if(!this||this.isConnected===false)return {ok:false,gone:true};
+const tag=(this.tagName||'').toUpperCase();
+if(tag==='OPTION'&&wanted===null){
+  const sel=this.closest('select');
+  if(!sel)return {ok:false,err:'option has no parent select'};
+  if(sel.multiple){this.selected=!this.selected;}
+  else{this.selected=true;sel.value=this.value;}
+  sel.dispatchEvent(new Event('input',{bubbles:true}));
+  sel.dispatchEvent(new Event('change',{bubbles:true}));
+  sel.blur();
+  return {ok:true,label:(this.label||this.textContent||this.value||'').trim()};
+}
+if(tag==='SELECT'&&wanted!==null){
+  const q=String(wanted).trim().toLowerCase();
+  const opts=Array.from(this.options||[]);
+  const findOpt=exact=>opts.find(o=>{
+    if(o.disabled)return false;
+    const t=(o.text||'').trim().toLowerCase();
+    const l=(o.label||'').trim().toLowerCase();
+    const v=(o.value||'').trim().toLowerCase();
+    return exact ? (t===q||l===q||v===q) : (q.length>0&&(t.includes(q)||l.includes(q)||v.includes(q)));
+  });
+  const m=findOpt(true)||findOpt(false);
+  if(!m)return {ok:false,err:'option disappeared'};
+  m.selected=true;
+  this.value=m.value;
+  this.dispatchEvent(new Event('input',{bubbles:true}));
+  this.dispatchEvent(new Event('change',{bubbles:true}));
+  this.blur();
+  return {ok:true,label:(m.text||m.label||m.value||'').trim()};
+}
+return {ok:false,err:'target is no longer a select or option'};
+}"#;
+    let args = json!([{"value": text}]);
+    match cdp_resolve_and_call_args(devtools, session, backend_node_id, JS, args).await {
+        ResolveCall::Gone => Err(stale_control_err(control.id)),
+        ResolveCall::Failed => Err(ScreenError(format!(
+            "couldn't update select control #{} ({:?}); call `controls` again",
+            control.id, control.name
+        ))),
+        ResolveCall::Value(v) => {
+            if v["gone"].as_bool().unwrap_or(false) {
+                return Err(stale_control_err(control.id));
+            }
+            if v["ok"].as_bool().unwrap_or(false) {
+                let label = v["label"].as_str().unwrap_or(&control.name);
+                Ok(format!(
+                    "Selected option {:?} on {} {:?} (#{}).",
+                    label, control.role, control.name, control.id
+                ))
+            } else {
+                Err(ScreenError(
+                    v["err"]
+                        .as_str()
+                        .unwrap_or("couldn't select option")
+                        .to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+enum TargetStatus {
+    Gone,
+    Ready(Point),
+    Occluded,
+    NoBounds,
+}
+
+async fn cdp_prepare_target(
+    devtools: &DevTools,
+    session: &str,
+    backend_node_id: i64,
+    vp: PageViewport,
+) -> TargetStatus {
+    const JS: &str = r#"function(){
+if(!this||this.isConnected===false)return {status:'gone'};
+const doc=this.ownerDocument, win=doc&&doc.defaultView;
+if(!doc||!win)return {status:'gone'};
+const getRect=()=>{
+  const r=this.getBoundingClientRect();
+  return (r&&r.width>0&&r.height>0)?r:null;
+};
+const isHit=(el,hit)=>{
+  if(!hit)return false;
+  if(hit===el||el.contains(hit)||hit.contains(el))return true;
+  if(el.labels){for(const l of el.labels){if(l===hit||l.contains(hit))return true;}}
+  let root=hit.getRootNode&&hit.getRootNode();
+  while(root&&root.host){
+    if(root.host===el||el.contains(root.host))return true;
+    root=root.host.getRootNode&&root.host.getRootNode();
+  }
+  return false;
+};
+const toTop=(lx,ly)=>{
+  let tx=lx, ty=ly, w=win;
+  while(w&&w!==w.top){
+    let fe=null;
+    try{fe=w.frameElement;}catch(_){break;}
+    if(!fe)break;
+    const fr=fe.getBoundingClientRect();
+    const cs=fe.ownerDocument.defaultView.getComputedStyle(fe);
+    tx+=fr.left+(fe.clientLeft||0)+(parseFloat(cs.paddingLeft)||0);
+    ty+=fr.top+(fe.clientTop||0)+(parseFloat(cs.paddingTop)||0);
+    w=w.parent;
+  }
+  return {tx,ty};
+};
+const check=()=>{
+  const r=getRect();
+  if(!r)return {inView:false,occluded:false,tx:0,ty:0};
+  const vx=r.left+r.width*0.5, vy=r.top+r.height*0.5;
+  if(vx<0||vy<0||vx>=win.innerWidth||vy>=win.innerHeight){
+    return {inView:false,occluded:false,tx:0,ty:0};
+  }
+  let occ=!isHit(this,doc.elementFromPoint(vx,vy));
+  const {tx,ty}=toTop(vx,vy);
+  const topW=win.top||win;
+  if(tx<0||ty<0||tx>=topW.innerWidth||ty>=topW.innerHeight){
+    return {inView:false,occluded:false,tx,ty};
+  }
+  if(!occ&&win!==win.top){
+    try{
+      const topHit=win.top.document.elementFromPoint(tx,ty);
+      let fe=win.frameElement, ok=false;
+      while(fe){
+        if(topHit===fe||fe.contains(topHit)){ok=true;break;}
+        fe=fe.ownerDocument.defaultView&&fe.ownerDocument.defaultView.frameElement;
+      }
+      if(!ok&&topHit)occ=true;
+    }catch(_){}
+  }
+  return {inView:true,occluded:occ,tx,ty};
+};
+let info=check();
+if(!info.inView||info.occluded){
+  try{this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}catch(_){}
+  if(win!==win.top){
+    try{win.frameElement&&win.frameElement.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}catch(_){}
+  }
+  info=check();
+}
+if(!info.inView)return {status:'no_bounds'};
+if(info.occluded)return {status:'occluded'};
+return {status:'ready',vx:info.tx,vy:info.ty};
+}"#;
+    match cdp_resolve_and_call_args(devtools, session, backend_node_id, JS, Value::Null).await {
+        ResolveCall::Gone => TargetStatus::Gone,
+        ResolveCall::Failed => TargetStatus::NoBounds,
+        ResolveCall::Value(v) => match v["status"].as_str() {
+            Some("gone") => TargetStatus::Gone,
+            Some("occluded") => TargetStatus::Occluded,
+            Some("ready") => {
+                let (Some(vx), Some(vy)) = (v["vx"].as_f64(), v["vy"].as_f64()) else {
+                    return TargetStatus::NoBounds;
+                };
+                if !(0.0..vp.vw).contains(&vx) || !(0.0..vp.vh).contains(&vy) {
+                    return TargetStatus::NoBounds;
+                }
+                match point_on_screen(
+                    (vx * vp.dpr + vp.cx).round() as i32,
+                    (vy * vp.dpr + vp.cy).round() as i32,
+                ) {
+                    Some(pt) => TargetStatus::Ready(pt),
+                    None => TargetStatus::NoBounds,
+                }
+            }
+            _ => TargetStatus::NoBounds,
+        },
+    }
 }
 
 async fn cdp_dom_click(devtools: &DevTools, session: &str, backend_node_id: i64) -> bool {
@@ -777,7 +1357,7 @@ async fn cdp_dom_click(devtools: &DevTools, session: &str, backend_node_id: i64)
         devtools,
         session,
         backend_node_id,
-        "function(){if(typeof this.click==='function'){this.click();return true;}return false;}",
+        "function(){if(this.isConnected===false)return false;if(typeof this.click==='function'){this.click();return true;}return false;}",
     )
     .await
     .and_then(|v| v.as_bool())
@@ -789,7 +1369,38 @@ async fn cdp_node_center(
     session: &str,
     backend_node_id: i64,
     vp: PageViewport,
+    in_child_frame: bool,
 ) -> Option<Point> {
+    if in_child_frame {
+        const JS: &str = r#"function(){
+if(!this||this.isConnected===false)return null;
+const doc=this.ownerDocument, win=doc&&doc.defaultView;
+if(!doc||!win)return null;
+const r=this.getBoundingClientRect();
+if(!r||r.width<=0||r.height<=0)return null;
+let x=r.left+r.width*0.5, y=r.top+r.height*0.5, w=win;
+while(w&&w!==w.top){
+  let fe=null;
+  try{fe=w.frameElement;}catch(_){break;}
+  if(!fe)break;
+  const fr=fe.getBoundingClientRect();
+  const cs=fe.ownerDocument.defaultView.getComputedStyle(fe);
+  x+=fr.left+(fe.clientLeft||0)+(parseFloat(cs.paddingLeft)||0);
+  y+=fr.top+(fe.clientTop||0)+(parseFloat(cs.paddingTop)||0);
+  w=w.parent;
+}
+return {vx:x,vy:y};
+}"#;
+        let v = cdp_resolve_and_call(devtools, session, backend_node_id, JS).await?;
+        let (vx, vy) = (v["vx"].as_f64()?, v["vy"].as_f64()?);
+        if !(0.0..vp.vw).contains(&vx) || !(0.0..vp.vh).contains(&vy) {
+            return None;
+        }
+        return point_on_screen(
+            (vx * vp.dpr + vp.cx).round() as i32,
+            (vy * vp.dpr + vp.cy).round() as i32,
+        );
+    }
     let res = timeout(
         Duration::from_millis(300),
         devtools.call(
@@ -838,42 +1449,12 @@ async fn cdp_node_center(
     )
 }
 
-fn cdp_dfs_order(nodes: &[Value]) -> Vec<&Value> {
-    let Some(root) = nodes.first() else {
-        return Vec::new();
-    };
-    let by_id: HashMap<&str, &Value> = nodes
-        .iter()
-        .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
-        .collect();
-    let (mut ordered, mut stack, mut seen) = (
-        Vec::with_capacity(nodes.len().min(MAX_NODES * 2)),
-        vec![root],
-        HashSet::new(),
-    );
-    while let Some(node) = stack.pop() {
-        let Some(id) = node["nodeId"].as_str().filter(|id| seen.insert(*id)) else {
-            continue;
-        };
-        let _ = id;
-        ordered.push(node);
-        if let Some(children) = node["childIds"].as_array() {
-            for cid in children.iter().rev() {
-                if let Some(child) = cid.as_str().and_then(|s| by_id.get(s)) {
-                    stack.push(child);
-                }
-            }
-        }
-    }
-    ordered
-}
-
 fn cdp_role_label(role: &str) -> Option<&'static str> {
     Some(match role {
         "button" => "push button",
         "link" => "link",
         "textbox" | "searchbox" => "text",
-        "combobox" => "combo box",
+        "combobox" | "ComboBoxSelect" | "PopUpButton" => "combo box",
         "checkbox" => "check box",
         "radio" => "radio button",
         "tab" => "page tab",
@@ -883,7 +1464,7 @@ fn cdp_role_label(role: &str) -> Option<&'static str> {
         "slider" => "slider",
         "spinbutton" => "spin button",
         "switch" => "toggle button",
-        "option" => "list item",
+        "option" | "MenuListOption" => "list item",
         "treeitem" => "tree item",
         _ => return None,
     })
@@ -897,138 +1478,249 @@ fn cdp_prop_bool(node: &Value, prop: &str) -> bool {
         .find(|p| p["name"] == prop)
         .is_some_and(|p| match &p["value"]["value"] {
             Value::Bool(b) => *b,
-            Value::String(s) => s == "true" || s == "mixed",
+            Value::String(s) => {
+                s == "true"
+                    || s == "mixed"
+                    || (prop == "editable" && (s == "plaintext" || s == "richtext"))
+            }
             _ => false,
         })
 }
 
-async fn cdp_scan_controls(devtools: &DevTools, tab: &Tab) -> Option<Vec<CachedControl>> {
-    let (nodes, (viewport, pw_labels)) = tokio::join!(
-        cdp_fetch_tree(devtools, &tab.session),
-        cdp_page_meta(devtools, &tab.session)
-    );
-    let nodes = nodes?;
-    let mut raw = Vec::new();
-    for node in cdp_dfs_order(&nodes) {
-        if raw.len() >= MAX_NODES {
-            break;
-        }
-        if node["ignored"].as_bool().unwrap_or(false) {
-            continue;
-        }
-        let role_raw = node["role"]["value"].as_str().unwrap_or_default();
-        let (Some(role), Some(backend_node_id)) =
-            (cdp_role_label(role_raw), node["backendDOMNodeId"].as_i64())
-        else {
+fn cdp_subtree_text_preview(node: &Value, by_id: &HashMap<&str, &Value>) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut stack = vec![node];
+    let mut seen = HashSet::new();
+    let mut total_chars = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Some(id) = cur["nodeId"].as_str().filter(|id| seen.insert(*id)) else {
             continue;
         };
-        let name = node["name"]["value"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let editable = matches!(
-            role_raw,
-            "textbox" | "searchbox" | "combobox" | "spinbutton"
-        ) || cdp_prop_bool(node, "editable");
-        let secret = is_secret_name(&name)
-            || (!name.is_empty() && pw_labels.contains(&name.to_lowercase()))
-            || node["value"]["value"]
-                .as_str()
-                .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c == '•' || c == '*'));
-        let value = (!secret && editable)
-            .then(|| {
-                node["value"]["value"]
-                    .as_str()
-                    .map(truncate_value)
-                    .filter(|v| !v.is_empty())
-            })
-            .flatten();
-        if name.is_empty() && value.is_none() && !editable && !secret {
-            continue;
-        }
-        let disabled = cdp_prop_bool(node, "disabled");
-        let mut states: Vec<String> = ["focused", "checked", "selected", "expanded", "pressed"]
-            .into_iter()
-            .filter(|p| cdp_prop_bool(node, p))
-            .map(str::to_owned)
-            .collect();
-        for (flag, label) in [
-            (editable, "editable"),
-            (disabled, "disabled"),
-            (secret, "secret"),
-        ] {
-            if flag {
-                states.push(label.to_owned());
+        let _ = id;
+        if cur["role"]["value"].as_str() == Some("StaticText")
+            && let Some(text) = cur["name"]["value"].as_str().map(str::trim)
+            && !text.is_empty()
+        {
+            parts.push(text);
+            total_chars += text.chars().count() + 1;
+            if total_chars > MAX_VALUE_CHARS {
+                break;
             }
         }
-        let id = u32::try_from(raw.len() + 1).unwrap_or(u32::MAX);
-        raw.push(CachedControl {
-            control: Control {
-                id,
-                role: role.to_owned(),
-                name,
-                value,
-                center: None,
-                states,
-                secret,
-            },
-            enabled: !disabled,
-            backend: ControlBackend::Cdp {
-                session: tab.session.clone(),
-                backend_node_id,
-                viewport,
-            },
-        });
-    }
-    for entry in raw.iter_mut().take(MAX_CDP_BOUNDS) {
-        if let ControlBackend::Cdp {
-            session,
-            backend_node_id,
-            viewport,
-        } = &entry.backend
-        {
-            entry.control.center =
-                cdp_node_center(devtools, session, *backend_node_id, *viewport).await;
+        if let Some(children) = cur["childIds"].as_array() {
+            for cid in children.iter().rev() {
+                if let Some(child) = cid.as_str().and_then(|s| by_id.get(s)) {
+                    stack.push(child);
+                }
+            }
         }
     }
-    Some(raw)
+    if parts.is_empty() {
+        None
+    } else {
+        Some(truncate_value(&parts.join(" ")))
+    }
 }
 
-async fn cdp_read_text(devtools: &DevTools, tab: &Tab) -> Option<Vec<String>> {
-    let (nodes, (_, pw_labels)) = tokio::join!(
-        cdp_fetch_tree(devtools, &tab.session),
-        cdp_page_meta(devtools, &tab.session)
-    );
-    let mut lines: Vec<String> = Vec::new();
-    for node in cdp_dfs_order(&nodes?) {
-        if node["ignored"].as_bool().unwrap_or(false) {
+fn cdp_scan_controls_from_snapshot(tab: &Tab, snap: &CachedAxSnapshot) -> Vec<CachedControl> {
+    let viewport = snap.viewport;
+    let pw_labels = &snap.pw_labels;
+    let mut raw = Vec::new();
+    let mut seen_backend_ids = HashSet::new();
+    for frame in snap.trees.iter() {
+        let Some(root) = frame.nodes.first() else {
             continue;
-        }
-        let role = node["role"]["value"].as_str().unwrap_or_default();
-        if !matches!(
-            role,
-            "StaticText" | "heading" | "paragraph" | "link" | "button" | "tab" | "menuitem"
-        ) {
-            continue;
-        }
-        let text = node["name"]["value"].as_str().unwrap_or_default().trim();
-        if text.is_empty()
-            || is_secret_name(text)
-            || pw_labels.contains(&text.to_lowercase())
-            || text.chars().all(|c| c == '•')
-        {
-            continue;
-        }
-        if lines.last().map(String::as_str) != Some(text) {
-            lines.push(text.to_owned());
+        };
+        let by_id: HashMap<&str, &Value> = frame
+            .nodes
+            .iter()
+            .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
+            .collect();
+        let mut stack: Vec<(&Value, bool)> = vec![(root, false)];
+        let mut seen_nodes = HashSet::new();
+        while let Some((node, in_contenteditable)) = stack.pop() {
+            if raw.len() >= MAX_CDP_SCAN_NODES {
+                break;
+            }
+            let Some(nid) = node["nodeId"].as_str().filter(|id| seen_nodes.insert(*id)) else {
+                continue;
+            };
+            let _ = nid;
+
+            let mut child_in_contenteditable = in_contenteditable;
+            if !node["ignored"].as_bool().unwrap_or(false) {
+                let role_raw = node["role"]["value"].as_str().unwrap_or_default();
+                let name = normalize_ws(node["name"]["value"].as_str().unwrap_or_default());
+                let readonly = cdp_prop_bool(node, "readonly");
+                let is_prop_editable = cdp_prop_bool(node, "editable");
+                let is_plain_contenteditable = !in_contenteditable
+                    && !readonly
+                    && is_prop_editable
+                    && matches!(
+                        role_raw,
+                        "generic" | "GenericContainer" | "Section" | "paragraph"
+                    )
+                    && (!name.is_empty() || cdp_prop_bool(node, "focusable"));
+
+                let role_opt =
+                    cdp_role_label(role_raw).or_else(|| is_plain_contenteditable.then_some("text"));
+
+                if let (Some(role), Some(backend_node_id)) =
+                    (role_opt, node["backendDOMNodeId"].as_i64())
+                    && seen_backend_ids.insert(backend_node_id)
+                {
+                    if is_plain_contenteditable {
+                        child_in_contenteditable = true;
+                    }
+                    let is_value_role = matches!(
+                        role_raw,
+                        "textbox"
+                            | "searchbox"
+                            | "combobox"
+                            | "ComboBoxSelect"
+                            | "PopUpButton"
+                            | "spinbutton"
+                    ) || is_prop_editable;
+                    let editable = !readonly && is_value_role;
+                    let is_searchbox = role_raw == "searchbox";
+                    let secret = is_value_role
+                        && (is_secret_editable_name(&name, is_searchbox)
+                            || (!name.is_empty() && pw_labels.contains(&name.to_lowercase()))
+                            || node["value"]["value"].as_str().is_some_and(|v| {
+                                !v.is_empty() && v.chars().all(|c| c == '•' || c == '*')
+                            }));
+                    let value = (!secret && is_value_role)
+                        .then(|| {
+                            node["value"]["value"]
+                                .as_str()
+                                .map(truncate_value)
+                                .filter(|v| !v.is_empty())
+                                .or_else(|| {
+                                    is_plain_contenteditable
+                                        .then(|| cdp_subtree_text_preview(node, &by_id))
+                                        .flatten()
+                                })
+                        })
+                        .flatten();
+                    if !name.is_empty() || value.is_some() || editable || secret {
+                        let disabled = cdp_prop_bool(node, "disabled");
+                        let mut states: Vec<String> =
+                            ["focused", "checked", "selected", "expanded", "pressed"]
+                                .into_iter()
+                                .filter(|p| cdp_prop_bool(node, p))
+                                .map(str::to_owned)
+                                .collect();
+                        for (flag, label) in [
+                            (editable, "editable"),
+                            (disabled, "disabled"),
+                            (secret, "secret"),
+                        ] {
+                            if flag {
+                                states.push(label.to_owned());
+                            }
+                        }
+                        let id = u32::try_from(raw.len() + 1).unwrap_or(u32::MAX);
+                        raw.push(CachedControl {
+                            control: Control {
+                                id,
+                                role: role.to_owned(),
+                                name,
+                                value,
+                                center: None,
+                                states,
+                                secret,
+                            },
+                            enabled: !disabled,
+                            backend: ControlBackend::Cdp {
+                                session: tab.session.clone(),
+                                backend_node_id,
+                                viewport,
+                                in_child_frame: frame.is_child,
+                            },
+                        });
+                    }
+                }
+            }
+            if let Some(children) = node["childIds"].as_array() {
+                for cid in children.iter().rev() {
+                    if let Some(child) = cid.as_str().and_then(|s| by_id.get(s)) {
+                        stack.push((child, child_in_contenteditable));
+                    }
+                }
+            }
         }
     }
-    Some(lines)
+    raw
+}
+
+fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
+    let pw_labels = &snap.pw_labels;
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen_backend_ids = HashSet::new();
+    for frame in snap.trees.iter() {
+        let Some(root) = frame.nodes.first() else {
+            continue;
+        };
+        let by_id: HashMap<&str, &Value> = frame
+            .nodes
+            .iter()
+            .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
+            .collect();
+        let mut stack = vec![root];
+        let mut seen_nodes = HashSet::new();
+        while let Some(node) = stack.pop() {
+            let Some(nid) = node["nodeId"].as_str().filter(|id| seen_nodes.insert(*id)) else {
+                continue;
+            };
+            let _ = nid;
+            let ignored = node["ignored"].as_bool().unwrap_or(false);
+            if !ignored {
+                let role = node["role"]["value"].as_str().unwrap_or_default();
+                let raw_name = node["name"]["value"].as_str().unwrap_or_default();
+                let name = clean_text_line(raw_name);
+                let is_editable_input =
+                    matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton")
+                        || cdp_prop_bool(node, "editable");
+                let is_secret_input = is_editable_input
+                    && (is_secret_editable_name(&name, role == "searchbox")
+                        || (!name.is_empty() && pw_labels.contains(&name.to_lowercase()))
+                        || node["value"]["value"].as_str().is_some_and(|v| {
+                            !v.is_empty() && v.chars().all(|c| c == '•' || c == '*')
+                        }));
+                if is_secret_input {
+                    // Never descend into a password/secret input's children.
+                    continue;
+                }
+                if matches!(
+                    role,
+                    "StaticText" | "heading" | "paragraph" | "link" | "button" | "tab" | "menuitem"
+                ) {
+                    let unique = node["backendDOMNodeId"]
+                        .as_i64()
+                        .is_none_or(|bid| seen_backend_ids.insert(bid));
+                    if unique
+                        && !name.is_empty()
+                        && !name.chars().all(|c| c == '•')
+                        && lines.last().map(String::as_str) != Some(name.as_str())
+                    {
+                        lines.push(name);
+                    }
+                }
+            }
+            if let Some(children) = node["childIds"].as_array() {
+                for cid in children.iter().rev() {
+                    if let Some(child) = cid.as_str().and_then(|s| by_id.get(s)) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+    lines
 }
 
 // ---------------------------------------------------------------------------
-// Native AT-SPI2 Tree Walk (DFS pre-order, direct D-Bus, GTK4 fallback)
+// Native AT-SPI2 Tree Walk (DFS pre-order, direct D-Bus, GTK4 window coords)
 // ---------------------------------------------------------------------------
 
 struct NodeInfo {
@@ -1076,15 +1768,166 @@ async fn fetch_node(conn: &Connection, bus: &str, path: &str) -> Option<NodeInfo
     })
 }
 
+fn is_menu_role(role: u32) -> bool {
+    matches!(
+        role,
+        ROLE_MENU
+            | ROLE_MENU_BAR
+            | ROLE_MENU_ITEM
+            | ROLE_POPUP_MENU
+            | ROLE_CHECK_MENU_ITEM
+            | ROLE_RADIO_MENU_ITEM
+    )
+}
+
 fn node_visible(role: u32, states: &[u32], depth: usize) -> bool {
-    !has_state(states, STATE_DEFUNCT)
-        && (depth <= 1
-            || matches!(
-                role,
-                ROLE_APPLICATION | ROLE_FRAME | ROLE_WINDOW | ROLE_DOCUMENT_WEB
-            )
-            || has_state(states, STATE_SHOWING)
-            || has_state(states, STATE_VISIBLE))
+    if has_state(states, STATE_DEFUNCT) {
+        return false;
+    }
+    if depth == 0 {
+        return true;
+    }
+    if is_menu_role(role) {
+        return has_state(states, STATE_SHOWING);
+    }
+    depth == 1
+        || matches!(
+            role,
+            ROLE_APPLICATION
+                | ROLE_FRAME
+                | ROLE_WINDOW
+                | ROLE_DIALOG
+                | ROLE_ALERT
+                | ROLE_DOCUMENT_WEB
+                | ROLE_DOCUMENT_TEXT
+        )
+        || has_state(states, STATE_SHOWING)
+        || has_state(states, STATE_VISIBLE)
+}
+
+async fn should_descend_children(conn: &Connection, parent_bus: &str, node: &NodeInfo) -> bool {
+    if node.children.is_empty() {
+        return false;
+    }
+    // Unopened menus in LibreOffice/GTK/Qt expose dozens of hidden menu items
+    // under each top-level menu bar entry. Only descend when the menu is
+    // expanded/selected or its first child is actually showing on screen.
+    if matches!(node.role, ROLE_MENU | ROLE_MENU_ITEM)
+        && !has_state(&node.states, STATE_EXPANDED)
+        && !has_state(&node.states, STATE_SELECTED)
+    {
+        let (cbus, cpath) = &node.children[0];
+        let target_bus = if cbus.is_empty() {
+            parent_bus
+        } else {
+            cbus.as_str()
+        };
+        let first_showing = dbus_call(
+            conn,
+            target_bus,
+            cpath.as_str(),
+            ACCESSIBLE_IFACE,
+            "GetState",
+        )
+        .await
+        .and_then(|m| m.body().deserialize::<Vec<u32>>())
+        .is_ok_and(|st| has_state(&st, STATE_SHOWING));
+        return first_showing;
+    }
+    true
+}
+
+async fn prioritize_app_windows(
+    conn: &Connection,
+    app_bus: &str,
+    children: Vec<(String, OwnedObjectPath)>,
+) -> Vec<(String, OwnedObjectPath)> {
+    if children.len() <= 1 {
+        return children;
+    }
+    struct WindowEntry {
+        idx: usize,
+        priority: u8,
+        modal_front: bool,
+        child: (String, OwnedObjectPath),
+    }
+    let mut ranked = Vec::with_capacity(children.len());
+    for (idx, child) in children.into_iter().enumerate() {
+        let target_bus = if child.0.is_empty() {
+            app_bus
+        } else {
+            child.0.as_str()
+        };
+        let (role_res, state_res) = tokio::join!(
+            async {
+                dbus_call(
+                    conn,
+                    target_bus,
+                    child.1.as_str(),
+                    ACCESSIBLE_IFACE,
+                    "GetRole",
+                )
+                .await?
+                .body()
+                .deserialize::<u32>()
+            },
+            async {
+                dbus_call(
+                    conn,
+                    target_bus,
+                    child.1.as_str(),
+                    ACCESSIBLE_IFACE,
+                    "GetState",
+                )
+                .await?
+                .body()
+                .deserialize::<Vec<u32>>()
+            },
+        );
+        let role = role_res.unwrap_or(ROLE_WINDOW);
+        let states = state_res.unwrap_or_default();
+        if has_state(&states, STATE_DEFUNCT) {
+            continue;
+        }
+        let active = has_state(&states, STATE_ACTIVE);
+        let modal = has_state(&states, STATE_MODAL);
+        let showing = has_state(&states, STATE_SHOWING);
+        let is_dialog = matches!(role, ROLE_DIALOG | ROLE_ALERT);
+        let modal_front = modal && (active || (showing && is_dialog));
+        let priority = if modal && active {
+            0
+        } else if active && is_dialog {
+            1
+        } else if modal && showing {
+            2
+        } else if active {
+            3
+        } else if showing && is_dialog {
+            4
+        } else if showing {
+            5
+        } else {
+            6
+        };
+        ranked.push(WindowEntry {
+            idx,
+            priority,
+            modal_front,
+            child,
+        });
+    }
+    if ranked.is_empty() {
+        return Vec::new();
+    }
+    ranked.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.idx.cmp(&a.idx)));
+    if ranked.iter().any(|w| w.modal_front) {
+        return ranked
+            .into_iter()
+            .filter(|w| w.modal_front)
+            .map(|w| w.child)
+            .collect();
+    }
+    ranked.into_iter().map(|w| w.child).collect()
 }
 
 fn push_children(
@@ -1110,7 +1953,7 @@ async fn collect_controls(
 ) -> Vec<CachedControl> {
     let (mut out, mut stack, mut visited) = (Vec::new(), vec![(root_bus, root_path, 0usize)], 0);
     while let Some((bus, path, depth)) = stack.pop() {
-        if visited >= MAX_NODES {
+        if visited >= MAX_ATSPI_NODES || out.len() >= MAX_NODES {
             break;
         }
         if depth > MAX_DEPTH {
@@ -1134,7 +1977,13 @@ async fn collect_controls(
         let editable = has_editable || has_state(&node.states, STATE_EDITABLE);
         let is_container = matches!(
             node.role,
-            ROLE_APPLICATION | ROLE_FRAME | ROLE_WINDOW | ROLE_DOCUMENT_WEB
+            ROLE_APPLICATION
+                | ROLE_FRAME
+                | ROLE_WINDOW
+                | ROLE_DIALOG
+                | ROLE_ALERT
+                | ROLE_DOCUMENT_WEB
+                | ROLE_DOCUMENT_TEXT
         );
         let interactive = meta.interactive
             || editable
@@ -1144,7 +1993,8 @@ async fn collect_controls(
                 && !node.name.trim().is_empty());
 
         if interactive && depth > 0 {
-            let secret = node.role == ROLE_PASSWORD_TEXT || is_secret_name(&node.name);
+            let secret = node.role == ROLE_PASSWORD_TEXT
+                || (editable && is_secret_editable_name(&node.name, false));
             let value = if has_text && !secret && (editable || meta.value) {
                 get_text(conn, &bus, path.as_str())
                     .await
@@ -1175,13 +2025,14 @@ async fn collect_controls(
                     states.push(label.to_owned());
                 }
             }
-            if !node.name.trim().is_empty() || value.is_some() || editable || secret {
+            let clean_name = normalize_ws(&node.name);
+            if !clean_name.is_empty() || value.is_some() || editable || secret {
                 let id = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
                 out.push(CachedControl {
                     control: Control {
                         id,
                         role: meta.name.to_owned(),
-                        name: node.name.trim().to_owned(),
+                        name: clean_name,
                         value,
                         center,
                         states,
@@ -1197,7 +2048,12 @@ async fn collect_controls(
                 });
             }
         }
-        push_children(&mut stack, &bus, node.children, depth);
+        if depth == 0 && node.role == ROLE_APPLICATION {
+            let ordered = prioritize_app_windows(conn, &bus, node.children).await;
+            push_children(&mut stack, &bus, ordered, depth);
+        } else if should_descend_children(conn, &bus, &node).await {
+            push_children(&mut stack, &bus, node.children, depth);
+        }
     }
     out
 }
@@ -1210,7 +2066,7 @@ async fn collect_text(
     let (mut lines, mut stack, mut visited) =
         (Vec::<String>::new(), vec![(root_bus, root_path, 0usize)], 0);
     while let Some((bus, path, depth)) = stack.pop() {
-        if visited >= MAX_NODES {
+        if visited >= MAX_ATSPI_NODES {
             break;
         }
         if depth > MAX_DEPTH {
@@ -1220,9 +2076,11 @@ async fn collect_text(
         let Some(node) = fetch_node(conn, &bus, path.as_str()).await else {
             continue;
         };
+        let editable = node.ifaces.iter().any(|i| i == EDITABLE_TEXT_IFACE)
+            || has_state(&node.states, STATE_EDITABLE);
         if !node_visible(node.role, &node.states, depth)
             || node.role == ROLE_PASSWORD_TEXT
-            || is_secret_name(&node.name)
+            || (editable && is_secret_editable_name(&node.name, false))
         {
             continue;
         }
@@ -1230,11 +2088,11 @@ async fn collect_text(
             get_text(conn, &bus, path.as_str())
                 .await
                 .ok()
-                .map(|t| t.trim().to_owned())
+                .map(|t| clean_text_line(&t))
                 .filter(|t| !t.is_empty())
         } else if role_meta(node.role).text {
-            let trimmed = node.name.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            let cleaned = clean_text_line(&node.name);
+            (!cleaned.is_empty()).then_some(cleaned)
         } else {
             None
         };
@@ -1243,7 +2101,12 @@ async fn collect_text(
         {
             lines.push(piece);
         }
-        push_children(&mut stack, &bus, node.children, depth);
+        if depth == 0 && node.role == ROLE_APPLICATION {
+            let ordered = prioritize_app_windows(conn, &bus, node.children).await;
+            push_children(&mut stack, &bus, ordered, depth);
+        } else if should_descend_children(conn, &bus, &node).await {
+            push_children(&mut stack, &bus, node.children, depth);
+        }
     }
     lines
 }
@@ -1251,6 +2114,53 @@ async fn collect_text(
 // ---------------------------------------------------------------------------
 // Shared Matching, Formatting & D-Bus Helpers
 // ---------------------------------------------------------------------------
+
+fn normalize_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn clean_text_line(s: &str) -> String {
+    s.replace(['\u{2029}', '\u{2028}'], "\n")
+        .replace('\u{a0}', " ")
+        .trim()
+        .to_owned()
+}
+
+fn normalize_role(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_' | '\t'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn role_matches(control_role: &str, filter: &str) -> bool {
+    let norm_role = normalize_role(control_role);
+    let norm_filter = normalize_role(filter);
+    if norm_role.contains(&norm_filter) {
+        return true;
+    }
+    matches!(
+        (norm_role.as_str(), norm_filter.as_str()),
+        ("text", "textbox" | "searchbox" | "input" | "entry")
+            | ("pushbutton", "btn")
+            | ("listitem", "option")
+    )
+}
 
 fn format_lines(lines: Vec<String>) -> Option<String> {
     if lines.is_empty() {
@@ -1271,7 +2181,7 @@ fn format_lines(lines: Vec<String>) -> Option<String> {
 }
 
 fn match_by_name(entries: &[CachedControl], query: &str) -> Result<CachedControl, ScreenError> {
-    let q = query.trim().to_lowercase();
+    let q = normalize_ws(query).to_lowercase();
     if q.is_empty() {
         return Err(ScreenError("`name` must not be empty".to_owned()));
     }
@@ -1362,8 +2272,10 @@ async fn get_text(conn: &Connection, dest: &str, path: &str) -> zbus::Result<Str
 }
 
 async fn get_center(conn: &Connection, dest: &str, path: &str) -> Option<Point> {
-    // SCREEN (0) then WINDOW (1) fallback for GTK4 on Wayland.
-    for coord_type in [0u32, 1u32] {
+    // WINDOW (1) first: hypr-computer-screen places the active window at (0, 0),
+    // so WINDOW coords are exact screen coords on GTK4 Wayland (where SCREEN (0)
+    // returns bogus (0, 0, w, h) -> (w/2, h/2)). Fall back to SCREEN (0).
+    for coord_type in [1u32, 0u32] {
         let Ok(msg) = conn
             .call_method(
                 Some(dest),
@@ -1455,15 +2367,36 @@ fn has_state(bits: &[u32], state: u32) -> bool {
         .is_some_and(|word| word & (1u32 << (state % 32)) != 0)
 }
 
-fn is_secret_name(name: &str) -> bool {
+fn has_word(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+fn is_secret_editable_name(name: &str, is_searchbox: bool) -> bool {
+    if is_searchbox {
+        return false;
+    }
     let lc = name.to_lowercase();
+    if ["search", "filter", "find", "docs", "query"]
+        .iter()
+        .any(|w| has_word(&lc, w))
+    {
+        return false;
+    }
     [
         "password",
         "passphrase",
         "passcode",
         "secret",
         "api key",
+        "apikey",
+        "api_key",
+        "api-key",
         "access token",
+        "auth token",
+        "bearer token",
+        "private key",
         "credit card",
         "card number",
         "cvv",
@@ -1472,6 +2405,7 @@ fn is_secret_name(name: &str) -> bool {
     ]
     .iter()
     .any(|word| lc.contains(word))
+        || has_word(&lc, "pin")
 }
 
 fn truncate_value(text: &str) -> String {
