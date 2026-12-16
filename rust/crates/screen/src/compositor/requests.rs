@@ -37,6 +37,7 @@ fn act(state: &mut State, action: Action) -> Result<(), String> {
         }
         Action::Type(text) => state.type_text(&text),
         Action::Key(combo) => state.press_keys(&combo),
+        Action::KeyHold { .. } => Err("a held key comes as a keydown and a keyup".to_owned()),
         Action::Scroll { at, down, right } => {
             state.scroll(at, down, right)?;
             state.note_agent_scroll(at);
@@ -107,6 +108,8 @@ pub fn answer(state: &mut State, request: Incoming, out: &mut impl Write) -> io:
             state.note_agent_release(at);
             Ok(())
         })?,
+        Ok(Request::KeyDown(combo)) => give(state, out, |state| state.key_down(&combo))?,
+        Ok(Request::KeyUp(combo)) => give(state, out, |state| state.key_up(&combo))?,
         Ok(Request::Crop { left, top, side }) => match state.crop_rgba(left, top, side) {
             Ok(rgba) => {
                 out.write_all(Reply::Raw(rgba.len()).line().as_bytes())?;

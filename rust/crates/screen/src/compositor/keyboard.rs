@@ -91,10 +91,10 @@ impl State {
         Ok(())
     }
 
-    /// Presses a combination like `ctrl+shift+t`, then lets go of it. A name
-    /// that isn't a key is refused before anything is pressed.
-    pub fn press_keys(&mut self, combo: &str) -> Result<(), String> {
-        let keyboard = self.keyboard()?;
+    /// Resolves `combo` into keycodes in press order, adding any missing non-US
+    /// keysyms to the keymap. A name that isn't a key is refused before
+    /// changing anything.
+    fn resolve_combo(&mut self, combo: &str) -> Result<Vec<Keycode>, String> {
         let names = parts(combo);
         let chord = names.len() > 1;
         let syms = names
@@ -120,12 +120,44 @@ impl State {
                 format!("can't press {}: no key for it", xkb::keysym_get_name(sym))
             })?;
             if key.shift && !held.contains(&shift) {
-                self.key(&keyboard, shift, KeyState::Pressed);
                 held.push(shift);
             }
-            self.key(&keyboard, key.code, KeyState::Pressed);
             held.push(key.code);
         }
+        Ok(held)
+    }
+
+    /// Presses a combination like `ctrl+shift+t`, then lets go of it. A name
+    /// that isn't a key is refused before anything is pressed.
+    pub fn press_keys(&mut self, combo: &str) -> Result<(), String> {
+        let keyboard = self.keyboard()?;
+        let held = self.resolve_combo(combo)?;
+        for &code in &held {
+            self.key(&keyboard, code, KeyState::Pressed);
+        }
+        for code in held.into_iter().rev() {
+            self.key(&keyboard, code, KeyState::Released);
+        }
+        Ok(())
+    }
+
+    /// Presses and holds a key combination without releasing it yet. A name
+    /// that isn't a key is refused before anything is pressed.
+    pub fn key_down(&mut self, combo: &str) -> Result<(), String> {
+        let keyboard = self.keyboard()?;
+        let held = self.resolve_combo(combo)?;
+        for code in held {
+            self.key(&keyboard, code, KeyState::Pressed);
+        }
+        Ok(())
+    }
+
+    /// Releases a key combination previously held by [`Self::key_down`].
+    pub fn key_up(&mut self, combo: &str) -> Result<(), String> {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return Ok(());
+        };
+        let held = self.resolve_combo(combo)?;
         for code in held.into_iter().rev() {
             self.key(&keyboard, code, KeyState::Released);
         }

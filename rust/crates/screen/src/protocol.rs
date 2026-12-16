@@ -94,6 +94,12 @@ pub enum Request {
     /// and answered with [`Reply::Done`].
     Moves(Vec<Point>),
     Release(Point),
+    /// Press and hold a key combination without releasing it yet; answered
+    /// with [`Reply::Done`].
+    KeyDown(String),
+    /// Release a key combination held by [`Request::KeyDown`]; answered with
+    /// [`Reply::Done`].
+    KeyUp(String),
     /// A `side`×`side` 8-bit RGBA crop at `(left, top)`, answered with
     /// [`Reply::Raw`].
     Crop {
@@ -121,6 +127,9 @@ impl Request {
             }
             Request::Act(Action::Type(text)) => format!("type {}\n", escape(text)),
             Request::Act(Action::Key(combo)) => format!("key {}\n", escape(combo)),
+            Request::Act(Action::KeyHold { combo, hold_ms }) => {
+                format!("keyhold {hold_ms} {}\n", escape(combo))
+            }
             Request::Act(Action::Scroll { at, down, right }) => {
                 format!("scroll {} {} {down} {right}\n", at.x, at.y)
             }
@@ -142,6 +151,8 @@ impl Request {
                 line
             }
             Request::Release(at) => format!("release {} {}\n", at.x, at.y),
+            Request::KeyDown(combo) => format!("keydown {}\n", escape(combo)),
+            Request::KeyUp(combo) => format!("keyup {}\n", escape(combo)),
             Request::Crop { left, top, side } => format!("crop {left} {top} {side}\n"),
             Request::Windows => "windows\n".to_owned(),
             Request::View(title) => format!("view {}\n", escape(title)),
@@ -168,6 +179,13 @@ impl Request {
             }
             ("type", _) => unescape(rest).map(|text| Request::Act(Action::Type(text))),
             ("key", _) => unescape(rest).map(|combo| Request::Act(Action::Key(combo))),
+            ("keyhold", _) => {
+                let (ms, combo) = rest.split_once(' ')?;
+                Some(Request::Act(Action::KeyHold {
+                    combo: unescape(combo)?,
+                    hold_ms: ms.parse().ok()?,
+                }))
+            }
             ("scroll", _) => {
                 let [x, y, down, right] = words(rest)?;
                 Some(Request::Act(Action::Scroll {
@@ -188,6 +206,8 @@ impl Request {
                 let [x, y] = words(rest)?;
                 Some(Request::Release(point(x, y)?))
             }
+            ("keydown", _) => unescape(rest).map(Request::KeyDown),
+            ("keyup", _) => unescape(rest).map(Request::KeyUp),
             ("crop", _) => {
                 let [left, top, side] = words(rest)?;
                 let side: u32 = side.parse().ok()?;

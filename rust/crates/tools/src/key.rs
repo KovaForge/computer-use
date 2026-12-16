@@ -30,6 +30,14 @@ impl Tool for Key {
                     "default": 1,
                     "description": "How many times to press the key (1 to 50). Default 1.",
                 },
+                "hold_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10000,
+                    "default": 0,
+                    "description": "How long to hold the key down before releasing, in \
+                                    milliseconds (0 to 10000). Default 0 (instant tap).",
+                },
                 "screenshot": args::screenshot_schema(),
             },
             "required": ["keys"],
@@ -56,20 +64,32 @@ impl Tool for Key {
         Box::pin(async move {
             let keys = args::string(&args, "keys")?;
             let repeat = args::count(&args, "repeat", 1, (1, 50))?;
+            let hold_ms = args::count(&args, "hold_ms", 0, (0, 10_000))?;
+            let action = || {
+                if hold_ms > 0 {
+                    Action::KeyHold {
+                        combo: keys.clone(),
+                        hold_ms,
+                    }
+                } else {
+                    Action::Key(keys.clone())
+                }
+            };
             for i in 0..repeat {
                 let res = if i + 1 < repeat {
-                    screen.act_fast(Action::Key(keys.clone())).await
+                    screen.act_fast(action()).await
                 } else {
-                    screen.act(Action::Key(keys.clone())).await
+                    screen.act(action()).await
                 };
                 if let Err(e) = res {
                     return Ok(ToolOutput::error(format!("Couldn't press {keys}: {e}")));
                 }
             }
-            Ok(ToolOutput::text(if repeat == 1 {
-                format!("Pressed {keys}.")
-            } else {
-                format!("Pressed {keys} {repeat} times.")
+            Ok(ToolOutput::text(match (repeat, hold_ms) {
+                (1, 0) => format!("Pressed {keys}."),
+                (_, 0) => format!("Pressed {keys} {repeat} times."),
+                (1, ms) => format!("Held {keys} for {ms}ms."),
+                (_, ms) => format!("Held {keys} for {ms}ms ({repeat} times)."),
             }))
         })
     }
@@ -88,6 +108,7 @@ impl Tool for Key {
                     _ => args::characters(value),
                 },
                 "repeat" if value.is_u64() => value.clone(),
+                "hold_ms" if value.is_u64() => value.clone(),
                 "screenshot" if value.is_boolean() => value.clone(),
                 _ => args::characters(value),
             };

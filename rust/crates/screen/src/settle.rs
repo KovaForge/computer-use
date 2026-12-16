@@ -23,6 +23,17 @@ const STILL: Duration = Duration::from_millis(50);
 const REACT: Duration = Duration::from_millis(200);
 /// The longest wait once it has read it, for a screen that never keeps still.
 const DRAW_LIMIT: Duration = Duration::from_secs(1);
+/// Minimum gap between commits to count as a distinct animation frame
+/// (avoids counting multiple subsurface commits in the same frame).
+const ANIM_FRAME_GAP: Duration = Duration::from_millis(10);
+/// Distinct post-read frames that indicate a continuously animating surface
+/// (e.g. 60fps canvas, video, CSS spinner) that will never stay still for
+/// [`STILL`].
+const ANIM_FRAMES: u32 = 5;
+/// Minimum elapsed time after the app read input before concluding the
+/// surface is continuously animating, so single-shot delayed UI updates
+/// still complete cleanly.
+const ANIM_MIN_WAIT: Duration = Duration::from_millis(100);
 /// Initial fast poll while waiting for a responsive app to read input.
 const POLL_FAST: Duration = Duration::from_millis(1);
 /// How long to use [`POLL_FAST`] before backing off to [`POLL`].
@@ -195,6 +206,14 @@ pub(crate) fn parts(action: Action, dnd_dwell: bool) -> Result<Vec<Part>, Screen
             out.push(Part::immediate(Request::Release(last)));
             out
         }
+        Action::KeyHold { combo, hold_ms } if hold_ms > 0 => vec![
+            Part::paced(
+                Request::KeyDown(combo.clone()),
+                Duration::from_millis(u64::from(hold_ms)),
+            ),
+            Part::immediate(Request::KeyUp(combo)),
+        ],
+        Action::KeyHold { combo, .. } => vec![Part::immediate(Request::Act(Action::Key(combo)))],
         action => vec![Part::immediate(Request::Act(action))],
     })
 }
@@ -230,18 +249,32 @@ impl ScreenChild {
     ) -> Result<(), ScreenError> {
         let start = Instant::now();
         let mut read = None;
+        let mut anim_commits = 0u64;
+        let mut anim_frames = 0u32;
+        let mut last_frame_at: Option<Instant> = None;
         while !gate.stopped() {
             let status = self.status_on(pipe).await?;
             let now = Instant::now();
-            if !status.unread {
-                read.get_or_insert(now);
+            if !status.unread && read.is_none() {
+                read = Some(now);
+                anim_commits = status.commits;
             }
             let settled = match read {
                 None => now - start >= READ_LIMIT,
                 Some(read) => {
+                    if status.commits > anim_commits {
+                        anim_commits = status.commits;
+                        if last_frame_at.is_none_or(|prev| now - prev >= ANIM_FRAME_GAP) {
+                            anim_frames += 1;
+                            last_frame_at = Some(now);
+                        }
+                    }
                     let still = status.idle.min(now - read);
                     let drew = status.commits > since;
-                    (still >= STILL && (drew || now - read >= REACT)) || now - read >= DRAW_LIMIT
+                    let animating = anim_frames >= ANIM_FRAMES && now - read >= ANIM_MIN_WAIT;
+                    (still >= STILL && (drew || now - read >= REACT))
+                        || animating
+                        || now - read >= DRAW_LIMIT
                 }
             };
             if settled {

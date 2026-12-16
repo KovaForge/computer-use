@@ -125,6 +125,9 @@ pub enum Action {
     Type(String),
     /// Presses a key combination, like `ctrl+shift+t`, and lets go of it.
     Key(String),
+    /// Presses a key combination, holds it for `hold_ms` milliseconds, and
+    /// lets go of it.
+    KeyHold { combo: String, hold_ms: u32 },
     /// Moves the pointer to `at`, then turns the wheel `down` notches down
     /// and `right` notches right; negative is up or left.
     Scroll { at: Point, down: i32, right: i32 },
