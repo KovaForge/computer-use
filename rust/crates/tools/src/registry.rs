@@ -515,6 +515,11 @@ impl<'a> Guard<'a> {
         self.session
     }
 
+    /// Whether a call made through this guard was stopped by the user.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     /// Appends a guarded `screenshot` call's content to `output`.
     pub(crate) fn with_screenshot<'b>(
         &'b self,

@@ -34,7 +34,11 @@ const SIDE: u32 = 64;
 
 /// A step's slots: (tool, argument) whose string is an input unless fixed.
 /// No other argument ever becomes an input.
-const SLOTS: [(&str, &str); 2] = [("type", "text"), ("open_url", "url")];
+const SLOTS: [(&str, &str); 3] = [
+    ("type", "text"),
+    ("open_url", "url"),
+    ("press_control", "text"),
+];
 
 /// The file of the reference image of workflow step `i` (from 1).
 pub(crate) fn image_file(i: usize) -> String {
@@ -235,10 +239,10 @@ impl Workflow {
                     Some(Kind::Secret)
                 } else if fixed.contains(&text) {
                     None
-                } else if step.tool == "type" {
-                    Some(Kind::Text)
-                } else {
+                } else if slot == "url" {
                     Some(Kind::Url)
+                } else {
+                    Some(Kind::Text)
                 };
                 if let Some(kind) = kind {
                     let known = inputs

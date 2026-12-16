@@ -110,9 +110,13 @@ impl Tool for Batch {
                 if output.is_error {
                     let left = total - n;
                     if left > 0 {
+                        let (plural, verb) = if left == 1 {
+                            ("", "wasn't")
+                        } else {
+                            ("s", "weren't")
+                        };
                         lines.push(format!(
-                            "The {left} step{} after step {n} weren't run.",
-                            if left == 1 { "" } else { "s" }
+                            "The {left} step{plural} after step {n} {verb} run."
                         ));
                     }
                     return Ok(ToolOutput::error(lines.join("\n")));

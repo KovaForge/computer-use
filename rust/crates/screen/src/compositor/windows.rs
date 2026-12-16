@@ -16,16 +16,21 @@ use crate::state::{HEIGHT, State, WIDTH};
 
 impl State {
     pub fn add_window(&mut self, toplevel: ToplevelSurface) {
+        let has_parent = toplevel.parent().is_some();
         toplevel.with_pending_state(|state| {
-            state.size = Some((WIDTH, HEIGHT).into());
-            for s in [
-                xdg_toplevel::State::Maximized,
-                xdg_toplevel::State::TiledLeft,
-                xdg_toplevel::State::TiledRight,
-                xdg_toplevel::State::TiledTop,
-                xdg_toplevel::State::TiledBottom,
-            ] {
-                state.states.set(s);
+            if has_parent {
+                state.bounds = Some((WIDTH, HEIGHT).into());
+            } else {
+                state.size = Some((WIDTH, HEIGHT).into());
+                for s in [
+                    xdg_toplevel::State::Maximized,
+                    xdg_toplevel::State::TiledLeft,
+                    xdg_toplevel::State::TiledRight,
+                    xdg_toplevel::State::TiledTop,
+                    xdg_toplevel::State::TiledBottom,
+                ] {
+                    state.states.set(s);
+                }
             }
         });
         let window = Window::new_wayland_window(toplevel);
@@ -49,11 +54,14 @@ impl State {
                 Some(next) => self.show(next),
                 None => self.focus_shown(),
             }
+        } else if let Some(front) = self.shown.clone() {
+            self.sync_stack(&front, false);
         }
         self.dirty = true;
     }
 
-    /// Counts `surface`'s window once it has a picture.
+    /// Counts `surface`'s window once it has a picture, and keeps modal or
+    /// floating dialogs centered above their parent window once sized.
     pub fn note_drawn(&mut self, surface: &WlSurface) {
         struct Drawn;
         let has_picture = with_renderer_surface_state(surface, |s| s.buffer().is_some());
@@ -63,6 +71,12 @@ impl State {
                 .is_some_and(|w| w.user_data().insert_if_missing(|| Drawn))
         {
             self.windows_drawn += 1;
+        }
+        if has_picture == Some(true)
+            && let Some(front) = self.shown.clone()
+            && front.toplevel().is_some_and(|t| t.wl_surface() == surface)
+        {
+            self.sync_stack(&front, false);
         }
     }
 
@@ -102,19 +116,115 @@ impl State {
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
     }
 
-    /// Puts `window` on the screen, in place of the one there.
+    /// The window `window` names as its `xdg_toplevel` parent, if mapped here.
+    fn parent_window(&self, window: &Window) -> Option<Window> {
+        let parent = window.toplevel()?.parent()?;
+        self.window_for(&parent).cloned()
+    }
+
+    /// Bottom-to-top windows to keep mapped in `space` when `front` is active:
+    /// full-screen peers stay alone, while modal (`parent`) or smaller floating
+    /// dialogs stay centered above their parent / previous window.
+    fn mapped_stack(&self, front: &Window) -> Vec<(Window, (i32, i32))> {
+        let mut underlays = Vec::new();
+        if self.parent_window(front).is_some() {
+            let mut cursor = front.clone();
+            while underlays.len() < 8
+                && let Some(parent) = self.parent_window(&cursor)
+                && parent != *front
+                && !underlays.contains(&parent)
+            {
+                underlays.push(parent.clone());
+                cursor = parent;
+            }
+            underlays.reverse();
+        } else if is_floating_dialog(front)
+            && let Some(prev) = self.windows.iter().rev().find(|w| *w != front).cloned()
+        {
+            underlays.push(prev);
+        }
+        let mut stack = Vec::with_capacity(underlays.len() + 1);
+        for w in underlays {
+            let loc = centered_if_smaller(&w);
+            stack.push((w, loc));
+        }
+        let front_loc = if !stack.is_empty() || is_floating_dialog(front) {
+            centered_if_smaller(front)
+        } else {
+            (0, 0)
+        };
+        stack.push((front.clone(), front_loc));
+        stack
+    }
+
+    /// Reconciles `self.space` with `mapped_stack(front)`, raising `front` on top
+    /// and unmapping any non-ancestor windows.
+    fn sync_stack(&mut self, front: &Window, force: bool) {
+        let stack = self.mapped_stack(front);
+        let already_matches = !force
+            && self.space.elements().count() == stack.len()
+            && self
+                .space
+                .elements()
+                .zip(&stack)
+                .all(|(mapped, (want, loc))| {
+                    mapped == want && self.space.element_location(mapped) == Some((*loc).into())
+                });
+        if already_matches {
+            return;
+        }
+        let stale: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|mapped| !stack.iter().any(|(want, _)| want == *mapped))
+            .cloned()
+            .collect();
+        for w in stale {
+            self.space.unmap_elem(&w);
+            set_activated(&w, false);
+        }
+        for (i, (w, loc)) in stack.iter().enumerate() {
+            self.space.map_element(w.clone(), *loc, true);
+            let is_front = i + 1 == stack.len();
+            if force || is_front {
+                set_activated(w, is_front);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Puts `window` on the screen, keeping any parent window mapped underneath
+    /// when `window` is a modal or floating dialog.
     pub fn show(&mut self, window: Window) {
         if let Some(old) = self.shown.take()
             && old != window
         {
-            self.space.unmap_elem(&old);
             set_activated(&old, false);
         }
-        self.space.map_element(window.clone(), (0, 0), true);
-        set_activated(&window, true);
+        self.sync_stack(&window, true);
         self.shown = Some(window);
         self.focus_shown();
         self.dirty = true;
+    }
+}
+
+/// Whether `window` has drawn a surface noticeably smaller than the screen
+/// (ignoring small terminal cell-rounding margins).
+fn is_floating_dialog(window: &Window) -> bool {
+    let size = window.geometry().size;
+    size.w > 0 && size.h > 0 && (size.w <= WIDTH - 64 || size.h <= HEIGHT - 64)
+}
+
+/// Centers `window` on the screen if its geometry is smaller than the screen.
+fn centered_if_smaller(window: &Window) -> (i32, i32) {
+    let size = window.geometry().size;
+    if size.w > 0 && size.h > 0 && (size.w < WIDTH || size.h < HEIGHT) {
+        (
+            ((WIDTH - size.w) / 2).max(0),
+            ((HEIGHT - size.h) / 2).max(0),
+        )
+    } else {
+        (0, 0)
     }
 }
 

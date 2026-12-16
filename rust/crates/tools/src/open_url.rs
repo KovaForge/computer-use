@@ -1,5 +1,7 @@
 //! `open_url`: open a web page in the browser on the agent's screen.
 
+use std::borrow::Cow;
+
 use domain::profiles::ProfileName;
 use ports::{BoxFuture, Screen, WebPage};
 use serde_json::{Map, Value, json};
@@ -81,13 +83,17 @@ impl Tool for OpenUrl {
             Ok(match screen.open_page(page).await {
                 Ok(page) if page.loaded => ToolOutput::text(format!(
                     "Opened {} ({:?}); it has loaded and is on your screen.",
-                    page.url, page.title
+                    redact_userinfo(&page.url),
+                    page.title
                 )),
                 Ok(page) => ToolOutput::text(format!(
                     "Opened {} ({:?}), still loading when the wait ended.",
-                    page.url, page.title
+                    redact_userinfo(&page.url),
+                    page.title
                 )),
-                Err(e) => ToolOutput::error(format!("Couldn't open {url}: {e}")),
+                Err(e) => {
+                    ToolOutput::error(format!("Couldn't open {}: {e}", redact_userinfo(&url)))
+                }
             })
         })
     }
@@ -103,6 +109,20 @@ impl Tool for OpenUrl {
             };
         }
         logged
+    }
+}
+
+/// Strips any embedded `userinfo@` from `url`'s authority so credentials are
+/// never echoed back in MCP responses or errors.
+fn redact_userinfo(url: &str) -> Cow<'_, str> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Cow::Borrowed(url);
+    };
+    let auth_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(auth_end);
+    match authority.rsplit_once('@') {
+        Some((_, host_port)) => Cow::Owned(format!("{scheme}://{host_port}{suffix}")),
+        None => Cow::Borrowed(url),
     }
 }
 

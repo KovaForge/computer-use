@@ -4,7 +4,7 @@
 //! as long as whoever owns the [`Recording`] (the daemon's session gate)
 //! keeps it.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
 
 use ports::{Png, Screen};
@@ -19,7 +19,7 @@ pub(crate) const MAX_STEPS: usize = 1000;
 const SIDE: u32 = 64;
 
 /// The tools whose calls that worked are recorded.
-const RECORDED: [&str; 8] = [
+const RECORDED: [&str; 9] = [
     "launch_app",
     "click",
     "move",
@@ -28,6 +28,7 @@ const RECORDED: [&str; 8] = [
     "scroll",
     "drag",
     "open_url",
+    "press_control",
 ];
 
 /// One session's recorded steps, oldest first, in memory only.
@@ -41,6 +42,9 @@ struct Steps {
     kept: VecDeque<RecordedStep>,
     /// How many steps were ever added.
     added: u64,
+    /// Secret values passed through `run_workflow`: never allowed in `fixed`
+    /// and always kept as `Kind::Secret` if the session is later saved.
+    secrets: HashSet<String>,
 }
 
 /// One recorded step.
@@ -97,6 +101,38 @@ impl Recording {
             reference,
         });
         number
+    }
+
+    /// Marks `value` as a secret from a replayed workflow so `save_workflow`
+    /// can never write it in plain text (`fixed`) or downgrade it to `text`.
+    pub(crate) fn taint_secret(&self, value: String) {
+        let mut steps = self.lock();
+        if steps.secrets.len() >= MAX_STEPS {
+            let live: HashSet<&str> = steps
+                .kept
+                .iter()
+                .filter_map(crate::workflow::slot_text)
+                .collect();
+            let keep: HashSet<String> = steps
+                .secrets
+                .iter()
+                .filter(|s| live.contains(s.as_str()))
+                .cloned()
+                .collect();
+            steps.secrets = keep;
+        }
+        steps.secrets.insert(value);
+    }
+
+    /// Whether `value` was supplied as a `secret` input to `run_workflow` in
+    /// this session.
+    pub(crate) fn is_secret(&self, value: &str) -> bool {
+        self.lock().secrets.contains(value)
+    }
+
+    /// All secret values tainted in this session.
+    pub(crate) fn tainted_secrets(&self) -> Vec<String> {
+        self.lock().secrets.iter().cloned().collect()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Steps> {
