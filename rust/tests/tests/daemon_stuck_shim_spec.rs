@@ -62,7 +62,10 @@ impl StuckShim {
                 "clientInfo": {"name": "deaf-agent", "version": "0"}
             }});
             let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-            if writeln!(stdin, "{hello}\n{ready}").is_err() {
+            // FORK PATCH: #1: its session starts with its first tool call.
+            let first = json!({"jsonrpc": "2.0", "id": 1_000_000, "method": "tools/call",
+                "params": {"name": "screenshot", "arguments": {}}});
+            if writeln!(stdin, "{hello}\n{ready}\n{first}").is_err() {
                 return;
             }
             for id in 1..=REQUESTS {

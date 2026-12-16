@@ -158,8 +158,25 @@ impl World {
 
     /// An agent called `name`, connected and introduced: its session is the
     /// next one (agents are started one at a time).
+    ///
+    /// FORK PATCH: #1: a session starts with its agent's first tool call, so
+    /// the agent makes one (a screenshot) to be at work.
     pub fn agent(&self, name: &str) -> Agent {
         let mut agent = self.connect();
+        agent.introduce(name);
+        let _ = agent.screenshot_result();
+        agent
+    }
+
+    /// An agent that has connected and said its name, and made no tool call:
+    /// it has no session, so no notice.
+    pub fn idle_agent(&self, name: &str) -> Agent {
+        let mut agent = Agent {
+            shim: Shim::start(&self.env),
+            name: String::new(),
+            // It gets no session number, so the next agent at work is the next.
+            session: 0,
+        };
         agent.introduce(name);
         agent
     }

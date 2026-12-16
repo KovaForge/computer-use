@@ -63,6 +63,7 @@ fn an_agents_screen_opens_on_the_desktop_as_a_window_named_after_the_agent() {
     let _daemon = Daemon::start_on(&env, &desktop);
     let mut shim = Shim::start(&env);
     shim.initialize_as("claude-code");
+    shim.screenshot(); // FORK PATCH: #1: its session starts with its first tool call
 
     let views = desktop.wait_for_views(1);
     assert_eq!(views[0].app_id, VIEW_APP_ID);
@@ -73,13 +74,14 @@ fn an_agents_screen_opens_on_the_desktop_as_a_window_named_after_the_agent() {
 fn the_view_waits_for_the_agent_to_say_its_name() {
     let env = Env::new();
     let mut desktop = Desktop::start(&env);
-    let daemon = Daemon::start_on(&env, &desktop);
+    let _daemon = Daemon::start_on(&env, &desktop);
     let mut shim = Shim::start(&env);
-    daemon.wait_for_log("session 1: screen ready");
+    // FORK PATCH: #1: its session starts with its first tool call.
     thread::sleep(Duration::from_millis(300));
     assert_eq!(desktop.views(), []);
 
     shim.initialize_as("codex");
+    shim.screenshot();
     assert_eq!(desktop.wait_for_views(1)[0].title, "codex (session 1)");
 }
 
@@ -105,6 +107,11 @@ fn an_agent_without_a_handshake_is_named_from_its_requests() {
     let mut shim = Shim::start(&env);
     let tools = shim.request("tools/list", inline_meta(Some("claude-code")));
     assert!(tools.get("error").is_none(), "{tools}");
+    // FORK PATCH: #1: its session starts with its first tool call.
+    let mut call = inline_meta(Some("claude-code"));
+    call["name"] = serde_json::json!("screenshot");
+    call["arguments"] = serde_json::json!({});
+    shim.request("tools/call", call);
 
     assert_eq!(
         desktop.wait_for_views(1)[0].title,
@@ -120,6 +127,11 @@ fn an_agent_that_gives_no_name_is_shown_as_an_agent() {
     let mut shim = Shim::start(&env);
     let tools = shim.request("tools/list", inline_meta(None));
     assert!(tools.get("error").is_none(), "{tools}");
+    // FORK PATCH: #1: its session starts with its first tool call.
+    let mut call = inline_meta(None);
+    call["name"] = serde_json::json!("screenshot");
+    call["arguments"] = serde_json::json!({});
+    shim.request("tools/call", call);
 
     assert_eq!(desktop.wait_for_views(1)[0].title, "agent (session 1)");
 }
@@ -190,6 +202,7 @@ fn the_view_opens_on_workspace_10_only_once_hyprland_will_keep_it_out_of_the_use
     let _daemon = Daemon::start_on(&env, &desktop);
     let mut shim = Shim::start(&env);
     shim.initialize();
+    shim.screenshot(); // FORK PATCH: #1: its session starts with its first tool call
 
     assert_eq!(desktop.hyprland.wait_for_view_requests(1), [PLACE_VIEWS]);
     thread::sleep(Duration::from_millis(300));

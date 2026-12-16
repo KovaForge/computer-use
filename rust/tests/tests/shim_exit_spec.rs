@@ -162,6 +162,11 @@ fn the_shim_fails_when_its_write_to_a_stopped_daemon_fails() {
         let mut daemon = Daemon::start(&env);
         let mut shim = RawShim::start(&env);
         shim.handshake();
+        // FORK PATCH: #1: its session starts with its first tool call.
+        assert!(
+            shim.send(&json!({"jsonrpc": "2.0", "id": 999, "method": "tools/call",
+            "params": {"name": "screenshot", "arguments": {}}}))
+        );
         daemon.wait_for_log("session 1 started");
         // Ask for tool lists (over 3 KB each) without reading them until the
         // shim's stdout pipe is full and the shim is stuck writing to it. Stop

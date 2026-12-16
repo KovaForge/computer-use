@@ -175,8 +175,9 @@ fn a_screen_that_answers_but_fails_its_readiness_check_never_serves_a_call() {
     let daemon = daemon_with_screen(&env, "echo ready; cat > /dev/null");
     let mut shim = Shim::start(&env);
     shim.initialize();
-    daemon.wait_for_log("session 1: starting its screen");
 
+    // FORK PATCH: #1: the session starts with the first call, which waits a
+    // few seconds for its screen and is then refused as the later ones are.
     for _ in 0..5 {
         let refused = shim.call("screenshot", json!({}));
         assert_eq!(
@@ -186,6 +187,7 @@ fn a_screen_that_answers_but_fails_its_readiness_check_never_serves_a_call() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    daemon.wait_for_log("session 1: starting its screen");
     assert!(!daemon.log().contains("screen ready"), "{}", daemon.log());
 }
 
@@ -241,8 +243,8 @@ fn a_screen_that_stops_making_sense_ends_its_session_instead_of_failing_every_ca
     );
     let mut shim = Shim::start(&env);
     shim.initialize();
-    daemon.wait_for_log("session 1: screen ready");
 
+    // FORK PATCH: #1: the first call starts the session, and waits for its screen.
     let failed = shim.call("screenshot", json!({}));
     assert_eq!(failed["isError"], true, "{failed}");
     daemon.wait_for_log("session 1 ended");

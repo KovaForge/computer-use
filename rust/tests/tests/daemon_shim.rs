@@ -72,9 +72,11 @@ fn two_shims_at_once_get_two_sessions() {
     let daemon = Daemon::start(&env);
     let mut a = Shim::start(&env);
     a.initialize();
+    a.screenshot(); // FORK PATCH: #1: the session starts with the first tool call
     daemon.wait_for_log("session 1 started");
     let mut b = Shim::start(&env);
     b.initialize();
+    b.screenshot(); // FORK PATCH: #1: the session starts with the first tool call
     let log = daemon.wait_for_log("session 2 started; 2 open");
 
     let tools = a.tool_names();
@@ -89,9 +91,11 @@ fn killing_a_shim_ends_exactly_its_session() {
     let daemon = Daemon::start(&env);
     let mut a = Shim::start(&env);
     a.initialize();
+    a.screenshot(); // FORK PATCH: #1: the session starts with the first tool call
     daemon.wait_for_log("session 1 started");
     let mut b = Shim::start(&env);
     b.initialize();
+    b.screenshot(); // FORK PATCH: #1: the session starts with the first tool call
     daemon.wait_for_log("session 2 started");
 
     a.kill(); // SIGKILL: the shim gets no chance to clean up.
@@ -109,6 +113,7 @@ fn closing_the_shims_stdin_ends_its_session() {
     let daemon = Daemon::start(&env);
     let mut shim = Shim::start(&env);
     shim.initialize();
+    shim.screenshot(); // FORK PATCH: #1: the session starts with the first tool call
     daemon.wait_for_log("session 1 started");
 
     shim.close_stdin();
@@ -138,6 +143,7 @@ fn when_the_daemon_stops_its_shims_exit_and_the_socket_is_removed() {
     let mut daemon = Daemon::start(&env);
     let mut shim = Shim::start(&env);
     shim.initialize();
+    shim.screenshot(); // FORK PATCH: #1: the session starts with the first tool call
     daemon.wait_for_log("session 1 started");
 
     let status = daemon.terminate();
