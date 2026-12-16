@@ -236,7 +236,7 @@ impl State {
     /// Opening the view never waits: the user may have closed it. (The
     /// daemon asks one thing at a time, so it comes with nothing deferred.)
     pub fn request(&mut self, request: Incoming) {
-        let view = matches!(request, Ok(Request::View(_)));
+        let view = matches!(request, Ok(Request::View(_) | Request::CloseView));
         if !view && (self.user.has_screen || !self.user.deferred.is_empty() || self.reading_user())
         {
             self.user.deferred.push_back(request);
@@ -299,11 +299,13 @@ impl State {
     /// releases held keys/buttons, parts clipboards, clears `has_screen`, and
     /// asks the daemon to hand the screen back (via the double-Escape protocol
     /// signal) before the view is dropped (#245).
-    pub fn view_closed(&mut self) {
+    pub fn view_closed(&mut self, notify: bool) {
         for raw in &mut self.user.undecided {
             *raw = Raw::Ignore;
         }
-        self.notify_view_closed();
+        if notify {
+            self.notify_view_closed();
+        }
         if std::mem::replace(&mut self.user.has_screen, false) {
             self.part_clipboards();
             self.user.handed_back = Some(Instant::now());

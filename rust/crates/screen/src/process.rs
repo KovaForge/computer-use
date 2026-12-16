@@ -245,7 +245,8 @@ impl Pipe {
                 | Request::Release(_)
                 | Request::KeyDown(_)
                 | Request::KeyUp(_)
-                | Request::View(_),
+                | Request::View(_)
+                | Request::CloseView,
                 Some(Reply::Done(commits)),
             ) => Ok(Ok(Answer::Done(commits))),
             (_, Some(Reply::Error(why))) => Ok(Err(why)),
@@ -679,6 +680,18 @@ impl ScreenProcess for ScreenChild {
         Box::pin(async move {
             match self
                 .ask_on(&mut *self.pipe.lock().await, &Request::View(title))
+                .await?
+            {
+                Answer::Done(_) => Ok(()),
+                _ => Err(mismatch()),
+            }
+        })
+    }
+
+    fn close_view(&self) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(async move {
+            match self
+                .ask_on(&mut *self.pipe.lock().await, &Request::CloseView)
                 .await?
             {
                 Answer::Done(_) => Ok(()),

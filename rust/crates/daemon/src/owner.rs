@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adapters::profiles::{ProfileLock, ProfileStore};
 use adapters::workflows::WorkflowStore;
@@ -49,7 +49,15 @@ enum Msg {
     /// The agent made its first request.
     Introduce(SessionId, String),
     Disconnect(SessionId, EndReason),
-    ToolCall(SessionId, oneshot::Sender<Admission>),
+    ToolCall(SessionId, bool, oneshot::Sender<Admission>),
+    /// Explicitly release session `id`'s Workspace 10 live-view slot.
+    ReleaseScreen(SessionId, oneshot::Sender<Result<(), String>>),
+    /// A daemon-initiated `close_view` finished on the screen process.
+    ViewReleased {
+        id: SessionId,
+        /// `Some(activity_gen)` for automatic idle handoff; `None` for explicit `release_screen`.
+        idle_gen: Option<u64>,
+    },
     /// An `open_url` of the session, naming a saved profile or none.
     Browse(
         SessionId,
@@ -91,8 +99,34 @@ const FLUSH_GRACE: Duration = Duration::from_secs(1);
 /// gone: its caller's time for it must leave room for this.
 pub const NOTICES_GRACE: Duration = NOTICE_GRACE.saturating_add(FLUSH_GRACE);
 
+/// How long after session connect a first tool call waits for cold screen
+/// startup before falling back to the "still starting" refusal (#259).
+const STARTUP_GRACE: Duration = Duration::from_millis(1500);
+
+/// Default idle duration before a shown session automatically hands its
+/// Workspace 10 live-view slot over to a waiting agent (#254).
+const DEFAULT_IDLE_RELEASE: Duration = Duration::from_secs(120);
+
+/// Optional override (in milliseconds) for automatic idle live-view handoff.
+const IDLE_RELEASE_ENV: &str = "HYPR_COMPUTER_IDLE_RELEASE_MS";
+
+fn idle_release_duration() -> Duration {
+    std::env::var(IDLE_RELEASE_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_IDLE_RELEASE)
+}
+
 /// The answer to a tool call: the screen to run it on, or why not.
 type Admission = Result<Arc<dyn Screen>, Refusal>;
+
+/// A tool call waiting for cold startup, its turn, or a take-over to end.
+struct PendingCall {
+    needs_view: bool,
+    reply: oneshot::Sender<Admission>,
+}
 
 /// What a screen task saw.
 enum News {
@@ -124,17 +158,30 @@ struct Live {
     /// The live view was closed by the user or disconnected by the desktop;
     /// reopen it silently on the next tool call (#253).
     view_closed: bool,
+    /// Tool calls waiting for cold screen startup within the grace window (#259).
+    starting_waiters: VecDeque<PendingCall>,
     /// Tool calls waiting for the one in progress, oldest first.
-    waiting: VecDeque<oneshot::Sender<Admission>>,
+    waiting: VecDeque<PendingCall>,
     /// How many of its tool calls were let through: the last one's number.
     calls: u64,
     /// Its tool call that waits while the user has its screen.
-    held: Option<oneshot::Sender<Admission>>,
+    held: Option<PendingCall>,
     /// The user took its screen over since its last call was let through.
     taken_over: bool,
     /// Cancelled when the user stops its call in progress, so the call stops
     /// waiting for the screen at once.
     call_stopped: CancellationToken,
+    /// When this session connected, for the cold-start grace window.
+    connected_at: Instant,
+    /// When this session last had agent activity, for idle live-view handoff.
+    last_activity: Instant,
+    /// Incremented whenever a screen-using tool call starts, to detect activity
+    /// racing with an automatic idle view release.
+    activity_gen: u64,
+    /// A daemon-initiated `close_view` is currently in flight for this session.
+    releasing_view: bool,
+    /// Callers awaiting `release_screen` completion for this session.
+    release_waiters: Vec<oneshot::Sender<Result<(), String>>>,
 }
 
 /// A handle to the owner. Cheap to clone.
@@ -178,6 +225,7 @@ impl Owner {
             store,
             locks: BTreeMap::new(),
             views: Views::new(view::LIMIT),
+            idle_release: idle_release_duration(),
         };
         let owner = tokio::spawn(async move {
             run(rx, state).await;
@@ -289,11 +337,26 @@ impl Admit for Gate {
     }
 
     fn admit_call(&self) -> BoxFuture<'_, Admission> {
+        self.admit_call_for(true)
+    }
+
+    fn admit_call_for(&self, needs_view: bool) -> BoxFuture<'_, Admission> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
             let stopping = || refused("hypr-computer's daemon is stopping.");
             self.tx
-                .send(Msg::ToolCall(self.id, reply))
+                .send(Msg::ToolCall(self.id, needs_view, reply))
+                .map_err(|_| stopping())?;
+            answer.await.map_err(|_| stopping())?
+        })
+    }
+
+    fn release_screen(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let (reply, answer) = oneshot::channel();
+            let stopping = || "hypr-computer's daemon is stopping.".to_owned();
+            self.tx
+                .send(Msg::ReleaseScreen(self.id, reply))
                 .map_err(|_| stopping())?;
             answer.await.map_err(|_| stopping())?
         })
@@ -345,6 +408,9 @@ struct State {
     locks: BTreeMap<SessionId, ProfileLock>,
     /// Which sessions' live views are shown, and which wait for a slot.
     views: Views<SessionId>,
+    /// How long a shown session may sit idle while another agent waits before
+    /// automatically handing off its Workspace 10 live-view slot.
+    idle_release: Duration,
 }
 
 /// Passes on what the notification service does, in order.
@@ -360,7 +426,19 @@ async fn hear(notifications: Arc<dyn Notifications>, tx: mpsc::UnboundedSender<M
 async fn run(mut rx: mpsc::UnboundedReceiver<Msg>, mut state: State) {
     let mut stopping = false;
     let mut giving_up = false;
-    while let Some(msg) = rx.recv().await {
+    loop {
+        let msg = match state.next_timer() {
+            Some(wait) => tokio::select! {
+                biased;
+                msg = rx.recv() => msg,
+                () = tokio::time::sleep(wait) => {
+                    state.on_timer();
+                    continue;
+                }
+            },
+            None => rx.recv().await,
+        };
+        let Some(msg) = msg else { break };
         match msg {
             Msg::Connect(connection, reply) => state.connect(connection, reply),
             Msg::Introduce(id, name) => {
@@ -368,7 +446,9 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Msg>, mut state: State) {
                 state.notice_connect(id);
             }
             Msg::Disconnect(id, reason) => state.event(id, Event::Disconnect, Some(reason)),
-            Msg::ToolCall(id, reply) => state.tool_call(id, reply),
+            Msg::ToolCall(id, needs_view, reply) => state.tool_call(id, needs_view, reply),
+            Msg::ReleaseScreen(id, reply) => state.release_view(id, Some(reply)),
+            Msg::ViewReleased { id, idle_gen } => state.finish_release_view(id, idle_gen),
             Msg::Browse(id, profile, reply) => {
                 let _ = reply.send(state.browse(id, profile));
             }
@@ -414,6 +494,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Msg>, mut state: State) {
 
 impl State {
     fn connect(&mut self, connection: CancellationToken, reply: oneshot::Sender<SessionId>) {
+        let now = self.clock.now();
         let live = Live {
             connection,
             screen: None,
@@ -421,13 +502,19 @@ impl State {
             name: None,
             view_failed: None,
             view_closed: false,
+            starting_waiters: VecDeque::new(),
             waiting: VecDeque::new(),
             calls: 0,
             held: None,
             taken_over: false,
             call_stopped: CancellationToken::new(),
+            connected_at: now,
+            last_activity: now,
+            activity_gen: 0,
+            releasing_view: false,
+            release_waiters: Vec::new(),
         };
-        let (id, effect) = self.sessions.connect(self.clock.now(), live);
+        let (id, effect) = self.sessions.connect(now, live);
         info!("{id} started; {} open", self.sessions.open_count());
         self.stop_connect(id);
         self.takeover_connect(id);
@@ -442,8 +529,13 @@ impl State {
     }
 
     /// The screen a tool call of session `id` may use, as its lifecycle
-    /// allows, or why not.
-    fn serve(&mut self, id: SessionId) -> Result<Arc<dyn ScreenProcess>, Refusal> {
+    /// allows, or why not. When `needs_view` is `true`, updates activity and
+    /// silently ensures the session has (or is queued for) a live view.
+    fn serve(
+        &mut self,
+        id: SessionId,
+        needs_view: bool,
+    ) -> Result<Arc<dyn ScreenProcess>, Refusal> {
         let state = self.sessions.state(id);
         let effect = self
             .sessions
@@ -455,10 +547,82 @@ impl State {
             .and_then(|live| live.screen.clone());
         match (effect, screen) {
             (Some(Effect::ServeToolCall), Some(screen)) => {
-                self.reopen_closed_view(id);
+                if needs_view {
+                    if let Some(live) = self.sessions.data_mut(id) {
+                        live.last_activity = self.clock.now();
+                        live.activity_gen = live.activity_gen.wrapping_add(1);
+                    }
+                    self.ensure_view(id);
+                }
                 Ok(screen)
             }
             _ => Err(refusal(state)),
+        }
+    }
+
+    /// How long until the next startup grace deadline or idle live-view handoff,
+    /// or `None` when no timer wakeup is needed.
+    fn next_timer(&self) -> Option<Duration> {
+        let now = self.clock.now();
+        let mut soonest: Option<Duration> = None;
+        let mut consider = |wait: Duration| {
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(wait),
+                None => wait,
+            });
+        };
+        for (_, live) in self.sessions.iter() {
+            if !live.starting_waiters.is_empty() {
+                let deadline = live.connected_at + STARTUP_GRACE;
+                consider(deadline.saturating_duration_since(now));
+            }
+        }
+        if let Some(wait) = self.next_idle_release(now) {
+            consider(wait);
+        }
+        soonest
+    }
+
+    fn on_timer(&mut self) {
+        self.expire_starting_waiters();
+        self.release_idle_views();
+    }
+
+    fn wake_starting_waiters(&mut self, id: SessionId) {
+        let now = self.clock.now();
+        let Some(live) = self.sessions.data_mut(id) else {
+            return;
+        };
+        if live.starting_waiters.is_empty() {
+            return;
+        }
+        let waiters = std::mem::take(&mut live.starting_waiters);
+        let any_needs_view = waiters.iter().any(|call| call.needs_view);
+        live.waiting.extend(waiters);
+        if any_needs_view {
+            live.last_activity = now;
+            live.activity_gen = live.activity_gen.wrapping_add(1);
+        }
+        self.admit_waiting();
+    }
+
+    fn expire_starting_waiters(&mut self) {
+        let now = self.clock.now();
+        let expired: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, live)| {
+                !live.starting_waiters.is_empty() && now >= live.connected_at + STARTUP_GRACE
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for id in expired {
+            let state = self.sessions.state(id);
+            if let Some(live) = self.sessions.data_mut(id) {
+                for call in live.starting_waiters.drain(..) {
+                    let _ = call.reply.send(Err(refusal(state)));
+                }
+            }
         }
     }
 
@@ -475,6 +639,7 @@ impl State {
                     self.watch_user(id);
                 }
                 self.step_view(view::Event::Ready(id));
+                self.wake_starting_waiters(id);
             }
             News::Failed(why) => {
                 self.event(id, Event::ScreenFailed, Some(EndReason::ScreenFailed(why)))
@@ -501,8 +666,14 @@ impl State {
             // Effect::CloseConnection: harmless if the agent already disconnected.
             gone.data.connection.cancel();
             let reason = gone.data.ending.unwrap_or(EndReason::Disconnected);
-            for waiting in gone.data.waiting.into_iter().chain(gone.data.held) {
-                let _ = waiting.send(Err(refusal(None)));
+            for call in gone
+                .data
+                .waiting
+                .into_iter()
+                .chain(gone.data.held)
+                .chain(gone.data.starting_waiters)
+            {
+                let _ = call.reply.send(Err(refusal(None)));
             }
             info!(
                 "{id} ended ({reason}) after {:.2}s; {} open",
@@ -524,6 +695,9 @@ impl State {
             self.step_view(view::Event::Ending(id));
             if let Some(live) = self.sessions.data_mut(id) {
                 live.ending = why;
+                for call in live.starting_waiters.drain(..) {
+                    let _ = call.reply.send(Err(refusal(None)));
+                }
             }
         }
         self.act(id, stepped.effect);

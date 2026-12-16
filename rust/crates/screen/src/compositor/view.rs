@@ -24,7 +24,7 @@ use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::Errno;
 use smithay::backend::allocator::Fourcc;
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::{Interest, Mode, PostAction};
+use smithay::reexports::calloop::{Interest, Mode, PostAction, RegistrationToken};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
@@ -56,6 +56,8 @@ const ANSWER_TIME: Duration = Duration::from_secs(2);
 pub struct View {
     /// Tells this view from one opened after it.
     id: u64,
+    /// Calloop registration for the view's Wayland connection, removed on close.
+    source: RegistrationToken,
     connection: Connection,
     qh: QueueHandle<State>,
     /// The window itself: one black pixel, stretched to its size.
@@ -205,7 +207,8 @@ impl State {
             .map_err(|e| failed(&e))?;
         self.views_opened += 1;
         let id = self.views_opened;
-        self.loop_handle
+        let source = self
+            .loop_handle
             .insert_source(
                 Generic::new(fd, Interest::READ, Mode::Level),
                 move |_, _, state| {
@@ -233,6 +236,7 @@ impl State {
             .map_err(|e| failed(&e))?;
         self.view = Some(View {
             id,
+            source,
             connection,
             qh,
             window,
@@ -323,6 +327,24 @@ impl State {
         }
     }
 
+    /// Closes the live view at the daemon's request (slot release or idle
+    /// handoff), waiting for the desktop to process the toplevel destroy and
+    /// removing the event loop source so the window disappears immediately,
+    /// without notifying the daemon of an unexpected view close.
+    pub fn release_view(&mut self, why: &str) {
+        let Some(view) = self.view.take() else {
+            return;
+        };
+        self.view_closed(false);
+        view._toplevel.destroy();
+        view.xdg_surface.destroy();
+        view.window.surface.destroy();
+        let _ = answers(&view.connection);
+        self.loop_handle.remove(view.source);
+        drop(view);
+        eprintln!("hypr-computer-screen: the live view closed: {why}");
+    }
+
     /// Forgets the view: its connection broke, or the user closed it.
     /// If the user currently holds the screen, hands it back before dropping
     /// the view so the session is never left wedged in taken-over state.
@@ -330,7 +352,8 @@ impl State {
         let Some(view) = self.view.take() else {
             return;
         };
-        self.view_closed();
+        self.view_closed(true);
+        self.loop_handle.remove(view.source);
         drop(view);
         eprintln!("hypr-computer-screen: the live view closed: {why}");
     }

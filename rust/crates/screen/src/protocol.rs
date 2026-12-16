@@ -114,6 +114,10 @@ pub enum Request {
     /// Open the live view, a window with this title on the user's desktop.
     /// Answered with [`Reply::Done`]; opening it again changes nothing.
     View(String),
+    /// Close the live view window on the user's desktop without ending the
+    /// screen. Answered with [`Reply::Done`]; closing a closed view changes
+    /// nothing.
+    CloseView,
 }
 
 impl Request {
@@ -156,6 +160,7 @@ impl Request {
             Request::Crop { left, top, side } => format!("crop {left} {top} {side}\n"),
             Request::Windows => "windows\n".to_owned(),
             Request::View(title) => format!("view {}\n", escape(title)),
+            Request::CloseView => "close-view\n".to_owned(),
         }
     }
 
@@ -223,6 +228,7 @@ impl Request {
             }
             ("windows", "") => Some(Request::Windows),
             ("view", _) => unescape(rest).map(Request::View),
+            ("close-view", "") => Some(Request::CloseView),
             _ => None,
         }
     }

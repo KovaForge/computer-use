@@ -130,6 +130,10 @@ pub fn answer(state: &mut State, request: Incoming, out: &mut impl Write) -> io:
             };
             out.write_all(reply.line().as_bytes())?;
         }
+        Ok(Request::CloseView) => {
+            state.release_view("released by agent");
+            out.write_all(Reply::Done(state.commits).line().as_bytes())?;
+        }
         Err(line) => {
             let why = format!("unknown request {line:?}");
             out.write_all(Reply::Error(why).line().as_bytes())?;

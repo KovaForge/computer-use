@@ -35,7 +35,7 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 6. **Canvas, drawing, visual layout, or custom widgets?** Use `screenshot` +
    `batch` with `click`, `drag` (`points` for curves), and `key`.
 
-## Tool Cheat-Sheet (All 16 Tools)
+## Tool Cheat-Sheet (All 17 Tools)
 
 `shot` column = whether `screenshot` defaults to `true`, `false`, `always`, or
 `n/a` (not accepted).
@@ -48,6 +48,7 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 | `controls` | `find` (case-insensitive substring), `role` (substring e.g. `button`, `text`, `link`), `limit` (`1..500`, default `150`) | n/a |
 | `read_screen` | `{}` — visible accessibility text; skips password fields (read-only) | n/a |
 | `press_control` | `id` (int `>=1` from `controls`) or `name` (case-insensitive string), `text` (string, `""` clears; refused on passwords), `enter` (bool, `false`), `screenshot` | `false` |
+| `release_screen` | `{}` — release your Workspace 10 live-view slot when done so waiting agents can be shown (read-only, idempotent) | n/a |
 | `click` | `x`*, `y`* (non-negative ints), `button` (`left`\|`right`\|`middle`, `left`), `count` (`1..3`, `1`), `screenshot` | `false` |
 | `move` | `x`*, `y`* (non-negative ints), `screenshot` | `false` |
 | `type` | `text`* (non-empty string; `\n` Enter, `\t` Tab; no other control chars), `screenshot` | `false` |
@@ -60,6 +61,11 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 | `forget_workflow` | `name`* — permanently deletes the workflow and its reference images | n/a |
 
 ## High-Speed Patterns
+
+- **Release your live-view slot when done:** Call `release_screen` once a task
+  is finished (unless the user asked to keep the window open) to free your
+  Workspace 10 slot for other agents; your session stays alive and re-acquires
+  a slot automatically on your next tool call.
 
 - **Forms in 2 calls:** Call `controls`, then send one `batch` of
   `press_control` steps (fill inputs, select `<select>` options by visible label

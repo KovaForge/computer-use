@@ -161,6 +161,17 @@ fn during_a_take_over_every_tool_waits_and_runs_after_give() {
              took over: {}",
             reply.raw
         );
+        if tool == "release_screen" {
+            // Wait for the released view to close, then take a screenshot so the
+            // session reopens its live view for the next tool's take-over.
+            assert!(
+                spec30::wait_until(TIMEOUT, || !w.has_view(agent.session)),
+                "release_screen did not close session {}'s live view",
+                agent.session
+            );
+            agent.screenshot();
+            w.view(agent.session);
+        }
         // Let the call's input reach the app before the next take-over.
         thread::sleep(Duration::from_millis(200));
     }

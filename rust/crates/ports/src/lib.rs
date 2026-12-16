@@ -354,6 +354,11 @@ pub trait ScreenProcess: Screen {
     /// Opens the screen's live view, a window called `title` on the user's
     /// desktop. It closes when the screen does.
     fn open_view(&self, title: String) -> BoxFuture<'_, Result<(), ScreenError>>;
+    /// Closes the screen's live view window on the user's desktop without
+    /// ending the screen or session. No-op when no view is open.
+    fn close_view(&self) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(async { Ok(()) })
+    }
     /// The next input the user gave in the live view, in order; `None` once
     /// the screen can report no more. Each must be answered with
     /// `ViewNotice::Forward` or `ViewNotice::Drop`, in order.

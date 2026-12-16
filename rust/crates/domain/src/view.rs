@@ -77,6 +77,12 @@ pub enum Event<K> {
     Opened(K),
     /// Placing or opening its view failed.
     Failed(K),
+    /// The session released its live-view slot (explicitly or due to idleness);
+    /// its session stays alive and its slot goes to the longest-waiting session.
+    Release(K),
+    /// A ready, named session whose slot was released needs a live view again
+    /// for a new task.
+    Need(K),
 }
 
 impl<K: Copy> Event<K> {
@@ -88,7 +94,9 @@ impl<K: Copy> Event<K> {
             | Event::Ending(k)
             | Event::Gone(k)
             | Event::Opened(k)
-            | Event::Failed(k) => k,
+            | Event::Failed(k)
+            | Event::Release(k)
+            | Event::Need(k) => k,
         }
     }
 }
@@ -183,6 +191,18 @@ impl<K: Copy + Ord> Views<K> {
                 if view.shown() {
                     return self.hand_on();
                 }
+            }
+            (Event::Release(_), Life::Ready, view) => {
+                if view.shown() {
+                    session.view = ViewState::NotAsked;
+                    return self.hand_on();
+                } else if view == ViewState::Waiting {
+                    session.view = ViewState::NotAsked;
+                    self.queue.retain(|&j| j != k);
+                }
+            }
+            (Event::Need(_), Life::Ready, ViewState::NotAsked) if session.named => {
+                return self.ask(k);
             }
             _ => {}
         }

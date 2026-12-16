@@ -17,7 +17,8 @@ use crate::recording::{self, Recording};
 use crate::settle::Settle;
 use crate::{
     batch, click, controls, drag, forget_workflow, key, launch_app, r#move, open_url,
-    press_control, read_screen, run_workflow, save_workflow, screenshot, scroll, r#type,
+    press_control, read_screen, release_screen, run_workflow, save_workflow, screenshot, scroll,
+    r#type,
 };
 
 /// Every tool, one line each: `&screenshot::Screenshot,`. A tool's file is
@@ -38,6 +39,7 @@ const TOOLS: &[&dyn Tool] = &[
     &controls::Controls,
     &read_screen::ReadScreen,
     &press_control::PressControl,
+    &release_screen::ReleaseScreen,
     &batch::Batch,
 ];
 
@@ -60,6 +62,12 @@ pub(crate) trait Tool: Send + Sync {
     /// otherwise, a tool gives input to the app in front.
     fn effect(&self) -> Effect {
         Effect::Input
+    }
+    /// Whether calling this tool needs the session's live view (silently
+    /// re-acquiring a slot if previously released). `release_screen` returns
+    /// `false`.
+    fn needs_view(&self) -> bool {
+        true
     }
     /// Runs the tool on the caller's screen. Tools composed of other tool calls
     /// override [`Tool::call_guarded`] instead.
@@ -171,6 +179,18 @@ pub trait Admit: Send + Sync {
                 stopped: false,
             })
         })
+    }
+    /// Like [`Admit::admit_call`], when `needs_view` is `false` (for
+    /// `release_screen`) the session does not re-acquire a released live-view
+    /// slot.
+    fn admit_call_for(&self, needs_view: bool) -> BoxFuture<'_, Result<Arc<dyn Screen>, Refusal>> {
+        let _ = needs_view;
+        self.admit_call()
+    }
+    /// Releases the session's live-view slot on the user's desktop so another
+    /// waiting session can use it, keeping this session alive. Idempotent.
+    fn release_screen(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
     /// A call is over: it goes in the session's action log.
     fn log(&self, call: &Call<'_>) {
@@ -642,7 +662,7 @@ async fn run(
     args: Map<String, Value>,
     settle: bool,
 ) -> (Result<ToolOutput, CallError>, Outcome) {
-    let screen = match session.admit_call().await {
+    let screen = match session.admit_call_for(tool.needs_view()).await {
         Ok(screen) => screen,
         Err(refused) => {
             let result = if refused.stopped {

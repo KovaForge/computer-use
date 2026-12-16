@@ -10,13 +10,13 @@ use domain::SessionId;
 use domain::control::Reply;
 use domain::stop::{self, Run};
 use domain::takeover::{Call, Effect, Event, Key};
-use domain::view::title;
+use domain::view::{ViewState, title};
 use ports::{UserInput, ViewNotice};
 use tokio::sync::oneshot;
 use tracing::info;
 
 use super::stops::stopped;
-use super::{Admission, State};
+use super::{PendingCall, State};
 
 /// What the first call let through after a take-over tells the agent: the
 /// one that waited, or, if a stop refused that one, the next.
@@ -54,7 +54,12 @@ impl State {
     pub(super) fn user_input(&mut self, id: SessionId, input: UserInput) {
         if matches!(input, UserInput::ViewClosed) {
             info!("{id}: live view closed");
-            if let Some(live) = self.sessions.data_mut(id) {
+            if matches!(
+                self.views.get(id),
+                Some(ViewState::Open | ViewState::Opening)
+            ) && let Some(live) = self.sessions.data_mut(id)
+                && !live.releasing_view
+            {
                 live.view_closed = true;
             }
             return;
@@ -107,6 +112,10 @@ impl State {
                 }
                 Effect::Given(id) => {
                     info!("{id}: the user handed its screen back");
+                    let now = self.clock.now();
+                    if let Some(live) = self.sessions.data_mut(id) {
+                        live.last_activity = now;
+                    }
                     self.tell(id, ViewNotice::Given);
                 }
                 Effect::Resume(id) => self.resume(id),
@@ -119,7 +128,7 @@ impl State {
     /// longer there is over at once.
     fn resume(&mut self, id: SessionId) {
         let held = self.sessions.data_mut(id).and_then(|live| live.held.take());
-        let admission = held.map(|reply| (reply, self.serve(id)));
+        let admission = held.map(|call| (call.reply, self.serve(id, call.needs_view)));
         match admission {
             Some((reply, Ok(screen))) => {
                 let admission = self.pass(id, screen);
@@ -136,10 +145,10 @@ impl State {
     }
 
     /// A tool call of session `id` the take-over holds, unanswered.
-    pub(super) fn hold(&mut self, id: SessionId, reply: oneshot::Sender<Admission>) {
+    pub(super) fn hold(&mut self, id: SessionId, call: PendingCall) {
         info!("{id}: a tool call waits: the user has its screen");
         if let Some(live) = self.sessions.data_mut(id) {
-            live.held = Some(reply);
+            live.held = Some(call);
         }
     }
 
@@ -150,9 +159,16 @@ impl State {
         for id in ids {
             let stop = self.stops.get(id);
             if stop.is_some_and(|s| s.run != Run::Running)
-                && let Some(reply) = self.sessions.data_mut(id).and_then(|live| live.held.take())
+                && let Some(call) = self.sessions.data_mut(id).and_then(|live| live.held.take())
             {
-                let _ = reply.send(Err(stopped()));
+                let _ = call.reply.send(Err(stopped()));
+            }
+            if stop.is_some_and(|s| s.run != Run::Running)
+                && let Some(live) = self.sessions.data_mut(id)
+            {
+                for call in live.starting_waiters.drain(..) {
+                    let _ = call.reply.send(Err(stopped()));
+                }
             }
             let running = self
                 .takeovers
