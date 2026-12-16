@@ -37,6 +37,7 @@ pub fn input_line(input: UserInput) -> &'static str {
         UserInput::Key { escape: true } => "key escape\n",
         UserInput::Key { escape: false } => "key other\n",
         UserInput::Other => "other\n",
+        UserInput::ViewClosed => "view-closed\n",
     }
 }
 
@@ -47,6 +48,7 @@ pub fn parse_input(line: &str) -> Option<UserInput> {
         "key escape" => Some(UserInput::Key { escape: true }),
         "key other" => Some(UserInput::Key { escape: false }),
         "other" => Some(UserInput::Other),
+        "view-closed" => Some(UserInput::ViewClosed),
         _ => None,
     }
 }

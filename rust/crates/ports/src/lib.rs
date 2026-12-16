@@ -317,6 +317,10 @@ pub enum UserInput {
     Key { escape: bool },
     /// Anything else: motion, a release, scroll.
     Other,
+    /// The live view window closed or disconnected (not a user input to
+    /// forward or drop; notifies the daemon so a future tool call can reopen
+    /// the view).
+    ViewClosed,
 }
 
 /// What a screen's live view is told by the daemon.

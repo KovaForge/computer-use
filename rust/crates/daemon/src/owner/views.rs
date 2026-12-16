@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use domain::SessionId;
 use domain::control::Reply;
-use domain::view::{Effect, Event, LIMIT, title};
+use domain::view::{Effect, Event, LIMIT, ViewState, title};
 use ports::ScreenProcess;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{News, State};
+use super::{Msg, News, State};
 
 impl State {
     pub(super) fn introduce(&mut self, id: SessionId, name: String) {
@@ -73,32 +73,88 @@ impl State {
         }
     }
 
+    /// Silently reopens session `id`'s live view on the views workspace if the
+    /// user closed it (or the desktop disconnected it) earlier in this session
+    /// (#253), so subsequent tool calls don't run invisibly offscreen.
+    pub(super) fn reopen_closed_view(&mut self, id: SessionId) {
+        if self.views.get(id) != Some(ViewState::Open) {
+            return;
+        }
+        let Some(live) = self.sessions.data_mut(id) else {
+            return;
+        };
+        if !live.view_closed {
+            return;
+        }
+        let (Some(name), Some(screen)) = (&live.name, &live.screen) else {
+            return;
+        };
+        live.view_closed = false;
+        let title = title(name, id);
+        let (screen, desktop, tx) = (screen.clone(), self.desktop.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let reopened = match desktop.place_views().await {
+                Ok(()) => screen.open_view(title).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match reopened {
+                Ok(()) => info!("{id}: live view reopened"),
+                Err(why) => {
+                    warn!("{id}: couldn't reopen live view: {why}");
+                    let _ = tx.send(Msg::Screen(id, News::ViewReopenFailed));
+                }
+            }
+        });
+    }
+
     /// `hypr-computer watch`: takes the user to the views, and says whose
     /// they are. A view the desktop lost (it restarted, or the user closed
     /// the window) opens again first: opening an open view changes nothing.
-    pub(super) fn watch(&self, reply: oneshot::Sender<Reply>) {
+    pub(super) fn watch(&mut self, reply: oneshot::Sender<Reply>) {
         let shown = self.views.shown();
-        let shown: Vec<(String, Arc<dyn ScreenProcess>)> = self
+        let shown: Vec<(SessionId, String, Arc<dyn ScreenProcess>, bool)> = self
             .sessions
             .iter()
             .filter(|(id, _)| shown.contains(id))
-            .filter_map(|(id, live)| Some((title(live.name.as_ref()?, id), live.screen.clone()?)))
+            .filter_map(|(id, live)| {
+                Some((
+                    id,
+                    title(live.name.as_ref()?, id),
+                    live.screen.clone()?,
+                    live.view_closed,
+                ))
+            })
             .collect();
         if shown.is_empty() {
             let _ = reply.send(Reply::Refused(self.nothing_to_watch()));
             return;
         }
+        for (id, _, _, was_closed) in &shown {
+            if *was_closed && let Some(live) = self.sessions.data_mut(*id) {
+                live.view_closed = false;
+            }
+        }
         let waiting = self.views.waiting().len();
         let desktop = self.desktop.clone();
+        let tx = self.tx.clone();
         tokio::spawn(async move {
             if desktop.place_views().await.is_ok() {
-                for (title, screen) in &shown {
+                for (id, title, screen, was_closed) in &shown {
                     if let Err(e) = screen.open_view(title.clone()).await {
                         warn!("{title}: its live view didn't open again: {e}");
+                        if *was_closed {
+                            let _ = tx.send(Msg::Screen(*id, News::ViewReopenFailed));
+                        }
+                    }
+                }
+            } else {
+                for (id, _, _, was_closed) in &shown {
+                    if *was_closed {
+                        let _ = tx.send(Msg::Screen(*id, News::ViewReopenFailed));
                     }
                 }
             }
-            let titles: Vec<String> = shown.into_iter().map(|(title, _)| title).collect();
+            let titles: Vec<String> = shown.into_iter().map(|(_, title, _, _)| title).collect();
             let answer = match desktop.show_views().await {
                 Ok(place) => Reply::Done(format!(
                     "Showing {} on {place}.{}",

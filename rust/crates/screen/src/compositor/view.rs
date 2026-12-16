@@ -324,10 +324,15 @@ impl State {
     }
 
     /// Forgets the view: its connection broke, or the user closed it.
+    /// If the user currently holds the screen, hands it back before dropping
+    /// the view so the session is never left wedged in taken-over state.
     fn close_view(&mut self, why: &str) {
-        if self.view.take().is_some() {
-            eprintln!("hypr-computer-screen: the live view closed: {why}");
-        }
+        let Some(view) = self.view.take() else {
+            return;
+        };
+        self.view_closed();
+        drop(view);
+        eprintln!("hypr-computer-screen: the live view closed: {why}");
     }
 
     /// The desktop wants a frame.

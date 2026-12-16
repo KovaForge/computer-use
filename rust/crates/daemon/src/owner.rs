@@ -103,6 +103,9 @@ enum News {
     TornDown,
     /// The live view opened, or why it didn't.
     View(Result<(), String>),
+    /// Reopening a previously closed live view failed; keep it marked closed
+    /// so the next tool call can try again.
+    ViewReopenFailed,
 }
 
 /// What the owner keeps for each session.
@@ -118,6 +121,9 @@ struct Live {
     name: Option<String>,
     /// Why its live view failed to open, if it did.
     view_failed: Option<String>,
+    /// The live view was closed by the user or disconnected by the desktop;
+    /// reopen it silently on the next tool call (#253).
+    view_closed: bool,
     /// Tool calls waiting for the one in progress, oldest first.
     waiting: VecDeque<oneshot::Sender<Admission>>,
     /// How many of its tool calls were let through: the last one's number.
@@ -414,6 +420,7 @@ impl State {
             ending: None,
             name: None,
             view_failed: None,
+            view_closed: false,
             waiting: VecDeque::new(),
             calls: 0,
             held: None,
@@ -447,7 +454,10 @@ impl State {
             .data_mut(id)
             .and_then(|live| live.screen.clone());
         match (effect, screen) {
-            (Some(Effect::ServeToolCall), Some(screen)) => Ok(screen),
+            (Some(Effect::ServeToolCall), Some(screen)) => {
+                self.reopen_closed_view(id);
+                Ok(screen)
+            }
             _ => Err(refusal(state)),
         }
     }
@@ -472,6 +482,11 @@ impl State {
             News::Exited => self.event(id, Event::ScreenCrashed, Some(EndReason::ScreenExited)),
             News::TornDown => self.event(id, Event::TeardownDone, None),
             News::View(opened) => self.view_opened(id, opened),
+            News::ViewReopenFailed => {
+                if let Some(live) = self.sessions.data_mut(id) {
+                    live.view_closed = true;
+                }
+            }
         }
     }
 

@@ -52,12 +52,20 @@ impl State {
     /// The user gave `input` in session `id`'s view: it goes to the screen
     /// only if the take-over says so.
     pub(super) fn user_input(&mut self, id: SessionId, input: UserInput) {
+        if matches!(input, UserInput::ViewClosed) {
+            info!("{id}: live view closed");
+            if let Some(live) = self.sessions.data_mut(id) {
+                live.view_closed = true;
+            }
+            return;
+        }
         let event = match input {
             UserInput::Click => Event::Click(id),
             UserInput::Key { escape } => {
                 Event::Key(id, if escape { Key::Escape } else { Key::Other })
             }
             UserInput::Other => Event::Pointer(id),
+            UserInput::ViewClosed => return,
         };
         let effects = self.takeovers.step(event);
         let notice = if effects.contains(&Effect::Forward(id)) {
