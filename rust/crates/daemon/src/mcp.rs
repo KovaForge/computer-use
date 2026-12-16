@@ -14,7 +14,7 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio_util::sync::CancellationToken;
-use tools::{Content, Registry, ToolOutput, ToolSpec};
+use tools::{Admit, Content, Registry, ToolOutput, ToolSpec};
 
 use crate::owner::Gate;
 
@@ -62,6 +62,11 @@ impl Catalog {
         for (i, spec) in self.registry.varying_for(session) {
             let only_reads = tools[i].annotations.as_ref().and_then(|a| a.read_only_hint);
             tools[i] = to_mcp_tool(spec, only_reads == Some(true));
+        }
+        // FORK PATCH: #2: the tool that uses the user's mouse and keyboard is
+        // listed only once they have turned it on.
+        if !session.desktop_input() {
+            tools.retain(|t| t.name != "desktop_input");
         }
         tools
     }

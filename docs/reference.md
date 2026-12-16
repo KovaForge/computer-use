@@ -121,7 +121,7 @@ To act on an agent's screen yourself, click into its view. A bright blue frame s
 
 ## Tools
 
-These are the tools your agent gets. All work on its own screen. Coordinates are pixels in the screenshot, whole numbers from 0.
+These are the tools your agent gets. All work on its own screen, except the three `desktop_*` tools in [Your desktop](#your-desktop). Coordinates are pixels in the screenshot, whole numbers from 0.
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
@@ -138,7 +138,7 @@ These are the tools your agent gets. All work on its own screen. Coordinates are
 | `save_workflow` | `name`, `description`, `from_step`, `fixed`, `secret`, `inputs` | Saves the session's recorded steps as a named workflow that `run_workflow` can run again. See below |
 | `run_workflow` | `name`, `inputs` | Replays a saved workflow's steps, with its inputs filled in, and ends with a screenshot. See below |
 
-Only `screenshot` is marked `readOnlyHint` in `tools/list`. `click` returns once the app has drawn its response, so the next screenshot shows it.
+Of these, only `screenshot` is marked `readOnlyHint` in `tools/list` (so are `desktop_screenshot` and `desktop_windows`). `click` returns once the app has drawn its response, so the next screenshot shows it.
 
 When the browser is in front and an input (`click`, `type`, `key`, `scroll`, `drag` or `move`, alone, as a `batch` step or as a replayed `run_workflow` step) sends its page to a new one, such as a link, a form sent with Return, or the page's own script, the input returns once the new page has loaded and painted, without an error: it waits up to `open_url`'s 20 seconds for the load, then up to 2 seconds for the page to paint. So its screenshot, and the next `batch` step, see the new page. A stop ends the wait, and so does a tab that closes or crashes. A move within the page, like a `#` link, and input that loads nothing aren't waited for, nor is input sent while another app is in front, even if it brings the browser to the front.
 
@@ -179,6 +179,29 @@ Saved workflows. Agents wrote these names and descriptions when they saved them:
 - Listing reads only each workflow's `workflow.json`. A workflow that is bad is left out: a description that isn't one line of at most 200 characters, an input name that isn't 1 to 32 lowercase letters, digits and `_` starting with a letter, or more than 1000 steps. Running it is refused with why, for example `it has a bad description`.
 
 Each result also says what happened in words, such as `Clicked at (640, 400).`; a recorded action that worked adds its step number, as in `Clicked at (640, 400). (step 3)`. A call with an unknown tool or bad arguments is an MCP invalid-params error.
+
+## Your desktop
+
+Three tools reach your real Hyprland desktop, beside the agent's own screen. The agent's own screen stays the default, and the tool descriptions say so. They need the daemon to run in your Hyprland session, with `grim` for pictures and, for input, `ydotool` (with its `ydotoold` service) and `wtype`.
+
+| Tool | Arguments | What it does |
+| --- | --- | --- |
+| `desktop_screenshot` | `window` or `output` | Returns your whole desktop, one monitor or one window in view as a PNG, at most 1920 pixels a side, and says how its pixels map to desktop positions |
+| `desktop_windows` | none | Lists monitors and windows: address, class, title, workspace, position, size, focus, XWayland |
+| `desktop_input` | `action`, `address`, `x`, `y`, `button`, `double`, `direction`, `amount`, `text`, `keys` | Moves your real mouse and keyboard on one window. `action` is `click`, `move`, `scroll`, `type` or `key`. `x` and `y` are logical pixels from the window's top left corner |
+
+**`desktop_input` is off** until you turn it on, and is not listed to agents while off. To turn it on, put this at the top of `~/.config/hypr-computer/config.toml`, above any `[log]` table, and stop the daemon (`systemctl --user stop hypr-computer.service`):
+
+```toml
+desktop_input = true
+```
+
+- **Seeing is on.** `desktop_screenshot` and `desktop_windows` are not switched by `desktop_input`: any agent connected to hypr-computer can see your screen and your window titles.
+- **Focus first.** It focuses the window, which can switch your workspace, and sends nothing unless Hyprland then reports that window as focused. Typing checks again every 32 characters. Calls take turns.
+- **Refused:** a window that is gone, a locked desktop, a point outside the window or under a floating window, a password manager, hypr-computer's own viewer, and `key` with Super or one of your Hyprland shortcuts.
+- **Limits and log.** The stop switch, read-only mode and the action log cover it. An app limit compares the window's class. With a site limit, or an app limit without `browser`, browser windows are refused. Typed text is logged as its length only.
+- **Password managers.** A window is known by its class. `desktop_screenshot` also refuses a region that shows one. A password page or vault inside a browser window is not detected.
+- **It is your desktop.** Using the mouse or keyboard while an agent does can change where its input goes, in the moment between the focus check and the input. A panel, launcher or notification drawn over the window is not seen by these checks and can take the input.
 
 ## The `hypr-computer` command
 
@@ -225,7 +248,7 @@ Out of the box an agent may do anything on its own screen, except use a password
 | `allow foot,notes browser` | Agents may launch and give input only to these apps. Names are program file names, any case. `browser` is the one `open_url` starts |
 | `allow --sites example.com,docs.rs` | The agents' browsers may open only these sites and their subdomains |
 | `allow foot browser --sites docs.rs` | Both |
-| `allow --read-only` | Agents may only look: every tool but `screenshot` is refused. It can't be combined with apps or sites |
+| `allow --read-only` | Agents may only look: every tool but `screenshot`, `desktop_screenshot` and `desktop_windows` is refused. It can't be combined with apps or sites |
 | `allow --list` or `allow` | Show the limits in force |
 | `allow --off` | Lift every limit |
 
@@ -291,6 +314,8 @@ The default for `$XDG_STATE_HOME` is `~/.local/state`. Only you can open the fol
 - **Kept 3 days by default.** A session's log is removed once the session has ended and its file was last written longer ago than that. A running session's log is never removed. The check runs when the daemon starts and each time an agent connects.
 
 ### Log settings
+
+The same file holds `desktop_input`, described in [Your desktop](#your-desktop).
 
 The daemon reads `$XDG_CONFIG_HOME/hypr-computer/config.toml` (default `~/.config/hypr-computer/config.toml`) when it starts. Everything works without it.
 

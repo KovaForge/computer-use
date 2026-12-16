@@ -38,12 +38,61 @@ fn handshake_then_the_tool_list() {
             "controls",
             "read_screen",
             "press_control",
+            "desktop_screenshot",
+            "desktop_windows",
             "batch"
         ]
     );
 
     let ping = shim.request("ping", json!({}));
     assert_eq!(ping["result"], json!({}), "{ping}");
+}
+
+/// FORK PATCH: #2: `desktop_input` is listed, and lets a call as far as the desktop, only once the
+/// user's configuration turns it on.
+#[test]
+fn the_configuration_turns_desktop_input_on() {
+    let env = Env::new();
+    let config = env.path("home").join(".config/hypr-computer");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "desktop_input = true\n").unwrap();
+    let _daemon = Daemon::start(&env);
+    let mut shim = Shim::start(&env);
+    shim.initialize();
+
+    let names = shim.tool_names();
+    let at = names.iter().position(|n| n == "desktop_input").unwrap();
+    assert_eq!(
+        names[at - 1..=at + 1],
+        ["desktop_windows", "desktop_input", "batch"]
+    );
+
+    let arguments = json!({"action": "type", "address": "0x1", "text": "x"});
+    let result = shim.call("desktop_input", arguments);
+    assert_eq!(result["isError"], true, "{result}");
+    // The test's daemon has no Hyprland to reach.
+    assert!(
+        support::text(&result).contains("no desktop to reach"),
+        "{result}"
+    );
+}
+
+/// FORK PATCH: #2: without that line it isn't listed, and a call of it is refused.
+#[test]
+fn desktop_input_is_off_in_a_fresh_install() {
+    let env = Env::new();
+    let _daemon = Daemon::start(&env);
+    let mut shim = Shim::start(&env);
+    shim.initialize();
+    assert!(!shim.tool_names().iter().any(|n| n == "desktop_input"));
+
+    let arguments = json!({"action": "type", "address": "0x1", "text": "x"});
+    let result = shim.call("desktop_input", arguments);
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        support::text(&result).contains("desktop_input is turned off"),
+        "{result}"
+    );
 }
 
 #[test]

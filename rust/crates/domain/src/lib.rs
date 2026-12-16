@@ -66,6 +66,7 @@ macro_rules! plain_name {
 }
 
 pub mod control;
+pub mod desktop;
 pub mod lifecycle;
 pub mod limits;
 pub mod notice;

@@ -95,8 +95,15 @@ fn read_only_lets_agents_only_look() {
         let args = arguments(&world.env, name, &tool["inputSchema"]);
         let reply = agent.shim.call(name, args.clone());
         if only_reads(tool) {
+            // There is no Hyprland session in this world: the guard lets the desktop
+            // tools through, and they say there is no desktop to reach.
+            let no_desktop = name.starts_with("desktop_")
+                && reply
+                    .raw
+                    .to_string()
+                    .contains("There is no desktop to reach");
             assert!(
-                !reply.is_error(),
+                !reply.is_error() || no_desktop,
                 "{name} only reads, so read-only allows it: {}",
                 reply.raw
             );

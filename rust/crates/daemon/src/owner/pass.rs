@@ -151,6 +151,15 @@ impl InputGate for Pass {
 }
 
 impl Screen for Pass {
+    // FORK PATCH: #2: the stop switch, for input that doesn't go to the agent's screen.
+    fn allow_input(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let allowed = self.ask(false).await;
+            self.abort().await;
+            allowed
+        })
+    }
+
     fn screenshot(&self) -> BoxFuture<'_, Result<Png, ScreenError>> {
         Box::pin(async move {
             if self.is_stopped() {

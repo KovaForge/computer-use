@@ -12,7 +12,8 @@ domain.workspace = true
 png = "0.17.16"
 ports.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["time"] }
+# FORK PATCH: #2: `sync` for desktop_input taking turns.
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true }

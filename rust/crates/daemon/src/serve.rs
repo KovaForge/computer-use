@@ -13,7 +13,7 @@ use std::time::Duration;
 use adapters::profiles::ProfileStore;
 use adapters::workflows::WorkflowStore;
 use domain::EndReason;
-use ports::{Clock, Desktop, Notifications, Screens};
+use ports::{Clock, Desktop, Notifications, Screens, UserDesktop};
 use rmcp::ServiceExt;
 use rmcp::service::QuitReason;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -54,6 +54,11 @@ pub struct Wiring {
     /// The saved workflows, one store for every session; `None` without a
     /// home to keep them in.
     pub workflows: Option<Arc<WorkflowStore>>,
+    /// FORK PATCH: #2: the user's real desktop; `None` where it can't be
+    /// reached.
+    pub user_desktop: Option<Arc<dyn UserDesktop>>,
+    /// FORK PATCH: #2: whether the settings turn `desktop_input` on.
+    pub desktop_input: bool,
 }
 
 /// Runs until `stop` is cancelled, which `watch_signals` does on SIGTERM or
@@ -73,6 +78,8 @@ pub async fn run(
         proxy,
         profiles,
         workflows,
+        user_desktop,
+        desktop_input,
     } = wiring;
     let Listening {
         listener,
@@ -94,6 +101,8 @@ pub async fn run(
         profiles,
         workflows,
     );
+    // FORK PATCH: #2
+    let owner = owner.with_user_desktop(user_desktop, desktop_input);
     let catalog = Arc::new(Catalog::new(Registry::builtin()));
     let sessions = TaskTracker::new();
     // Socket-activated daemons (owned_path is None) can exit cleanly after

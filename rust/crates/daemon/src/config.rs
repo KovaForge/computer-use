@@ -2,6 +2,8 @@
 //! (`domain::paths::config_file`), read when the daemon starts:
 //!
 //! ```toml
+//! desktop_input = true # FORK PATCH: #2: agents may use the user's real mouse and keyboard
+//!
 //! [log]
 //! days = 3             # how long the action log is kept
 //! screenshots = false  # whether the pictures agents get are kept with it
@@ -27,6 +29,9 @@ pub struct Settings {
     pub days: u64,
     /// Whether the pictures agents get are saved with the log.
     pub screenshots: bool,
+    /// FORK PATCH: #2: whether the `desktop_input` tool, which moves the
+    /// user's real mouse and keyboard, is on. Off unless they set it.
+    pub desktop_input: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +39,7 @@ impl Default for Settings {
         Self {
             days: 3,
             screenshots: false,
+            desktop_input: false,
         }
     }
 }
@@ -54,6 +60,16 @@ impl Settings {
 
     fn from_table(file: &Path, table: &Table) -> Self {
         let mut settings = Self::default();
+        // FORK PATCH: #2: only a plain `true` turns it on.
+        if let Some(input) = table.get("desktop_input") {
+            match input.as_bool() {
+                Some(input) => settings.desktop_input = input,
+                None => warn!(
+                    "{}: desktop_input must be true or false, not {input}; it stays off",
+                    file.display()
+                ),
+            }
+        }
         let log = table.get("log").and_then(Value::as_table);
         if table.get("log").is_some() && log.is_none() {
             warn!("{}: `log` must be a [log] table", file.display());

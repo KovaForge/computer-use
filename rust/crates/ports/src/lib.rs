@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use domain::SessionId;
+use domain::desktop::{Combo, Monitor, Rect, Shortcut, Window};
 use domain::profiles::ProfileName;
 use domain::workflows::WorkflowName;
 
@@ -286,6 +287,12 @@ pub trait Screen: Send + Sync {
     fn end_call(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
     }
+    /// FORK PATCH: #2: whether the call may give the user's own desktop its next
+    /// input, asked before every one: `false` once the user stopped the call. A
+    /// screen that can't say refuses.
+    fn allow_input(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
     /// What the agent must be told besides the tool's result, once the call
     /// has ended: the user took over the screen while it waited.
     fn note(&self) -> Option<String> {
@@ -415,6 +422,44 @@ pub trait Desktop: Send + Sync {
     /// Shows `message` in the desktop's own notice, which goes away by
     /// itself: for when the notification service can't show one.
     fn notify(&self, message: String) -> BoxFuture<'_, Result<(), DesktopError>>;
+}
+
+/// FORK PATCH: #2: input for the user's own pointer and keyboard, given where
+/// the pointer is and to the window that has the keyboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopInput {
+    Click {
+        button: Button,
+        count: u32,
+    },
+    /// Wheel notches down and right; negative is up or left.
+    Scroll {
+        down: i32,
+        right: i32,
+    },
+    Type(String),
+    Key(Combo),
+}
+
+/// FORK PATCH: #2: the user's real desktop, as the desktop tools use it.
+pub trait UserDesktop: Send + Sync + std::fmt::Debug {
+    fn windows(&self) -> BoxFuture<'_, Result<Vec<Window>, DesktopError>>;
+    fn monitors(&self) -> BoxFuture<'_, Result<Vec<Monitor>, DesktopError>>;
+    /// The address of the window that has the keyboard, if one has.
+    fn active_window(&self) -> BoxFuture<'_, Result<Option<String>, DesktopError>>;
+    /// Whether the session is locked.
+    fn locked(&self) -> BoxFuture<'_, Result<bool, DesktopError>>;
+    /// The shortcuts the desktop binds for itself.
+    fn shortcuts(&self) -> BoxFuture<'_, Result<Vec<Shortcut>, DesktopError>>;
+    /// Gives the window at `address` the keyboard, showing its workspace.
+    fn focus(&self, address: String) -> BoxFuture<'_, Result<(), DesktopError>>;
+    /// Moves the user's pointer to the point of the desktop.
+    fn move_pointer(&self, x: i32, y: i32) -> BoxFuture<'_, Result<(), DesktopError>>;
+    /// Where the user's pointer is.
+    fn pointer(&self) -> BoxFuture<'_, Result<(i32, i32), DesktopError>>;
+    /// `region` of what the desktop shows, at `scale` pixels per logical pixel.
+    fn capture(&self, region: Rect, scale: f64) -> BoxFuture<'_, Result<Png, DesktopError>>;
+    fn input(&self, input: DesktopInput) -> BoxFuture<'_, Result<(), DesktopError>>;
 }
 
 /// Starts screens: one per session.

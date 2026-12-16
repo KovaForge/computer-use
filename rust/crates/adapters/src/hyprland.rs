@@ -109,6 +109,16 @@ impl Hyprland {
     }
 
     async fn ask(&self, request: String) -> Result<(), DesktopError> {
+        match self.reply(&request).await?.trim() {
+            "ok" => Ok(()),
+            refused => Err(DesktopError(format!(
+                "Hyprland refused {request:?}: {refused}"
+            ))),
+        }
+    }
+
+    /// FORK PATCH: #2: what Hyprland answers `request` with.
+    pub(crate) async fn reply(&self, request: &str) -> Result<String, DesktopError> {
         let asked = async {
             let (socket, stream) = self.connect().await;
             let answer = async {
@@ -121,17 +131,16 @@ impl Hyprland {
             };
             (socket, answer.await)
         };
-        let reply = match timeout(ANSWER_TIME, asked).await {
-            Ok((_, Ok(reply))) => reply,
-            Ok((socket, Err(e))) => return Err(unanswered(&socket, &e)),
-            Err(e) => return Err(unanswered(&self.socket(&self.known()), &e)),
-        };
-        match reply.trim() {
-            "ok" => Ok(()),
-            refused => Err(DesktopError(format!(
-                "Hyprland refused {request:?}: {refused}"
-            ))),
+        match timeout(ANSWER_TIME, asked).await {
+            Ok((_, Ok(reply))) => Ok(reply),
+            Ok((socket, Err(e))) => Err(unanswered(&socket, &e)),
+            Err(e) => Err(unanswered(&self.socket(&self.known()), &e)),
         }
+    }
+
+    /// FORK PATCH: #2: a request that is answered `ok`, for the user desktop.
+    pub(crate) async fn done(&self, request: String) -> Result<(), DesktopError> {
+        self.ask(request).await
     }
 }
 

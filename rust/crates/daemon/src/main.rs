@@ -67,7 +67,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let log = match action_log() {
+    let settings = settings();
+    let log = match action_log(&settings) {
         Ok(log) => Arc::new(log),
         Err(e) => {
             eprintln!("hypr-computer-daemon: {e}");
@@ -137,6 +138,14 @@ fn main() -> ExitCode {
         proxy.address(),
         profiles.clone(),
     ));
+    // FORK PATCH: #2: the user's real desktop, for the desktop tools.
+    let user_desktop = adapters::user_desktop(
+        desktop.as_deref(),
+        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").as_deref(),
+    );
+    if settings.desktop_input {
+        info!("desktop_input is on: agents may use your real mouse and keyboard");
+    }
     let desktop = adapters::desktop(
         desktop.as_deref(),
         std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").as_deref(),
@@ -157,6 +166,8 @@ fn main() -> ExitCode {
         proxy,
         profiles: profiles.map(ProfileStore::new),
         workflows: workflows.map(|dir| Arc::new(WorkflowStore::new(dir))),
+        user_desktop,
+        desktop_input: settings.desktop_input,
     };
     match runtime.block_on(serve::run(listening, stop, wiring)) {
         Ok(()) => ExitCode::SUCCESS,
@@ -167,22 +178,26 @@ fn main() -> ExitCode {
     }
 }
 
-/// The action log, as the user's settings say. Every action is logged, so
-/// without one the daemon doesn't start.
-fn action_log() -> Result<ActionLog, String> {
-    let home = std::env::var_os("HOME");
-    let settings = paths::config_file(
+/// The user's settings, or the defaults.
+fn settings() -> Settings {
+    paths::config_file(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        home.as_deref(),
+        std::env::var_os("HOME").as_deref(),
     )
     .map(|file| Settings::read(&file))
-    .unwrap_or_default();
+    .unwrap_or_default()
+}
+
+/// The action log, as the user's settings say. Every action is logged, so
+/// without one the daemon doesn't start.
+fn action_log(settings: &Settings) -> Result<ActionLog, String> {
+    let home = std::env::var_os("HOME");
     let state = paths::state_dir(
         std::env::var_os("XDG_STATE_HOME").as_deref(),
         home.as_deref(),
     )
     .ok_or("there is nowhere to keep the action log: neither HOME nor XDG_STATE_HOME is set")?;
-    ActionLog::open(state.clone(), &settings)
+    ActionLog::open(state.clone(), settings)
         .map_err(|e| format!("can't make the action log in {}: {e}", state.display()))
 }
 

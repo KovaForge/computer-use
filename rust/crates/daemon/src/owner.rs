@@ -24,8 +24,8 @@ use domain::takeover::TakeOvers;
 use domain::view::{self, Views};
 use domain::{EndReason, SessionId, Sessions};
 use ports::{
-    BoxFuture, Clock, Desktop, Heard, Notifications, Screen, ScreenProcess, Screens, UserInput,
-    Workflows,
+    BoxFuture, Clock, Desktop, Heard, Notifications, Screen, ScreenProcess, Screens, UserDesktop,
+    UserInput, Workflows,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -141,6 +141,10 @@ pub struct Owner {
     limits: Arc<LimitsFile>,
     /// The saved workflows, which every session's calls share.
     workflows: Option<Arc<WorkflowStore>>,
+    /// FORK PATCH: #2: the user's real desktop, and whether `desktop_input`
+    /// is on.
+    user_desktop: Option<Arc<dyn UserDesktop>>,
+    desktop_input: bool,
 }
 
 impl Owner {
@@ -186,9 +190,18 @@ impl Owner {
                 tx,
                 limits,
                 workflows,
+                user_desktop: None,
+                desktop_input: false,
             },
             owner,
         )
+    }
+
+    /// FORK PATCH: #2: gives every session's calls the user's real desktop.
+    pub fn with_user_desktop(mut self, desktop: Option<Arc<dyn UserDesktop>>, input: bool) -> Self {
+        self.user_desktop = desktop;
+        self.desktop_input = input;
+        self
     }
 
     /// Opens a session for a new connection, which `connection` closes;
@@ -221,6 +234,8 @@ impl Owner {
             limits: self.limits.clone(),
             recording: Recording::new(),
             workflows: self.workflows.clone(),
+            user_desktop: self.user_desktop.clone(),
+            desktop_input: self.desktop_input,
         }
     }
 
@@ -308,6 +323,9 @@ pub struct Gate {
     recording: Recording,
     /// The daemon's saved workflows.
     workflows: Option<Arc<WorkflowStore>>,
+    /// FORK PATCH: #2
+    user_desktop: Option<Arc<dyn UserDesktop>>,
+    desktop_input: bool,
 }
 
 impl Gate {
@@ -430,6 +448,15 @@ impl Admit for Gate {
         self.workflows
             .as_deref()
             .map(|store| store as &dyn Workflows)
+    }
+
+    // FORK PATCH: #2
+    fn user_desktop(&self) -> Option<&dyn UserDesktop> {
+        self.user_desktop.as_deref()
+    }
+
+    fn desktop_input(&self) -> bool {
+        self.desktop_input
     }
 }
 

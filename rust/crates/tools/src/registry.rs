@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use domain::limits::{
     Action, BROWSER, Refusal as LimitRefusal, is_browser, is_password_manager, normalize_site,
 };
-use ports::{BoxFuture, Png, Screen, Workflows};
+use ports::{BoxFuture, Png, Screen, UserDesktop, Workflows};
 use serde_json::{Map, Value};
 
 use crate::args;
@@ -19,6 +19,8 @@ use crate::{
     batch, click, controls, drag, forget_workflow, key, launch_app, r#move, open_url,
     press_control, read_screen, run_workflow, save_workflow, screenshot, scroll, r#type,
 };
+// FORK PATCH: #2: the tools for the user's real desktop.
+use crate::{desktop_input, desktop_screenshot, desktop_windows};
 
 /// Every tool, one line each: `&screenshot::Screenshot,`. A tool's file is
 /// `src/<name>.rs` and its `mod` line is in `lib.rs`.
@@ -38,6 +40,10 @@ const TOOLS: &[&dyn Tool] = &[
     &controls::Controls,
     &read_screen::ReadScreen,
     &press_control::PressControl,
+    // FORK PATCH: #2: the user's real desktop.
+    &desktop_screenshot::DesktopScreenshot,
+    &desktop_windows::DesktopWindows,
+    &desktop_input::DesktopInputTool,
     &batch::Batch,
 ];
 
@@ -116,6 +122,9 @@ pub(crate) enum Effect {
     Look,
     /// It gives input to the app whose window is in front.
     Input,
+    /// FORK PATCH: #2: it gives input to the window of the user's desktop
+    /// that its `address` argument names.
+    UserInput,
     /// It starts the program in its `app` argument.
     Launch,
     /// It opens the page in its `url` argument in the browser.
@@ -188,6 +197,15 @@ pub trait Admit: Send + Sync {
     /// step.
     fn settle(&self) -> Settle {
         Settle::REPLAY
+    }
+    /// FORK PATCH: #2: the user's real desktop; `None`: none to reach.
+    fn user_desktop(&self) -> Option<&dyn UserDesktop> {
+        None
+    }
+    /// FORK PATCH: #2: whether the user's configuration turns `desktop_input`
+    /// on. Off unless it says so.
+    fn desktop_input(&self) -> bool {
+        false
     }
 }
 
@@ -550,6 +568,22 @@ async fn allowed(
                 app: app.as_deref(),
             })
         }
+        Effect::UserInput => {
+            // The limits are asked about the window the input is for, on the
+            // user's desktop, not about the app on the agent's screen.
+            let window = match session.user_desktop() {
+                Some(desktop) => desktop
+                    .windows()
+                    .await
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|w| w.address == text("address"))),
+                None => None,
+            };
+            let app = window
+                .as_ref()
+                .map(|w| w.password_manager().unwrap_or(&w.class));
+            session.allows(Action::Input { app })
+        }
         Effect::Launch => {
             session.allows(Action::Launch {
                 program: text("app"),
@@ -623,6 +657,10 @@ impl Screen for FastScreen<'_> {
         app: ports::AppCommand,
     ) -> BoxFuture<'_, Result<ports::Launched, ports::ScreenError>> {
         self.0.launch(app)
+    }
+
+    fn allow_input(&self) -> BoxFuture<'_, bool> {
+        self.0.allow_input()
     }
 }
 

@@ -221,6 +221,8 @@ fn the_tools_keep_their_names_and_order() {
             "controls",
             "read_screen",
             "press_control",
+            "desktop_screenshot",
+            "desktop_windows",
             "batch"
         ]
     );
