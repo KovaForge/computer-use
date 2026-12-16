@@ -24,8 +24,60 @@ impl State {
     /// refused before anything is typed.
     pub fn type_text(&mut self, text: &str) -> Result<(), String> {
         let keyboard = self.keyboard()?;
+        // Validate every character before sending anything.
         let syms = text.chars().map(keysym).collect::<Result<Vec<_>, _>>()?;
-        for run in self.runs(&syms)? {
+        self.sync_text_input_focus();
+
+        // When the focused app has enabled Wayland text-input and the text
+        // contains non-BMP characters (e.g. emoji > U+FFFF, which toolkits
+        // like Chromium truncate to 16 bits over wl_keyboard), deliver
+        // non-control segments through text-input while still sending real
+        // Return/Tab keys.
+        let has_non_bmp = text.chars().any(|c| u32::from(c) > 0xFFFF);
+        if has_non_bmp && self.type_via_text_input(&keyboard, text)? {
+            return Ok(());
+        }
+
+        self.type_syms(&keyboard, &syms)
+    }
+
+    fn type_via_text_input(
+        &mut self,
+        keyboard: &KeyboardHandle<State>,
+        text: &str,
+    ) -> Result<bool, String> {
+        // Probe first segment (or empty check) to see if text-input is active.
+        if !self.text_input.is_active() {
+            return Ok(false);
+        }
+        let mut segment = String::new();
+        for c in text.chars() {
+            if c == '\n' || c == '\t' {
+                if !segment.is_empty() {
+                    self.text_input.commit_text(&segment);
+                    segment.clear();
+                }
+                let sym = keysym(c)?;
+                let key = self.keymap.find(sym).ok_or_else(|| {
+                    format!("can't type {}: no key for it", xkb::keysym_get_name(sym))
+                })?;
+                self.tap(keyboard, key);
+            } else {
+                segment.push(c);
+            }
+        }
+        if !segment.is_empty() {
+            self.text_input.commit_text(&segment);
+        }
+        Ok(true)
+    }
+
+    fn type_syms(
+        &mut self,
+        keyboard: &KeyboardHandle<State>,
+        syms: &[Keysym],
+    ) -> Result<(), String> {
+        for run in self.runs(syms)? {
             if self.keymap.add(&run.added)? {
                 self.send_keymap()?;
             }
@@ -33,7 +85,7 @@ impl State {
                 let key = self.keymap.find(*sym).ok_or_else(|| {
                     format!("can't type {}: no key for it", xkb::keysym_get_name(*sym))
                 })?;
-                self.tap(&keyboard, key);
+                self.tap(keyboard, key);
             }
         }
         Ok(())
@@ -43,9 +95,11 @@ impl State {
     /// that isn't a key is refused before anything is pressed.
     pub fn press_keys(&mut self, combo: &str) -> Result<(), String> {
         let keyboard = self.keyboard()?;
-        let syms = parts(combo)
+        let names = parts(combo);
+        let chord = names.len() > 1;
+        let syms = names
             .into_iter()
-            .map(|name| key_named(name, combo))
+            .map(|name| key_named(name, combo, chord))
             .collect::<Result<Vec<_>, _>>()?;
         let mut added: Vec<Keysym> = Vec::new();
         for sym in &syms {
@@ -173,18 +227,25 @@ fn parts(combo: &str) -> Vec<&str> {
 }
 
 /// The key symbol of a key's name, in any case: a name from `KEY_NAMES`,
-/// an xkb key name, or a single character, which is its key (`L` is `l`).
-fn key_named(name: &str, combo: &str) -> Result<Keysym, String> {
+/// an xkb key name, or a single character. In a chord (`CTRL+L`, `ctrl+Ä`),
+/// a single letter is lowercased to its physical key so the chord does not
+/// inject an unintended Shift; as a standalone key (`A`, `!`), its case is
+/// kept so uppercase letters shift just like shifted punctuation.
+fn key_named(name: &str, combo: &str, chord: bool) -> Result<Keysym, String> {
     let lower = name.to_lowercase();
     if let Some((_, sym)) = KEY_NAMES.iter().find(|(alias, _)| *alias == lower) {
         return Ok(Keysym::from(*sym));
     }
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
-        let mut lower = c.to_lowercase();
-        let c = match (lower.next(), lower.next()) {
-            (Some(lower), None) => lower,
-            _ => c,
+        let c = if chord {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(lower), None) => lower,
+                _ => c,
+            }
+        } else {
+            c
         };
         return Ok(xkb::utf32_to_keysym(u32::from(c)));
     }
