@@ -7,8 +7,7 @@ We follow the [grow-together](https://github.com/BriarForge/skills/tree/main/gro
 
 | # | Where | What was wrong | Our issue | Commits | Upstream |
 |---|---|---|---|---|---|
-
-No patches yet.
+| 1 | `rust/crates/daemon/src/owner.rs` (`Gate`, `Owner::gate`), `serve.rs`; tests in `rust/tests/`; notes in `specs/Notice.md`, `specs/SessionLifecycle.md` | A client that connects, initialises and lists tools but calls none (OpenBot's Grok health probe: 3 per 5 min) got a session, a headless screen, a notice, a live view and a "done" notice, about 36 times an hour. The session now opens with the connection's first tool call, which waits up to 5 s for the screen. `tools/list` needs no session. | OpenBot probe notifications | 7820e51 | Not yet proposed: ready to offer as one PR from upstream `main` (code, `notice_lazy_spec.rs` and the `spec29` helper only). The edits to other existing tests would need a `tests/*` branch upstream (`tests-untouched`). Known gaps: `save_workflow` and `forget_workflow` still open a session (every tool goes through `admit_call`); an idle connection is no longer a session, so an install or update without `--restart` stops the daemon under it. |
 
 ## Upgrading
 
