@@ -66,9 +66,9 @@ impl State {
         struct Drawn;
         let has_picture = with_renderer_surface_state(surface, |s| s.buffer().is_some());
         if has_picture == Some(true)
-            && self
-                .window_for(surface)
-                .is_some_and(|w| w.user_data().insert_if_missing(|| Drawn))
+            && self.window_for(surface).is_some_and(|w| {
+                !self.is_splash_window(w) && w.user_data().insert_if_missing(|| Drawn)
+            })
         {
             self.windows_drawn += 1;
         }
@@ -78,6 +78,54 @@ impl State {
         {
             self.sync_stack(&front, false);
         }
+    }
+
+    /// Whether `window` looks like a transient startup splash surface (such as
+    /// LibreOffice's borderless splash) rather than the app's main window.
+    fn is_splash_window(&self, window: &Window) -> bool {
+        let Some(toplevel) = window.toplevel() else {
+            return false;
+        };
+        if toplevel.parent().is_some() {
+            return false;
+        }
+        let size = window.geometry().size;
+        if size.w <= 0 || size.h <= 0 {
+            return false;
+        }
+        let area = i64::from(size.w) * i64::from(size.h);
+        let screen_area = i64::from(WIDTH) * i64::from(HEIGHT);
+        if area * 2 >= screen_area {
+            return false;
+        }
+        let (app_id, title) = with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .and_then(|data| data.lock().ok())
+                .map(|data| (data.app_id.clone(), data.title.clone()))
+                .unwrap_or_default()
+        });
+        let app_id_lc = app_id.unwrap_or_default().to_lowercase();
+        let title_lc = title.unwrap_or_default().to_lowercase();
+        if app_id_lc.contains("splash") || title_lc.contains("splash") {
+            return true;
+        }
+        let proc_name = toplevel
+            .wl_surface()
+            .client()
+            .and_then(|c| c.get_credentials(&self.display).ok())
+            .and_then(|cred| std::fs::read_to_string(format!("/proc/{}/comm", cred.pid)).ok())
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
+        if proc_name == "oosplash" {
+            return true;
+        }
+        let is_libreoffice = proc_name == "soffice.bin"
+            || proc_name == "libreoffice"
+            || app_id_lc.starts_with("libreoffice")
+            || app_id_lc.starts_with("soffice");
+        is_libreoffice && is_libreoffice_splash_title(&title_lc)
     }
 
     /// Every window's app id and title, oldest first, as JSON.
@@ -206,6 +254,20 @@ impl State {
         self.focus_shown();
         self.dirty = true;
     }
+}
+
+/// Whether `title_lc` (lowercased) matches LibreOffice's startup splash window
+/// rather than a named dialog (like Document Recovery) or main window.
+fn is_libreoffice_splash_title(title_lc: &str) -> bool {
+    if title_lc.is_empty() || title_lc == "libreoffice" || title_lc == "soffice" {
+        return true;
+    }
+    title_lc.strip_prefix("libreoffice ").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == ' ')
+    })
 }
 
 /// Whether `window` has drawn a surface noticeably smaller than the screen

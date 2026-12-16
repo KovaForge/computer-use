@@ -396,10 +396,21 @@ impl ScreenChild {
             )));
         }
         if chosen.control.role == "slider" {
-            return Err(ScreenError(format!(
-                "control #{} ({:?}) is a slider; click it to focus and use arrow keys",
-                chosen.control.id, chosen.control.name
-            )));
+            match (&chosen.backend, &text) {
+                (ControlBackend::Cdp { .. }, Some(_)) => {}
+                (ControlBackend::Cdp { .. }, None) => {
+                    return Err(ScreenError(format!(
+                        "control #{} ({:?}) is a slider; pass `text` with a numeric value or click it and use arrow keys",
+                        chosen.control.id, chosen.control.name
+                    )));
+                }
+                (ControlBackend::AtSpi { .. }, _) => {
+                    return Err(ScreenError(format!(
+                        "control #{} ({:?}) is a slider; click it to focus and use arrow keys",
+                        chosen.control.id, chosen.control.name
+                    )));
+                }
+            }
         }
         if text.is_some() && chosen.control.secret {
             return Err(secret_err(&chosen.control));
@@ -477,6 +488,21 @@ impl ScreenChild {
         }
 
         require_gate(gate).await?;
+
+        if control.role == "slider"
+            && let Some(new_text) = text.as_deref()
+        {
+            let watch = self.watch_navigation().await;
+            let before = self.status().await?.commits;
+            let summary =
+                cdp_set_slider_value(&devtools, session, backend_node_id, control, new_text)
+                    .await?;
+            let _ = self.settled_since(before, gate).await;
+            if let Some(watch) = watch {
+                let _ = self.follow_navigation(watch, gate).await;
+            }
+            return Ok(PressedControl { summary });
+        }
 
         // Handle `<option>` selection or filling a `<select>` without leaving a
         // dangling native dropdown popup open.
@@ -1242,6 +1268,74 @@ return {ok:false,err:'target is no longer a select or option'};
     }
 }
 
+async fn cdp_set_slider_value(
+    devtools: &DevTools,
+    session: &str,
+    backend_node_id: i64,
+    control: &Control,
+    text: &str,
+) -> Result<String, ScreenError> {
+    let trimmed = text.trim();
+    if trimmed.parse::<f64>().ok().is_none_or(|n| !n.is_finite()) {
+        return Err(ScreenError(format!(
+            "slider control #{} ({:?}) requires a numeric `text` value, got {text:?}",
+            control.id, control.name
+        )));
+    }
+    const JS: &str = r#"function(rawVal){
+if(!this||this.isConnected===false)return {ok:false,gone:true};
+if(this.disabled||this.getAttribute('aria-disabled')==='true'){
+  return {ok:false,err:'slider is disabled'};
+}
+const num=Number(String(rawVal).trim());
+if(!Number.isFinite(num))return {ok:false,err:'slider value must be a finite number'};
+const tag=(this.tagName||'').toUpperCase();
+const type=((this.getAttribute&&this.getAttribute('type'))||'').toLowerCase();
+if(tag==='INPUT'&&type==='range'){
+  const desc=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
+  if(desc&&desc.set){desc.set.call(this,String(num));}
+  else{this.value=String(num);}
+  this.dispatchEvent(new Event('input',{bubbles:true}));
+  this.dispatchEvent(new Event('change',{bubbles:true}));
+  return {ok:true,value:this.value};
+}
+if(this.getAttribute&&this.getAttribute('role')==='slider'){
+  this.setAttribute('aria-valuenow',String(num));
+  this.dispatchEvent(new Event('input',{bubbles:true}));
+  this.dispatchEvent(new Event('change',{bubbles:true}));
+  return {ok:true,value:String(num)};
+}
+return {ok:false,err:'target is not a web range slider; click it and use arrow keys'};
+}"#;
+    let args = json!([{"value": trimmed}]);
+    match cdp_resolve_and_call_args(devtools, session, backend_node_id, JS, args).await {
+        ResolveCall::Gone => Err(stale_control_err(control.id)),
+        ResolveCall::Failed => Err(ScreenError(format!(
+            "couldn't update slider control #{} ({:?}); call `controls` again",
+            control.id, control.name
+        ))),
+        ResolveCall::Value(v) => {
+            if v["gone"].as_bool().unwrap_or(false) {
+                return Err(stale_control_err(control.id));
+            }
+            if v["ok"].as_bool().unwrap_or(false) {
+                let applied = v["value"].as_str().unwrap_or(trimmed);
+                Ok(format!(
+                    "Set {} {:?} (#{}) to {:?}.",
+                    control.role, control.name, control.id, applied
+                ))
+            } else {
+                Err(ScreenError(
+                    v["err"]
+                        .as_str()
+                        .unwrap_or("couldn't set slider value")
+                        .to_owned(),
+                ))
+            }
+        }
+    }
+}
+
 enum TargetStatus {
     Gone,
     Ready(Point),
@@ -1466,8 +1560,131 @@ fn cdp_role_label(role: &str) -> Option<&'static str> {
         "switch" => "toggle button",
         "option" | "MenuListOption" => "list item",
         "treeitem" => "tree item",
+        "colorWell" | "ColorWell" => "color well",
         _ => return None,
     })
+}
+
+fn cdp_value_string(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let s = truncate_value(s);
+            (!s.is_empty()).then_some(s)
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Some(u.to_string())
+            } else if let Some(f) = n.as_f64() {
+                // Blink stores numeric AX values as f32 and serializes them as f64
+                // (e.g. 0.7_f32 becomes 0.699999988079071). Recover the clean decimal
+                // when the f64 is an exact widened f32.
+                let f32_val = f as f32;
+                if f.is_finite() && f64::from(f32_val) == f {
+                    Some(f32_val.to_string())
+                } else {
+                    Some(n.to_string())
+                }
+            } else {
+                Some(n.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cdp_prop_value_string(node: &Value, prop: &str) -> Option<String> {
+    node["properties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["name"] == prop)
+        .and_then(|p| cdp_value_string(&p["value"]["value"]))
+}
+
+fn dedup_repeated_name(s: &str) -> String {
+    let words: Vec<&str> = s.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.len() >= 2 && words.len().is_multiple_of(2) {
+        let half = words.len() / 2;
+        if words[..half]
+            .iter()
+            .zip(&words[half..])
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return words[..half].join(" ");
+        }
+    }
+    s.to_owned()
+}
+
+fn cdp_subtree_has_visible_content(root: &Value, by_id: &HashMap<&str, &Value>) -> bool {
+    let mut stack = vec![root];
+    let mut seen = HashSet::new();
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if visited >= MAX_CDP_SCAN_NODES {
+            break;
+        }
+        let Some(nid) = node["nodeId"].as_str().filter(|id| seen.insert(*id)) else {
+            continue;
+        };
+        let _ = nid;
+        visited += 1;
+        if !node["ignored"].as_bool().unwrap_or(false) && !cdp_prop_bool(node, "hidden") {
+            let role = node["role"]["value"].as_str().unwrap_or_default();
+            if cdp_role_label(role).is_some() {
+                return true;
+            }
+            if role == "StaticText"
+                && node["name"]["value"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty())
+            {
+                return true;
+            }
+        }
+        if let Some(children) = node["childIds"].as_array() {
+            for cid in children.iter().rev() {
+                if let Some(child) = cid.as_str().and_then(|s| by_id.get(s)) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn cdp_topmost_active_modal<'a>(
+    root: &'a Value,
+    by_id: &HashMap<&str, &'a Value>,
+) -> Option<&'a Value> {
+    let mut stack = vec![root];
+    let mut seen = HashSet::new();
+    let mut modals = Vec::new();
+    while let Some(node) = stack.pop() {
+        let Some(nid) = node["nodeId"].as_str().filter(|id| seen.insert(*id)) else {
+            continue;
+        };
+        let _ = nid;
+        if !node["ignored"].as_bool().unwrap_or(false) && !cdp_prop_bool(node, "hidden") {
+            let role = node["role"]["value"].as_str().unwrap_or_default();
+            if matches!(role, "dialog" | "alertdialog") && cdp_prop_bool(node, "modal") {
+                modals.push(node);
+            }
+        }
+        if let Some(children) = node["childIds"].as_array() {
+            for cid in children.iter().rev() {
+                if let Some(child) = cid.as_str().and_then(|s| by_id.get(s)) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    modals
+        .into_iter()
+        .rev()
+        .find(|m| cdp_subtree_has_visible_content(m, by_id))
 }
 
 fn cdp_prop_bool(node: &Value, prop: &str) -> bool {
@@ -1536,9 +1753,11 @@ fn cdp_scan_controls_from_snapshot(tab: &Tab, snap: &CachedAxSnapshot) -> Vec<Ca
             .iter()
             .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
             .collect();
-        let mut stack: Vec<(&Value, bool)> = vec![(root, false)];
+        let active_modal = cdp_topmost_active_modal(root, &by_id);
+        let scan_root = active_modal.unwrap_or(root);
+        let mut stack: Vec<(&Value, bool, Option<Arc<str>>)> = vec![(scan_root, false, None)];
         let mut seen_nodes = HashSet::new();
-        while let Some((node, in_contenteditable)) = stack.pop() {
+        while let Some((node, in_contenteditable, date_group)) = stack.pop() {
             if raw.len() >= MAX_CDP_SCAN_NODES {
                 break;
             }
@@ -1548,9 +1767,38 @@ fn cdp_scan_controls_from_snapshot(tab: &Tab, snap: &CachedAxSnapshot) -> Vec<Ca
             let _ = nid;
 
             let mut child_in_contenteditable = in_contenteditable;
+            let mut child_date_group = date_group.clone();
             if !node["ignored"].as_bool().unwrap_or(false) {
                 let role_raw = node["role"]["value"].as_str().unwrap_or_default();
-                let name = normalize_ws(node["name"]["value"].as_str().unwrap_or_default());
+                let raw_name = normalize_ws(node["name"]["value"].as_str().unwrap_or_default());
+                if matches!(
+                    role_raw,
+                    "date"
+                        | "Date"
+                        | "dateTime"
+                        | "DateTime"
+                        | "inputTime"
+                        | "InputTime"
+                        | "time"
+                        | "Time"
+                ) {
+                    let group_label = dedup_repeated_name(&raw_name);
+                    child_date_group = Some(Arc::<str>::from(group_label));
+                }
+                let name = if let Some(group_label) = date_group.as_deref() {
+                    let clean = dedup_repeated_name(&raw_name);
+                    if group_label.is_empty() {
+                        clean
+                    } else if clean.is_empty() {
+                        group_label.to_owned()
+                    } else if clean.to_lowercase().contains(&group_label.to_lowercase()) {
+                        clean
+                    } else {
+                        format!("{group_label} — {clean}")
+                    }
+                } else {
+                    raw_name
+                };
                 let readonly = cdp_prop_bool(node, "readonly");
                 let is_prop_editable = cdp_prop_bool(node, "editable");
                 let is_plain_contenteditable = !in_contenteditable
@@ -1572,7 +1820,7 @@ fn cdp_scan_controls_from_snapshot(tab: &Tab, snap: &CachedAxSnapshot) -> Vec<Ca
                     if is_plain_contenteditable {
                         child_in_contenteditable = true;
                     }
-                    let is_value_role = matches!(
+                    let is_editable_role = matches!(
                         role_raw,
                         "textbox"
                             | "searchbox"
@@ -1581,20 +1829,21 @@ fn cdp_scan_controls_from_snapshot(tab: &Tab, snap: &CachedAxSnapshot) -> Vec<Ca
                             | "PopUpButton"
                             | "spinbutton"
                     ) || is_prop_editable;
-                    let editable = !readonly && is_value_role;
+                    let has_value_role = is_editable_role
+                        || matches!(role_raw, "slider" | "colorWell" | "ColorWell");
+                    let editable = !readonly && is_editable_role;
                     let is_searchbox = role_raw == "searchbox";
-                    let secret = is_value_role
+                    let secret = is_editable_role
                         && (is_secret_editable_name(&name, is_searchbox)
                             || (!name.is_empty() && pw_labels.contains(&name.to_lowercase()))
                             || node["value"]["value"].as_str().is_some_and(|v| {
                                 !v.is_empty() && v.chars().all(|c| c == '•' || c == '*')
                             }));
-                    let value = (!secret && is_value_role)
+                    let value = (!secret && has_value_role)
                         .then(|| {
-                            node["value"]["value"]
-                                .as_str()
-                                .map(truncate_value)
-                                .filter(|v| !v.is_empty())
+                            cdp_value_string(&node["value"]["value"])
+                                .or_else(|| cdp_prop_value_string(node, "valuetext"))
+                                .or_else(|| cdp_prop_value_string(node, "valuenow"))
                                 .or_else(|| {
                                     is_plain_contenteditable
                                         .then(|| cdp_subtree_text_preview(node, &by_id))
@@ -1610,6 +1859,14 @@ fn cdp_scan_controls_from_snapshot(tab: &Tab, snap: &CachedAxSnapshot) -> Vec<Ca
                                 .filter(|p| cdp_prop_bool(node, p))
                                 .map(str::to_owned)
                                 .collect();
+                        if role_raw == "slider" {
+                            if let Some(min) = cdp_prop_value_string(node, "valuemin") {
+                                states.push(format!("min={min}"));
+                            }
+                            if let Some(max) = cdp_prop_value_string(node, "valuemax") {
+                                states.push(format!("max={max}"));
+                            }
+                        }
                         for (flag, label) in [
                             (editable, "editable"),
                             (disabled, "disabled"),
@@ -1644,10 +1901,14 @@ fn cdp_scan_controls_from_snapshot(tab: &Tab, snap: &CachedAxSnapshot) -> Vec<Ca
             if let Some(children) = node["childIds"].as_array() {
                 for cid in children.iter().rev() {
                     if let Some(child) = cid.as_str().and_then(|s| by_id.get(s)) {
-                        stack.push((child, child_in_contenteditable));
+                        stack.push((child, child_in_contenteditable, child_date_group.clone()));
                     }
                 }
             }
+        }
+        if !frame.is_child && active_modal.is_some() {
+            // An active modal dialog in the main document occludes background child frames.
+            break;
         }
     }
     raw
@@ -1691,19 +1952,19 @@ fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
                     // Never descend into a password/secret input's children.
                     continue;
                 }
-                if matches!(
-                    role,
-                    "StaticText" | "heading" | "paragraph" | "link" | "button" | "tab" | "menuitem"
-                ) {
+                let is_self_labeled =
+                    matches!(role, "heading" | "link" | "button" | "tab" | "menuitem");
+                if role == "StaticText" || role == "paragraph" || is_self_labeled {
                     let unique = node["backendDOMNodeId"]
                         .as_i64()
                         .is_none_or(|bid| seen_backend_ids.insert(bid));
-                    if unique
-                        && !name.is_empty()
-                        && !name.chars().all(|c| c == '•')
-                        && lines.last().map(String::as_str) != Some(name.as_str())
-                    {
-                        lines.push(name);
+                    if !name.is_empty() && !name.chars().all(|c| c == '•') {
+                        if unique && lines.last().map(String::as_str) != Some(name.as_str()) {
+                            lines.push(name);
+                        }
+                        if is_self_labeled {
+                            continue;
+                        }
                     }
                 }
             }
