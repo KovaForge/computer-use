@@ -25,7 +25,7 @@ hypr-computer is a local [MCP](https://modelcontextprotocol.io) server. It lets 
 curl -fsSL malik-na.github.io/hypr-computer | bash
 ```
 
-The installer shows its plan and asks before it changes anything. It never uses `sudo`. It downloads prebuilt binaries, sets up a background service, runs a self-check and connects the agents it finds.
+The installer shows its plan and asks before it changes anything. It never uses `sudo`. It downloads prebuilt binaries, sets up a background service, runs a self-check, connects the agents it finds, and installs the built-in `hypr-computer` agent skill (`SKILL.md`).
 
 You need:
 
@@ -54,6 +54,7 @@ The agent works on [a screen of its own](docs/reference.md#the-agents-screen), s
 | `hypr-computer allow foot,browser --for 30m` | Keep agents to these apps for 30 minutes |
 | `hypr-computer log <agent>` | See what an agent did |
 | `hypr-computer check` | Check that everything works |
+| `hypr-computer skill install` | Install or refresh the built-in agent skill (`SKILL.md`) |
 | `hypr-computer update` | Install the latest release |
 | `hypr-computer uninstall` | Remove hypr-computer |
 

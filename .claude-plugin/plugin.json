@@ -17,5 +17,6 @@
     "wayland"
   ],
   "homepage": "https://github.com/malik-na/hypr-computer",
-  "repository": "https://github.com/malik-na/hypr-computer"
+  "repository": "https://github.com/malik-na/hypr-computer",
+  "skills": "./skills/"
 }
