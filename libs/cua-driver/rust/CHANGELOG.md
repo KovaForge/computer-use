@@ -1,5 +1,103 @@
 # Changelog
 
+## [0.78.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.78.0...cua-driver-rs-v0.78.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-driver:** fall back to GetRole when GetRoleName is unavailable ([#9803](https://github.com/trycua/cua/issues/9803)) ([3136fce](https://github.com/trycua/cua/commit/3136fce66b406ef71c8ec413abec2c6dd7426c64))
+
+## [0.78.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.2...cua-driver-rs-v0.78.0) (2026-12-19)
+
+
+### Features
+
+* **cua-driver:** add native Umbriel Wayland IPC backend ([#9797](https://github.com/trycua/cua/issues/9797)) ([bda3263](https://github.com/trycua/cua/commit/bda32634a9df85edbc999293346068c464d41eab))
+
+## [0.77.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.1...cua-driver-rs-v0.77.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-driver:** let the display sleep after an MCP client connects or disconnects ([#9783](https://github.com/trycua/cua/issues/9783)) ([eb75eac](https://github.com/trycua/cua/commit/eb75eac9c3e21ed17f6fd1c0fe46e308a9fe24d3))
+* **cua-driver:** report the rendered Windows cursor position after clicks ([#9793](https://github.com/trycua/cua/issues/9793)) ([2eff566](https://github.com/trycua/cua/commit/2eff566f1ead6d58931e24b78fa8125be1902391))
+
+## [0.77.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.0...cua-driver-rs-v0.77.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-driver:** stop background actions from closing macOS Electron apps ([#9792](https://github.com/trycua/cua/issues/9792)) ([2ccb46b](https://github.com/trycua/cua/commit/2ccb46b4acd91ca42ed809191d7228e456fa2819))
+
+
+### Performance Improvements
+
+* **cua-driver:** unify post-action observation across batches and live sessions, and add real-time agent docs ([#9785](https://github.com/trycua/cua/issues/9785)) ([6c50fff](https://github.com/trycua/cua/commit/6c50ffff18552610b693ec8f59d7173642fa7ab8))
+
+## [0.77.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.8...cua-driver-rs-v0.77.0) (2026-12-18)
+
+
+### Features
+
+* **cua-driver:** pack desktop MCP with live window control across OSes ([#9647](https://github.com/trycua/cua/issues/9647)) ([c01fad7](https://github.com/trycua/cua/commit/c01fad777bb934856b3d6598b839a51da4395101))
+
+
+### Performance Improvements
+
+* **cua-driver:** make cursor motion non-blocking and adapt to interaction cadence ([#9746](https://github.com/trycua/cua/issues/9746)) ([099f41e](https://github.com/trycua/cua/commit/099f41ec251b9751ffad9eb1cc2ffab94501e5fb))
+
+## [0.76.8](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.7...cua-driver-rs-v0.76.8) (2026-12-18)
+
+
+### Bug Fixes
+
+* **cua-driver:** close an app's first-run window instead of refusing keys for its other windows ([#9732](https://github.com/trycua/cua/issues/9732)) ([2f2105f](https://github.com/trycua/cua/commit/2f2105f1a7be1474a1ae682d04b987cf30290f57))
+
+## [0.76.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.6...cua-driver-rs-v0.76.7) (2026-12-17)
+
+
+### Bug Fixes
+
+* **cua-driver:** apply batch pacing and a ceiling to the Windows cursor glide wait ([#9699](https://github.com/trycua/cua/issues/9699)) ([6ea2567](https://github.com/trycua/cua/commit/6ea2567dd346cce16d780e16a356cfdd543bf511))
+* **cua-driver:** wake the Linux launch_app window wait on a client-list change ([#9692](https://github.com/trycua/cua/issues/9692)) ([ee2f897](https://github.com/trycua/cua/commit/ee2f897c5e1327d85219334321e18bff088e8fdc))
+
+## [0.76.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.5...cua-driver-rs-v0.76.6) (2026-12-16)
+
+
+### Performance Improvements
+
+* **cua-driver:** remember each process's list_apps identity for manifest checks ([#9689](https://github.com/trycua/cua/issues/9689)) ([eb26c5c](https://github.com/trycua/cua/commit/eb26c5c8cb7ccb180d0fca2753669b62c95777a0))
+
+## [0.76.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.4...cua-driver-rs-v0.76.5) (2026-12-16)
+
+
+### Bug Fixes
+
+* **cua-driver:** name both modes in get_browser_state argument errors ([#9652](https://github.com/trycua/cua/issues/9652)) ([02b37e9](https://github.com/trycua/cua/commit/02b37e98e2b91f7bcfc10554887e27cc96c6095f))
+* **cua-driver:** retry the Computer History writer lease briefly while a spawned child holds the lock ([#9674](https://github.com/trycua/cua/issues/9674)) ([b821a2e](https://github.com/trycua/cua/commit/b821a2e0b55fb5a5861f2363bf44610711c06294))
+* **cua-driver:** say when an update leaves the running copy unchanged ([#9679](https://github.com/trycua/cua/issues/9679)) ([0f5d71e](https://github.com/trycua/cua/commit/0f5d71e6e478c075e0bd948e935d28091fba168e))
+
+## [0.76.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.3...cua-driver-rs-v0.76.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cua-driver:** retry a missed lookup sooner before the fixed poll cadence ([#9649](https://github.com/trycua/cua/issues/9649)) ([f13e2ce](https://github.com/trycua/cua/commit/f13e2ceb93fee7db7e36971f7eaac1137d8e29bb)), closes [#9646](https://github.com/trycua/cua/issues/9646)
+
+## [0.76.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.2...cua-driver-rs-v0.76.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cua-driver:** send keys for an Open panel's fields to the process that draws it ([#9607](https://github.com/trycua/cua/issues/9607)) ([9362c94](https://github.com/trycua/cua/commit/9362c941432dd921ff8999d3e2ae4cc2a15c5b06))
+
+## [0.76.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.1...cua-driver-rs-v0.76.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cua-driver:** send keys for an Open or Save sheet to the service that draws it ([#9631](https://github.com/trycua/cua/issues/9631)) ([659d68a](https://github.com/trycua/cua/commit/659d68a99da4788c714a5e532cc0f2b91fa03f2f))
+
 ## [0.76.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.0...cua-driver-rs-v0.76.1) (2026-12-14)
 
 

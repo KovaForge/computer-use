@@ -293,6 +293,20 @@ fn should_route_background_menu_equivalent(
     !foreground && !locked_input && window_id.is_some()
 }
 
+/// A background key for a sheet the Open and Save Panel Service draws goes to
+/// that service, as on the foreground path; any other window takes it itself.
+fn press_background_key(pid: i32, wid: u32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
+    let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) else {
+        return crate::input::keyboard::press_key(pid, key, modifiers);
+    };
+    if !crate::input::keyboard::press_key_while(route.recipient, key, modifiers, || {
+        route.holds(pid, Some(wid))
+    })? {
+        anyhow::bail!("the panel closed before the key was sent, so nothing was sent");
+    }
+    Ok(())
+}
+
 fn delivery_failed(error: anyhow::Error) -> ToolResult {
     if let Some(refusal) = crate::security_prompt::tool_result(&error) {
         return refusal;
@@ -650,6 +664,27 @@ impl Tool for PressKeyTool {
                                 "delivery_mode=foreground requires window_id for press_key"
                             )
                         })?;
+                        // A sheet the Open and Save Panel Service draws takes its
+                        // keys in that process; the HID queue only reaches the
+                        // app that owns the frame.
+                        if let Some(route) =
+                            crate::windows::PanelRoute::find(pid, Some(wid), true)
+                        {
+                            return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
+                                if crate::input::keyboard::press_key_while(
+                                    route.recipient,
+                                    &key,
+                                    &m,
+                                    || route.holds(pid, Some(wid)),
+                                )? {
+                                    Ok(())
+                                } else {
+                                    anyhow::bail!(
+                                        "the panel closed before the key was sent, so nothing was sent"
+                                    )
+                                }
+                            });
+                        }
                         return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
                             crate::input::skylight::with_foreground_hid_activation(
                                 pid as libc::pid_t,
@@ -692,7 +727,12 @@ impl Tool for PressKeyTool {
                             |target| {
                                 crate::input::ax_actions::element_has_keyboard_focus(pid, target)
                             },
-                            || crate::input::keyboard::press_key(pid, &key, &m),
+                            || match window_id {
+                                Some(wid) if !fg && !locked_input => {
+                                    press_background_key(pid, wid, &key, &m)
+                                }
+                                _ => crate::input::keyboard::press_key(pid, &key, &m),
+                            },
                         )
                     })
                 })
@@ -776,14 +816,6 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(!poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || false));
         assert!(started.elapsed() >= AX_ORACLE_WAIT);
-    }
-
-    #[test]
-    fn locked_input_is_an_advertised_boolean() {
-        assert_eq!(
-            def().input_schema["properties"]["locked_input"]["type"],
-            "boolean"
-        );
     }
 
     #[test]

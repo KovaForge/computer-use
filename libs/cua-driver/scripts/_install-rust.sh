@@ -219,6 +219,18 @@ TMP_DIR=$(mktemp -d)
 log() { printf '==> %s\n' "$*"; }
 err() { printf 'error: %s\n' "$*" >&2; }
 
+# Warn when a shell finds another cua-driver before $BIN_LINK, such as a Python
+# package's copy in an active conda environment.
+print_shadow_warning() {
+    local first
+    [[ ":$PATH:" == *":$BIN_DIR:"* ]] || return 0
+    first="$(type -P "$BINARY_NAME" || true)"
+    [[ -n "$first" && ! "$first" -ef "$BIN_LINK" ]] || return 0
+    printf 'warning: another cua-driver comes first on your PATH: %s\n' "$first" >&2
+    printf "warning:   'cua-driver' still runs that copy, which this install did not change. Update or remove it\\n" >&2
+    printf 'warning:   (a Python package: python -m pip uninstall cua-driver), or run %s\n' "$BIN_LINK" >&2
+}
+
 print_path_hint() {
     log "WARNING: $BIN_DIR is not on PATH."
     echo "Add it for your shell with:"
@@ -765,7 +777,7 @@ done
 # asset — see the recovery at the download step below.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-CUA_DRIVER_RS_BAKED_VERSION="0.73.7" # published-installer-version
+CUA_DRIVER_RS_BAKED_VERSION="0.78.0" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a macOS archive published unsigned) are
@@ -995,6 +1007,22 @@ version_is_at_least() {
     if (( v_major != m_major )); then (( v_major > m_major )); return; fi
     if (( v_minor != m_minor )); then (( v_minor > m_minor )); return; fi
     (( v_patch >= m_patch ))
+}
+
+# The stable pin can trail the newest release, or be rolled back on purpose, so
+# an unpinned install may replace a newer driver. Allow it, but say so.
+print_downgrade_notice() {
+    local installed
+    [[ "$SELECTED_CHANNEL" == "stable" && "$VERSION_SOURCE" != "pin" && -x "$BIN_LINK" ]] || return 0
+    installed="$("$BIN_LINK" --version 2>/dev/null </dev/null || true)"
+    installed="${installed#cua-driver }"
+    [[ "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$installed" != "$VERSION" ]] || return 0
+    version_is_at_least "$installed" "$VERSION" || return 0
+    ! is_withdrawn_version "$installed" || return 0
+    printf 'warning: replacing cua-driver %s with %s, the current stable release, which is older\n' \
+        "$installed" "$VERSION" >&2
+    printf 'warning:   to go back to %s: curl -fsSL https://cua.ai/driver/install.sh | CUA_DRIVER_RS_VERSION=%s bash\n' \
+        "$installed" "$installed" >&2
 }
 
 # --- Download bare-binary tarball ---------------------------------------
@@ -1230,6 +1258,7 @@ if (( DOWNLOAD_STATUS != 0 )); then
 fi
 TARBALL="$(release_tarball_name "$VERSION")"
 verify_release_tarball "$VERSION" "$TARBALL"
+print_downgrade_notice
 
 log "extracting"
 tar -xzf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
@@ -1726,6 +1755,7 @@ fi
 echo ""
 echo "cua-driver-rs $VERSION installed."
 echo ""
+print_shadow_warning
 
 if [[ "${REPLACED_SWIFT:-0}" == "1" ]]; then
     echo "Upgraded the cua-driver bundle that was previously at $APP_DEST."

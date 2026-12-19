@@ -1,6 +1,6 @@
 # Cua Driver
 
-Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS apps without stealing focus.
+Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS, Windows, and Linux apps without stealing focus.
 
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
 stdio profile, legacy compatibility, bundled skill resources, and HTTP limits.
@@ -87,9 +87,7 @@ window titles, or URLs.
 
 See [Try the Computer History macOS
 preview](docs/computer-history-preview.md) for installation, lifecycle,
-inspection, deletion, and stable-channel return instructions. The [architecture
-and staged plan](docs/computer-history-architecture.md) defines the format,
-security boundary, release gates, and later NVIDIA OpenShell integration.
+inspection, deletion, and stable-channel return instructions.
 
 ## Permission modes
 
@@ -215,7 +213,6 @@ Contributor documentation:
 - `docs/action-support.md` is the empirical platform behavior ledger.
 - `docs/test-harnesses-guide.md` explains fixture and runner ownership.
 - `docs/linux-desktop-validation.md` covers representative Linux sessions.
-- `docs/linux-support-completion-plan.md` preserves the historical Linux plan.
 
 ## Claude Code registration
 
