@@ -16,7 +16,7 @@ use crate::media::{
 };
 use crate::overlay::{OverlayCommand, OverlayHandle};
 use crate::safety::{HoldResolution, TwoStageSafetyGate};
-use crate::symbiote::SymbioteProfile;
+use crate::symbiote::{discover_hyprland_signature, SymbioteProfile};
 use anyhow::Result;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -156,6 +156,8 @@ impl McpState {
                 Err(err) => error_result(&format!("capture_frame failed: {err}")),
             },
             "list_windows" => list_live_windows().await,
+            // FORK PATCH: #2 - expose accessibility tree snapshot via cua-driver CLI with live Hyprland env.
+            "a11y_snapshot" => a11y_snapshot(args).await,
             "execute_action" => {
                 let action: DesktopAction = match serde_json::from_value(args["action"].clone()) {
                     Ok(a) => a,
@@ -350,6 +352,20 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
+            "name": "a11y_snapshot",
+            "description": "Capture the accessibility tree JSON for a desktop window via cua-driver (with Wayland enabled and live Hyprland session signature injected). Optionally filter by window_id, pid, app substring, query, and max_depth.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional exact window_id from list_windows" },
+                    "pid": { "type": "integer", "minimum": 1, "description": "Optional process ID of the target window" },
+                    "app": { "type": "string", "description": "Optional case-insensitive app name or window title substring" },
+                    "query": { "type": "string", "description": "Optional accessibility query filter passed to get_window_state" },
+                    "max_depth": { "type": "integer", "minimum": 1, "description": "Optional maximum accessibility tree walk depth" }
+                }
+            }
+        }),
+        json!({
             "name": "execute_action",
             "description": "Execute a desktop action in logical screen pixels (move, click, double_click, right_click, type_text, hotkey, scroll, sleep) through the Two-Stage Safety Gate and async interruptible executor. Echoes the executed action and timing.",
             "inputSchema": {
@@ -422,26 +438,235 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
-/// Discover the newest live Hyprland socket under `$XDG_RUNTIME_DIR/hypr` so stale
-/// shell `HYPRLAND_INSTANCE_SIGNATURE` env vars never break `hyprctl`.
-fn discover_hyprland_signature() -> Option<String> {
-    let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
-    let hypr_dir = std::path::Path::new(&runtime).join("hypr");
-    let mut best: Option<(std::time::SystemTime, String)> = None;
-    for entry in std::fs::read_dir(hypr_dir).ok()?.flatten() {
-        let sock = entry.path().join(".socket.sock");
-        if sock.exists() {
-            if let Ok(meta) = entry.metadata() {
-                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                if let Some(name) = entry.file_name().to_str() {
-                    if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-                        best = Some((mtime, name.to_string()));
-                    }
-                }
+// FORK PATCH: #2 - reuse shared discover_hyprland_signature from symbiote.rs and add a11y_snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct A11ySnapshotRequest {
+    window_id: Option<u64>,
+    pid: Option<u32>,
+    app: Option<String>,
+    query: Option<String>,
+    max_depth: Option<u32>,
+}
+
+fn parse_a11y_snapshot_request(args: &Value) -> std::result::Result<A11ySnapshotRequest, String> {
+    if !args.is_null() && !args.is_object() {
+        return Err("arguments must be a JSON object".into());
+    }
+    let window_id = match args.get("window_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let id = v
+                .as_u64()
+                .ok_or_else(|| "window_id must be a positive integer".to_string())?;
+            if id == 0 {
+                return Err("window_id must be a positive integer".into());
+            }
+            Some(id)
+        }
+    };
+    let pid = match args.get("pid") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .ok_or_else(|| "pid must be a positive integer".to_string())?;
+            let id = u32::try_from(raw)
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| "pid must be a positive 32-bit integer".to_string())?;
+            Some(id)
+        }
+    };
+    let app = match args.get("app") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "app must be a string".to_string())?
+                .trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+    };
+    let query = match args.get("query") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "query must be a string".to_string())?
+                .trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+    };
+    let max_depth = match args.get("max_depth") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .ok_or_else(|| "max_depth must be a positive integer".to_string())?;
+            let d = u32::try_from(raw)
+                .ok()
+                .filter(|d| *d > 0)
+                .ok_or_else(|| "max_depth must be a positive 32-bit integer".to_string())?;
+            Some(d)
+        }
+    };
+    Ok(A11ySnapshotRequest {
+        window_id,
+        pid,
+        app,
+        query,
+        max_depth,
+    })
+}
+
+fn select_window_target(
+    windows_payload: &Value,
+    req: &A11ySnapshotRequest,
+) -> std::result::Result<(u32, u64), String> {
+    let windows = windows_payload
+        .get("structuredContent")
+        .and_then(|sc| sc.get("windows"))
+        .or_else(|| windows_payload.get("windows"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "cua-driver list_windows output missing windows array".to_string())?;
+    let app_needle = req.app.as_deref().map(str::to_ascii_lowercase);
+    let mut fallback: Option<(u32, u64)> = None;
+    for w in windows {
+        let Some(wid) = w.get("window_id").and_then(Value::as_u64).filter(|v| *v > 0) else {
+            continue;
+        };
+        let Some(wpid) = w
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v > 0)
+        else {
+            continue;
+        };
+        if let Some(want_wid) = req.window_id {
+            if wid != want_wid {
+                continue;
+            }
+        }
+        if let Some(want_pid) = req.pid {
+            if wpid != want_pid {
+                continue;
+            }
+        }
+        if let Some(ref needle) = app_needle {
+            let app_name = w
+                .get("app_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let title = w
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !app_name.contains(needle) && !title.contains(needle) {
+                continue;
+            }
+        }
+        if w.get("is_on_screen").and_then(Value::as_bool).unwrap_or(true) {
+            return Ok((wpid, wid));
+        }
+        fallback.get_or_insert((wpid, wid));
+    }
+    fallback.ok_or_else(|| "no matching desktop window found for a11y_snapshot".to_string())
+}
+
+fn build_get_window_state_args(pid: u32, window_id: u64, req: &A11ySnapshotRequest) -> Value {
+    let mut payload = json!({
+        "pid": pid,
+        "window_id": window_id,
+        "include_accessibility_tree": true,
+        "include_screenshot": false,
+        "tree_format": "both"
+    });
+    if let Some(ref query) = req.query {
+        payload["query"] = json!(query);
+    }
+    if let Some(max_depth) = req.max_depth {
+        payload["max_depth"] = json!(max_depth);
+    }
+    payload
+}
+
+fn resolve_cua_driver_bin() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("cua-driver");
+            if sibling.is_file() {
+                return sibling;
             }
         }
     }
-    best.map(|(_, s)| s)
+    std::path::PathBuf::from("cua-driver")
+}
+
+async fn run_cua_driver_call(tool: &str, args: &Value) -> std::result::Result<Value, String> {
+    let mut cmd = tokio::process::Command::new(resolve_cua_driver_bin());
+    cmd.args(["call", tool, &args.to_string()]);
+    cmd.env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1");
+    if let Some(sig) = discover_hyprland_signature() {
+        cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+    }
+    let out = cmd
+        .output()
+        .await
+        .map_err(|err| format!("failed to run cua-driver {tool}: {err}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(format!(
+            "cua-driver {tool} exited {}: {}{}",
+            out.status,
+            stderr.trim(),
+            if stderr.trim().is_empty() && !stdout.trim().is_empty() {
+                format!(" ({})", stdout.trim())
+            } else {
+                String::new()
+            }
+        ));
+    }
+    serde_json::from_slice::<Value>(&out.stdout)
+        .map_err(|err| format!("failed to parse cua-driver {tool} JSON: {err}"))
+}
+
+async fn a11y_snapshot(args: &Value) -> Value {
+    let req = match parse_a11y_snapshot_request(args) {
+        Ok(r) => r,
+        Err(msg) => return error_result(&format!("a11y_snapshot invalid arguments: {msg}")),
+    };
+    let (pid, window_id) = match (req.pid, req.window_id) {
+        (Some(pid), Some(wid)) => (pid, wid),
+        _ => {
+            let mut list_args = json!({});
+            if let Some(pid) = req.pid {
+                list_args["pid"] = json!(pid);
+            }
+            let listed = match run_cua_driver_call("list_windows", &list_args).await {
+                Ok(v) => v,
+                Err(msg) => return error_result(&format!("a11y_snapshot failed: {msg}")),
+            };
+            match select_window_target(&listed, &req) {
+                Ok(pair) => pair,
+                Err(msg) => return error_result(&format!("a11y_snapshot failed: {msg}")),
+            }
+        }
+    };
+    let payload = build_get_window_state_args(pid, window_id, &req);
+    match run_cua_driver_call("get_window_state", &payload).await {
+        Ok(val) => {
+            if let Some(structured) = val.get("structuredContent") {
+                text_result(structured)
+            } else {
+                text_result(&val)
+            }
+        }
+        Err(msg) => error_result(&format!("a11y_snapshot failed: {msg}")),
+    }
 }
 
 async fn list_live_windows() -> Value {
@@ -542,7 +767,9 @@ mod tests {
             .handle_jsonrpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 12);
+        assert!(tools.iter().any(|t| t["name"] == "a11y_snapshot"));
 
         let clear = state
             .handle_jsonrpc(&json!({
@@ -586,5 +813,61 @@ mod tests {
         let txt = hold["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("held_pending_confirmation"));
         state.overlay.shutdown();
+    }
+
+    // FORK PATCH: #2 - unit tests for a11y_snapshot argument validation and window selection.
+    #[test]
+    fn a11y_snapshot_request_validation_and_payload_builder() {
+        let req = parse_a11y_snapshot_request(&json!({
+            "window_id": 42,
+            "pid": 1234,
+            "app": " ShareX ",
+            "query": " Save ",
+            "max_depth": 4
+        }))
+        .unwrap();
+        assert_eq!(req.window_id, Some(42));
+        assert_eq!(req.pid, Some(1234));
+        assert_eq!(req.app.as_deref(), Some("ShareX"));
+        assert_eq!(req.query.as_deref(), Some("Save"));
+        assert_eq!(req.max_depth, Some(4));
+
+        let payload = build_get_window_state_args(1234, 42, &req);
+        assert_eq!(payload["pid"], 1234);
+        assert_eq!(payload["window_id"], 42);
+        assert_eq!(payload["include_accessibility_tree"], true);
+        assert_eq!(payload["include_screenshot"], false);
+        assert_eq!(payload["query"], "Save");
+        assert_eq!(payload["max_depth"], 4);
+
+        assert!(parse_a11y_snapshot_request(&json!({"pid": 0})).is_err());
+        assert!(parse_a11y_snapshot_request(&json!({"window_id": 0})).is_err());
+        assert!(parse_a11y_snapshot_request(&json!({"max_depth": 0})).is_err());
+        assert!(parse_a11y_snapshot_request(&json!({"app": 123})).is_err());
+        assert!(parse_a11y_snapshot_request(&json!([])).is_err());
+    }
+
+    #[test]
+    fn a11y_snapshot_selects_matching_window() {
+        let sample = json!({
+            "structuredContent": {
+                "windows": [
+                    { "window_id": 10, "pid": 100, "app_name": "foot", "title": "terminal", "is_on_screen": false },
+                    { "window_id": 20, "pid": 200, "app_name": "ShareX", "title": "Main", "is_on_screen": true },
+                    { "window_id": 30, "pid": 300, "app_name": "firefox", "title": "Docs", "is_on_screen": true }
+                ]
+            }
+        });
+        let by_app = parse_a11y_snapshot_request(&json!({ "app": "sharex" })).unwrap();
+        assert_eq!(select_window_target(&sample, &by_app), Ok((200, 20)));
+
+        let by_pid = parse_a11y_snapshot_request(&json!({ "pid": 300 })).unwrap();
+        assert_eq!(select_window_target(&sample, &by_pid), Ok((300, 30)));
+
+        let default_req = parse_a11y_snapshot_request(&json!({})).unwrap();
+        assert_eq!(select_window_target(&sample, &default_req), Ok((200, 20)));
+
+        let missing = parse_a11y_snapshot_request(&json!({ "app": "nonexistent" })).unwrap();
+        assert!(select_window_target(&sample, &missing).is_err());
     }
 }

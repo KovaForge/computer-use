@@ -319,12 +319,118 @@ fn has_bin(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+// FORK PATCH: #2 - shared live Hyprland signature discovery (prefers matching hyprland.lock + alive PID, skips symlinks).
+fn is_valid_hyprland_signature(signature: &str) -> bool {
+    !signature.is_empty()
+        && signature
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn parse_hyprland_lock(content: &str) -> Option<(u32, String)> {
+    let mut lines = content.lines();
+    let pid = lines.next()?.trim().parse::<u32>().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let display = lines.next()?.trim();
+    if display.is_empty() {
+        return None;
+    }
+    Some((pid, display.to_string()))
+}
+
+fn hyprland_lock_matches(instance_dir: &std::path::Path, wayland_display: Option<&str>) -> bool {
+    let lock_path = instance_dir.join("hyprland.lock");
+    let Ok(meta) = std::fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&lock_path) else {
+        return false;
+    };
+    let Some((pid, lock_display)) = parse_hyprland_lock(&content) else {
+        return false;
+    };
+    if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        return false;
+    }
+    match wayland_display {
+        Some(expected) if !expected.is_empty() => lock_display == expected,
+        _ => true,
+    }
+}
+
+pub fn discover_hyprland_signature_in(
+    runtime: &std::path::Path,
+    wayland_display: Option<&str>,
+) -> Option<String> {
+    if !runtime.is_absolute() {
+        return None;
+    }
+    let hypr_dir = runtime.join("hypr");
+    let hypr_meta = std::fs::symlink_metadata(&hypr_dir).ok()?;
+    if !hypr_meta.file_type().is_dir() {
+        return None;
+    }
+    let mut best: Option<(bool, std::time::SystemTime, String)> = None;
+    for entry in std::fs::read_dir(&hypr_dir).ok()?.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !is_valid_hyprland_signature(name) {
+            continue;
+        }
+        let instance_dir = entry.path();
+        let sock = instance_dir.join(".socket.sock");
+        let Ok(sock_meta) = std::fs::symlink_metadata(&sock) else {
+            continue;
+        };
+        #[cfg(unix)]
+        if !std::os::unix::fs::FileTypeExt::is_socket(&sock_meta.file_type()) {
+            continue;
+        }
+        let mtime = sock_meta
+            .modified()
+            .or_else(|_| entry.metadata().and_then(|m| m.modified()))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let lock_match = hyprland_lock_matches(&instance_dir, wayland_display);
+        let replace = match &best {
+            None => true,
+            Some((best_match, best_time, _)) => {
+                (lock_match, mtime) > (*best_match, *best_time)
+            }
+        };
+        if replace {
+            best = Some((lock_match, mtime, name.to_string()));
+        }
+    }
+    best.map(|(_, _, sig)| sig)
+}
+
+pub fn discover_hyprland_signature() -> Option<String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)?;
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    discover_hyprland_signature_in(&runtime, wayland_display.as_deref())
+}
+
 fn probe_display_server(os: HostOs) -> DisplayServer {
     match os {
         HostOs::MacOs => DisplayServer::Quartz,
         HostOs::Windows => DisplayServer::Win32,
         HostOs::Linux => {
-            if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            if discover_hyprland_signature().is_some()
+                || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty())
+            {
                 DisplayServer::Hyprland
             } else if std::env::var_os("WAYLAND_DISPLAY").is_some()
                 || std::env::var("XDG_SESSION_TYPE")
@@ -377,7 +483,12 @@ fn probe_memory_mib() -> (u64, u64) {
 
 fn probe_monitors(display_server: DisplayServer) -> Vec<MonitorInfo> {
     if display_server == DisplayServer::Hyprland {
-        if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
+        let mut cmd = Command::new("hyprctl");
+        cmd.args(["monitors", "-j"]);
+        if let Some(sig) = discover_hyprland_signature() {
+            cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+        }
+        if let Ok(out) = cmd.output() {
             if out.status.success() {
                 if let Ok(vals) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) {
                     let parsed: Vec<MonitorInfo> = vals
@@ -591,5 +702,49 @@ mod tests {
         assert_eq!(profile.tier, HostTier::Constrained);
         assert_eq!(profile.video_max_width, 1024);
         assert_eq!(profile.ephemeral_ram_budget_mib, 32);
+    }
+
+    // FORK PATCH: #2 - unit test for shared Hyprland signature discovery.
+    #[cfg(unix)]
+    #[test]
+    fn discover_hyprland_signature_prefers_live_lock_match_and_skips_invalid() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path();
+        let hypr = runtime.join("hypr");
+        std::fs::create_dir_all(&hypr).unwrap();
+        let my_pid = std::process::id();
+
+        let other = hypr.join("other_sig");
+        std::fs::create_dir_all(&other).unwrap();
+        let _other_sock = UnixListener::bind(other.join(".socket.sock")).unwrap();
+        std::fs::write(other.join("hyprland.lock"), format!("{my_pid}\nwayland-2\n")).unwrap();
+
+        let live = hypr.join("live_sig");
+        std::fs::create_dir_all(&live).unwrap();
+        let _live_sock = UnixListener::bind(live.join(".socket.sock")).unwrap();
+        std::fs::write(live.join("hyprland.lock"), format!("{my_pid}\nwayland-1\n")).unwrap();
+
+        let dead = hypr.join("dead_lock");
+        std::fs::create_dir_all(&dead).unwrap();
+        let _dead_sock = UnixListener::bind(dead.join(".socket.sock")).unwrap();
+        std::fs::write(dead.join("hyprland.lock"), "4294967294\nwayland-1\n").unwrap();
+
+        let bad = hypr.join("bad-sig");
+        std::fs::create_dir_all(&bad).unwrap();
+        let _bad_sock = UnixListener::bind(bad.join(".socket.sock")).unwrap();
+
+        let sym = hypr.join("sym_sig");
+        std::os::unix::fs::symlink(&live, &sym).unwrap();
+
+        assert_eq!(
+            discover_hyprland_signature_in(runtime, Some("wayland-1")),
+            Some("live_sig".to_string())
+        );
+        assert_eq!(
+            discover_hyprland_signature_in(std::path::Path::new("relative"), Some("wayland-1")),
+            None
+        );
     }
 }
