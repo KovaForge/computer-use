@@ -119,6 +119,7 @@ impl State {
                     // As `hypr-computer stop <agent>` does.
                     info!("Stopped {} from its notice.", self.label(id));
                     self.stops.step(stop::Event::Stop(id));
+                    self.release_stopped_buttons(&[id]);
                     self.after_stop_step();
                 }
                 Effect::Host(id) => {

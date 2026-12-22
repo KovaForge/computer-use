@@ -92,6 +92,11 @@ impl State {
             }
         }
         let effects = self.stops.step(event);
+        for effect in &effects {
+            if let Effect::Stopped(id) = *effect {
+                self.release_stopped_buttons(&[id]);
+            }
+        }
         self.after_stop_step();
         effects
     }
@@ -109,7 +114,11 @@ impl State {
             return;
         }
         for event in [Event::Release, Event::Finish, Event::Abort] {
-            self.stops.step(event(id));
+            for effect in self.stops.step(event(id)) {
+                if let Effect::Stopped(stopped) = effect {
+                    self.release_stopped_buttons(&[stopped]);
+                }
+            }
         }
         self.after_stop_step();
     }
