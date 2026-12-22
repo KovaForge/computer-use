@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "cua-realtime"
-version = "0.78.1"
+version = "0.84.1"
 dependencies = [
  "anyhow",
  "base64",
