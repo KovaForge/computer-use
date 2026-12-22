@@ -44,7 +44,7 @@ fn tool_names(w: &World) -> Vec<String> {
 fn arguments(w: &World, tool: &str) -> Value {
     match tool {
         "screenshot" => json!({}),
-        "click" | "move" | "scroll" => json!({"x": 300, "y": 300}),
+        "click" | "move" | "scroll" | "mouse_down" => json!({"x": 300, "y": 300}),
         "type" => json!({"text": "hello"}),
         "key" => json!({"keys": "a"}),
         "drag" => json!({"x1": 200, "y1": 200, "x2": 400, "y2": 400}),

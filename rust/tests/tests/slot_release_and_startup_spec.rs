@@ -263,10 +263,9 @@ fn idle_agent_automatically_hands_live_view_slot_to_waiting_fifth_agent() {
     let mut four = agents(&env, 1, 4);
     desktop.wait_for_views(4);
 
-    // Pre-start agent 5's screen before initializing it so refreshing agents 1..4
-    // right before agent 5 requests a view keeps all four well inside the 400ms window.
+    // FORK PATCH: #1: sessions open lazily on the first tool call, so
+    // refresh agents 1..4 right before agent 5's first screenshot.
     let mut fifth = Shim::start(&env);
-    daemon.wait_for_log("session 5: screen ready");
     for agent in &mut four {
         agent.screenshot();
     }
