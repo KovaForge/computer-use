@@ -12,7 +12,7 @@ use crate::args;
 use crate::mismatch::{self, Check};
 use crate::registry::{Admit, CallError, Effect, Guard, Tool, ToolOutput, ToolSpec};
 use crate::settle;
-use crate::workflow::{self, LoadError, NO_STORE, Summary, Workflow};
+use crate::workflow::{self, Kind, LoadError, NO_STORE, Summary, Workflow};
 
 pub struct RunWorkflow;
 
@@ -69,6 +69,14 @@ impl Tool for RunWorkflow {
         args: Map<String, Value>,
     ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
         Box::pin(async move {
+            if let Some(extra) = args
+                .keys()
+                .find(|k| !matches!(k.as_str(), "name" | "inputs"))
+            {
+                return Err(args::invalid(format!(
+                    "`{extra}` isn't an argument of run_workflow: it takes only `name` and `inputs`"
+                )));
+            }
             let name = workflow::parse_name(&args)?;
             let values = inputs(&args)?;
             let session = guard.session();
@@ -248,6 +256,19 @@ async fn replay(
                 .with_screenshot(ToolOutput::error(stopped(&why)))
                 .await);
         }
+        if let Some(recording) = session.recording() {
+            for value in step.arguments.values() {
+                if let Some(input_name) = workflow::input_of(value)
+                    && workflow
+                        .inputs
+                        .iter()
+                        .any(|input| input.name == input_name && input.kind == Kind::Secret)
+                    && let Some(secret) = values.get(input_name).and_then(Value::as_str)
+                {
+                    recording.taint_secret(secret.to_owned());
+                }
+            }
+        }
         let mut arguments = substitute(&step.arguments, values);
         if guard.tool(&step.tool).is_some_and(|t| t.takes_screenshot()) {
             arguments.insert("screenshot".to_owned(), Value::Bool(false));
@@ -258,9 +279,12 @@ async fn replay(
             Err(e) => Some(e.to_string()),
         };
         if let Some(why) = why {
-            return Ok(guard
-                .with_screenshot(ToolOutput::error(stopped(&why)))
-                .await);
+            let error = ToolOutput::error(stopped(&why));
+            return Ok(if guard.stopped() {
+                error
+            } else {
+                guard.with_screenshot(error).await
+            });
         }
         settle::wait(screen, settle).await;
     }

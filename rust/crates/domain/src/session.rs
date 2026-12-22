@@ -141,6 +141,10 @@ impl<T> Sessions<T> {
         self.open.get(&id).map(|open| open.state)
     }
 
+    pub fn data(&self, id: SessionId) -> Option<&T> {
+        self.open.get(&id).map(|open| &open.data)
+    }
+
     pub fn data_mut(&mut self, id: SessionId) -> Option<&mut T> {
         self.open.get_mut(&id).map(|open| &mut open.data)
     }

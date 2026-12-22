@@ -93,10 +93,11 @@ impl Tool for Batch {
             let mut iter = steps.into_iter().enumerate().peekable();
             while let Some((idx, step)) = iter.next() {
                 let n = idx + 1;
-                let fast = matches!(step.action, "drag" | "move")
-                    && iter
-                        .peek()
-                        .is_some_and(|(_, next)| next.action != "press_control");
+                let fast = match iter.peek().map(|(_, next)| next.action) {
+                    Some(next) if matches!(step.action, "drag" | "move") => next != "press_control",
+                    Some("key") if step.action == "key" && !may_navigate_key(&step.args) => true,
+                    _ => false,
+                };
                 let output = match if fast {
                     guard.call_fast(step.action, step.args).await
                 } else {
@@ -110,9 +111,13 @@ impl Tool for Batch {
                 if output.is_error {
                     let left = total - n;
                     if left > 0 {
+                        let (plural, verb) = if left == 1 {
+                            ("", "wasn't")
+                        } else {
+                            ("s", "weren't")
+                        };
                         lines.push(format!(
-                            "The {left} step{} after step {n} weren't run.",
-                            if left == 1 { "" } else { "s" }
+                            "The {left} step{plural} after step {n} {verb} run."
                         ));
                     }
                     return Ok(ToolOutput::error(lines.join("\n")));
@@ -159,6 +164,19 @@ fn logged_step(step: &Value) -> Value {
         logged.extend(tool.logged(&step.args));
     }
     Value::Object(logged)
+}
+
+/// Whether a `key` step may submit a form, switch focus, or trigger navigation
+/// (so the next step in a `batch` should wait for it to settle first).
+fn may_navigate_key(args: &Map<String, Value>) -> bool {
+    let Some(keys) = args.get("keys").and_then(Value::as_str) else {
+        return true;
+    };
+    keys.contains('+')
+        || matches!(
+            keys.to_ascii_lowercase().as_str(),
+            "return" | "enter" | "kp_enter" | "tab" | "iso_left_tab" | "escape" | "esc"
+        )
 }
 
 /// The batch's steps, each an input tool's call.

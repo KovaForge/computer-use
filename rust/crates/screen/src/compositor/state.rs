@@ -24,11 +24,15 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xdg_activation::XdgActivationState;
 
+#[path = "text_input.rs"]
+pub mod text_input;
+
 use crate::backend::Backend;
 use crate::keymap::Keymap;
 use crate::overlay::AgentOverlay;
 use crate::reading::Reading;
 use crate::seat::new_seat;
+use crate::state::text_input::TextInputState;
 use crate::user::User;
 use crate::view::View;
 
@@ -96,6 +100,8 @@ pub struct State {
     pub xdg_activation_state: XdgActivationState,
     /// The keyboard's keymap, to look keys up in.
     pub keymap: Keymap,
+    /// Compositor-driven Wayland text-input (v3 and v1) for UTF-8 / SMP text.
+    pub text_input: TextInputState,
     _output_manager_state: OutputManagerState,
     _xdg_decoration_state: XdgDecorationState,
     _viewporter_state: ViewporterState,
@@ -146,6 +152,7 @@ impl State {
             data_device_state: DataDeviceState::new::<State>(&display),
             seat,
             xdg_activation_state: XdgActivationState::new::<State>(&display),
+            text_input: TextInputState::new(&display),
             _output_manager_state: OutputManagerState::new_with_xdg_output::<State>(&display),
             _xdg_decoration_state: XdgDecorationState::new::<State>(&display),
             _viewporter_state: ViewporterState::new::<State>(&display),
@@ -192,9 +199,19 @@ impl State {
         self.started.elapsed().as_millis() as u32
     }
 
+    /// Synchronizes text-input focus with the current keyboard focus.
+    pub fn sync_text_input_focus(&mut self) {
+        let focused = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
+        self.text_input.sync_focus(focused);
+    }
+
     /// Lets the shown app draw its next frame, if it drew since the last one,
     /// and advances any live-view ripple animation independently of app commits.
     pub fn frame_tick(&mut self) {
+        self.sync_text_input_focus();
         if self.overlay.is_animating() {
             self.tick_view_overlay();
         }

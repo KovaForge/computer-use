@@ -38,8 +38,14 @@ pub(crate) fn parse_points(args: &Map<String, Value>) -> Result<Vec<Point>, Call
         return items
             .iter()
             .enumerate()
-            .map(|(i, item)| parse_waypoint(item, i + 1))
+            .map(|(i, item)| parse_waypoint(item, i))
             .collect();
+    }
+    let has_endpoints = ["x1", "y1", "x2", "y2"]
+        .iter()
+        .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));
+    if !has_endpoints {
+        return Err(invalid("pass `x1`/`y1`/`x2`/`y2` or `points` to drag"));
     }
     let from = args::point(args, "x1", "y1")?;
     let to = args::point(args, "x2", "y2")?;

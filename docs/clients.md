@@ -1,6 +1,17 @@
 # Connecting your agent
 
-The [installer](../README.md#install) registers hypr-computer with Claude Code, Codex, opencode, Gemini CLI, Antigravity and Cursor for you, so most people don't need this page. Use it for any other client, or to set one up by hand.
+The [installer](../README.md#install) registers hypr-computer with Claude Code, Codex, opencode, Gemini CLI, Antigravity and Cursor for you, and links the built-in agent skill (`SKILL.md`) into `~/.agents/skills/hypr-computer` and each installed client's skills folder. Most people don't need this page; use it for any other client, or to set one up by hand.
+
+## Built-in agent skill
+
+hypr-computer bundles a `hypr-computer` skill (`SKILL.md`) so agents know its tools, batching, accessibility controls and workflow replay right away. The installer links it automatically; if you add a new agent later or want to manage it by hand:
+
+```bash
+hypr-computer skill install    # write SKILL.md and link it into agents' skill folders
+hypr-computer skill print      # print SKILL.md to stdout
+hypr-computer skill path       # print where this install's SKILL.md lives
+hypr-computer skill uninstall  # remove this install's skill links
+```
 
 ## Requirements
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use domain::SessionId;
 use domain::control::Reply;
+use domain::lifecycle::SessionState;
 use domain::stop::{Call, Effect, Event, Run};
 use domain::takeover::{self, Effect as TakeOverEffect};
 use ports::{Screen, ScreenProcess};
@@ -15,7 +16,7 @@ use tools::Refusal;
 use tracing::info;
 
 use super::pass::Pass;
-use super::{Admission, State, refusal};
+use super::{Admission, PendingCall, STARTUP_GRACE, State, refusal};
 
 /// What a stopped agent's tool calls get.
 pub(super) const STOPPED: &str = "Stopped by the user: your screen gets no more input from you \
@@ -44,11 +45,36 @@ pub(super) struct Waiter {
 }
 
 impl State {
-    /// A tool call of session `id`. It waits until no other call of the
+    /// A tool call of session `id`. Waits briefly during cold screen startup
+    /// within [`STARTUP_GRACE`] (#259), then waits until no other call of the
     /// session is in progress, then runs or is refused.
-    pub(super) fn tool_call(&mut self, id: SessionId, reply: oneshot::Sender<Admission>) {
+    pub(super) fn tool_call(
+        &mut self,
+        id: SessionId,
+        needs_view: bool,
+        reply: oneshot::Sender<Admission>,
+    ) {
+        let state = self.sessions.state(id);
+        let running = self.stops.get(id).is_none_or(|s| s.run == Run::Running);
+        let now = self.clock.now();
         match self.sessions.data_mut(id) {
-            Some(live) => live.waiting.push_back(reply),
+            Some(live) => {
+                let call = PendingCall { needs_view, reply };
+                if matches!(
+                    state,
+                    Some(SessionState::Starting | SessionState::Verifying)
+                ) && running
+                    && now < live.connected_at + STARTUP_GRACE
+                {
+                    live.starting_waiters.push_back(call);
+                    return;
+                }
+                if needs_view {
+                    live.last_activity = now;
+                    live.activity_gen = live.activity_gen.wrapping_add(1);
+                }
+                live.waiting.push_back(call);
+            }
             None => {
                 let _ = reply.send(Err(refusal(None)));
                 return;
@@ -59,6 +85,12 @@ impl State {
 
     /// Steps an event of a call in progress, and does what follows from it.
     pub(super) fn input(&mut self, event: Event<SessionId>) -> Vec<Effect<SessionId>> {
+        if let Event::Finish(id) | Event::Abort(id) = event {
+            let now = self.clock.now();
+            if let Some(live) = self.sessions.data_mut(id) {
+                live.last_activity = now;
+            }
+        }
         let effects = self.stops.step(event);
         self.after_stop_step();
         effects
@@ -67,7 +99,13 @@ impl State {
     /// The pass of session `id`'s call number `call` went away before the
     /// call ended: it ends now, unless a later call is in progress.
     pub(super) fn dropped(&mut self, id: SessionId, call: u64) {
-        if self.sessions.data_mut(id).map(|live| live.calls) != Some(call) {
+        let now = self.clock.now();
+        if let Some(live) = self.sessions.data_mut(id) {
+            if live.calls != call {
+                return;
+            }
+            live.last_activity = now;
+        } else {
             return;
         }
         for event in [Event::Release, Event::Finish, Event::Abort] {
@@ -182,7 +220,7 @@ impl State {
     /// Lets each session's waiting tool calls through, in order, as far as
     /// `Stops` and the take-over allow. A stopped agent's call is refused at
     /// once, taken over or not.
-    fn admit_waiting(&mut self) {
+    pub(super) fn admit_waiting(&mut self) {
         let ids: Vec<SessionId> = self
             .sessions
             .iter()
@@ -190,12 +228,12 @@ impl State {
             .map(|(id, _)| id)
             .collect();
         for id in ids {
-            while let Some(reply) = self
+            while let Some(call) = self
                 .sessions
                 .data_mut(id)
                 .and_then(|live| live.waiting.pop_front())
             {
-                let admission = match self.serve(id) {
+                let admission = match self.serve(id, call.needs_view) {
                     Err(why) => Err(why),
                     Ok(screen) => match self.stops.get(id).map(|s| (s.run, s.call)) {
                         Some((Run::Running, Call::Idle)) => {
@@ -206,18 +244,18 @@ impl State {
                             {
                                 [TakeOverEffect::Admit(_)] => self.pass(id, screen),
                                 [TakeOverEffect::Wait(_)] => {
-                                    self.hold(id, reply);
+                                    self.hold(id, call);
                                     break;
                                 }
                                 // The previous call is still in progress.
                                 _ => {
-                                    self.wait_turn(id, reply);
+                                    self.wait_turn(id, call);
                                     break;
                                 }
                             }
                         }
                         Some((Run::Running, _)) => {
-                            self.wait_turn(id, reply);
+                            self.wait_turn(id, call);
                             break;
                         }
                         _ => Err(stopped()),
@@ -225,7 +263,7 @@ impl State {
                 };
                 let admitted = admission.is_ok();
                 // A caller that went away drops its pass, which ends its call.
-                let _ = reply.send(admission);
+                let _ = call.reply.send(admission);
                 if admitted {
                     break;
                 }
@@ -234,9 +272,9 @@ impl State {
     }
 
     /// Puts a call back at the head of its session's queue.
-    fn wait_turn(&mut self, id: SessionId, reply: oneshot::Sender<Admission>) {
+    fn wait_turn(&mut self, id: SessionId, call: PendingCall) {
         if let Some(live) = self.sessions.data_mut(id) {
-            live.waiting.push_front(reply);
+            live.waiting.push_front(call);
         }
     }
 

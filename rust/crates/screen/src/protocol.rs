@@ -37,6 +37,7 @@ pub fn input_line(input: UserInput) -> &'static str {
         UserInput::Key { escape: true } => "key escape\n",
         UserInput::Key { escape: false } => "key other\n",
         UserInput::Other => "other\n",
+        UserInput::ViewClosed => "view-closed\n",
     }
 }
 
@@ -47,6 +48,7 @@ pub fn parse_input(line: &str) -> Option<UserInput> {
         "key escape" => Some(UserInput::Key { escape: true }),
         "key other" => Some(UserInput::Key { escape: false }),
         "other" => Some(UserInput::Other),
+        "view-closed" => Some(UserInput::ViewClosed),
         _ => None,
     }
 }
@@ -92,6 +94,12 @@ pub enum Request {
     /// and answered with [`Reply::Done`].
     Moves(Vec<Point>),
     Release(Point),
+    /// Press and hold a key combination without releasing it yet; answered
+    /// with [`Reply::Done`].
+    KeyDown(String),
+    /// Release a key combination held by [`Request::KeyDown`]; answered with
+    /// [`Reply::Done`].
+    KeyUp(String),
     /// A `side`×`side` 8-bit RGBA crop at `(left, top)`, answered with
     /// [`Reply::Raw`].
     Crop {
@@ -106,6 +114,10 @@ pub enum Request {
     /// Open the live view, a window with this title on the user's desktop.
     /// Answered with [`Reply::Done`]; opening it again changes nothing.
     View(String),
+    /// Close the live view window on the user's desktop without ending the
+    /// screen. Answered with [`Reply::Done`]; closing a closed view changes
+    /// nothing.
+    CloseView,
 }
 
 impl Request {
@@ -119,6 +131,9 @@ impl Request {
             }
             Request::Act(Action::Type(text)) => format!("type {}\n", escape(text)),
             Request::Act(Action::Key(combo)) => format!("key {}\n", escape(combo)),
+            Request::Act(Action::KeyHold { combo, hold_ms }) => {
+                format!("keyhold {hold_ms} {}\n", escape(combo))
+            }
             Request::Act(Action::Scroll { at, down, right }) => {
                 format!("scroll {} {} {down} {right}\n", at.x, at.y)
             }
@@ -140,9 +155,12 @@ impl Request {
                 line
             }
             Request::Release(at) => format!("release {} {}\n", at.x, at.y),
+            Request::KeyDown(combo) => format!("keydown {}\n", escape(combo)),
+            Request::KeyUp(combo) => format!("keyup {}\n", escape(combo)),
             Request::Crop { left, top, side } => format!("crop {left} {top} {side}\n"),
             Request::Windows => "windows\n".to_owned(),
             Request::View(title) => format!("view {}\n", escape(title)),
+            Request::CloseView => "close-view\n".to_owned(),
         }
     }
 
@@ -166,6 +184,13 @@ impl Request {
             }
             ("type", _) => unescape(rest).map(|text| Request::Act(Action::Type(text))),
             ("key", _) => unescape(rest).map(|combo| Request::Act(Action::Key(combo))),
+            ("keyhold", _) => {
+                let (ms, combo) = rest.split_once(' ')?;
+                Some(Request::Act(Action::KeyHold {
+                    combo: unescape(combo)?,
+                    hold_ms: ms.parse().ok()?,
+                }))
+            }
             ("scroll", _) => {
                 let [x, y, down, right] = words(rest)?;
                 Some(Request::Act(Action::Scroll {
@@ -186,6 +211,8 @@ impl Request {
                 let [x, y] = words(rest)?;
                 Some(Request::Release(point(x, y)?))
             }
+            ("keydown", _) => unescape(rest).map(Request::KeyDown),
+            ("keyup", _) => unescape(rest).map(Request::KeyUp),
             ("crop", _) => {
                 let [left, top, side] = words(rest)?;
                 let side: u32 = side.parse().ok()?;
@@ -201,6 +228,7 @@ impl Request {
             }
             ("windows", "") => Some(Request::Windows),
             ("view", _) => unescape(rest).map(Request::View),
+            ("close-view", "") => Some(Request::CloseView),
             _ => None,
         }
     }

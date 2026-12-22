@@ -130,7 +130,9 @@ impl ScreenChild {
         if watch.latest.is_none() {
             return Ok(());
         }
+        self.clear_a11y_cache();
         watch.wait(gate).await;
+        self.clear_a11y_cache();
         if gate.stopped() {
             return Ok(());
         }

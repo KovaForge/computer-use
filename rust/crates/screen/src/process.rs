@@ -8,7 +8,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use domain::SessionId;
 use ports::{
@@ -40,6 +40,9 @@ const ANSWER_TIME: Duration = Duration::from_secs(10);
 const MAX_REPLY: usize = 64 << 20;
 /// The Wayland socket's file name, in the screen's own directory.
 const SOCKET: &str = "wayland";
+/// How often a paced wait (such as `key` `hold_ms`) checks `gate.stopped()`
+/// so a user stop or takeover releases held inputs promptly.
+const HOLD_STOP_POLL: Duration = Duration::from_millis(10);
 
 /// Starts screens as `hypr-computer-screen` processes, each with its files in
 /// a directory of its own, `<dir>/screen-<session number>/`, and its live
@@ -240,7 +243,10 @@ impl Pipe {
                 | Request::Press(_)
                 | Request::Moves(_)
                 | Request::Release(_)
-                | Request::View(_),
+                | Request::KeyDown(_)
+                | Request::KeyUp(_)
+                | Request::View(_)
+                | Request::CloseView,
                 Some(Reply::Done(commits)),
             ) => Ok(Ok(Answer::Done(commits))),
             (_, Some(Reply::Error(why))) => Ok(Err(why)),
@@ -360,7 +366,8 @@ impl ScreenChild {
         };
         {
             let mut pipe = self.pipe.lock().await;
-            self.send_parts(&mut pipe, vec![action], gate).await?;
+            self.send_parts(&mut pipe, vec![action], false, gate)
+                .await?;
             self.wait_read(&mut pipe, gate).await?;
         }
         match watch {
@@ -392,7 +399,7 @@ impl ScreenChild {
         gate: &dyn InputGate,
     ) -> Result<(), ScreenError> {
         let mut pipe = self.pipe.lock().await;
-        let first = self.send_parts(&mut pipe, actions, gate).await?;
+        let first = self.send_parts(&mut pipe, actions, true, gate).await?;
         if let Some(since) = first {
             self.settle(&mut pipe, since, gate).await?;
         }
@@ -405,39 +412,93 @@ impl ScreenChild {
         &self,
         pipe: &mut Option<Pipe>,
         actions: Vec<Action>,
+        dnd_dwell: bool,
         gate: &dyn InputGate,
     ) -> Result<Option<u64>, ScreenError> {
         let mut all_parts = Vec::new();
         for action in actions {
-            all_parts.extend(parts(action)?);
+            all_parts.extend(parts(action, dnd_dwell)?);
         }
         let mut first = None;
         let mut held = None;
+        let mut held_key: Option<String> = None;
+        let mut next_at: Option<Instant> = None;
+        let mut hold_after_read: Option<Duration> = None;
         for (n, part) in all_parts.into_iter().enumerate() {
             if n > 0 {
                 self.wait_read(pipe, gate).await?;
+                let deadline = match (next_at.take(), hold_after_read.take()) {
+                    (_, Some(dur)) => Some(Instant::now() + dur),
+                    (Some(dl), None) => Some(dl),
+                    (None, None) => None,
+                };
+                if let Some(deadline) = deadline {
+                    while !gate.stopped() {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep((deadline - now).min(HOLD_STOP_POLL)).await;
+                    }
+                }
             }
-            let release = matches!(part, Request::Release(_));
-            if !release && !gate.ask(matches!(part, Request::Press(_))).await {
-                if let Some(at) = held {
-                    self.ask_on(pipe, &Request::Release(at)).await?;
+            let request = part.request;
+            let holds = matches!(request, Request::Press(_) | Request::KeyDown(_));
+            let release = matches!(request, Request::Release(_) | Request::KeyUp(_));
+            if !release && !gate.ask(holds).await {
+                if let Some(at) = held.take() {
+                    let _ = self.ask_on(pipe, &Request::Release(at)).await;
+                }
+                if let Some(combo) = held_key.take() {
+                    let _ = self.ask_on(pipe, &Request::KeyUp(combo)).await;
                 }
                 return Err(ScreenError("the input was stopped".to_owned()));
             }
-            let commits = match self.ask_on(pipe, &part).await? {
-                Answer::Done(commits) => commits,
-                _ => return Err(mismatch()),
+            let commits = match self.ask_on(pipe, &request).await {
+                Ok(Answer::Done(commits)) => commits,
+                Ok(_) => {
+                    if holds {
+                        gate.released().await;
+                    }
+                    return Err(mismatch());
+                }
+                Err(err) => {
+                    if holds {
+                        gate.released().await;
+                    }
+                    if let Some(at) = held.take() {
+                        let _ = self.ask_on(pipe, &Request::Release(at)).await;
+                        gate.released().await;
+                    }
+                    if let Some(combo) = held_key.take() {
+                        let _ = self.ask_on(pipe, &Request::KeyUp(combo)).await;
+                        gate.released().await;
+                    }
+                    return Err(err);
+                }
             };
             first.get_or_insert(commits);
-            held = match &part {
-                Request::Press(at) => Some(*at),
-                Request::Act(Action::Move(at)) if held.is_some() => Some(*at),
-                Request::Moves(pts) if held.is_some() => pts.last().copied().or(held),
-                Request::Release(_) => None,
-                _ => held,
-            };
+            match &request {
+                Request::Press(at) => held = Some(*at),
+                Request::Act(Action::Move(at)) if held.is_some() => held = Some(*at),
+                Request::Moves(pts) if held.is_some() => held = pts.last().copied().or(held),
+                Request::Release(_) => held = None,
+                Request::KeyDown(combo) => held_key = Some(combo.clone()),
+                Request::KeyUp(_) => held_key = None,
+                _ => {}
+            }
             if release {
                 gate.released().await;
+                if gate.stopped() {
+                    return Err(ScreenError("the input was stopped".to_owned()));
+                }
+            }
+            if !part.pace.is_zero() {
+                if matches!(request, Request::KeyDown(_)) {
+                    hold_after_read = Some(part.pace);
+                } else {
+                    next_at = Some(Instant::now() + part.pace);
+                }
             }
         }
         Ok(first)
@@ -619,6 +680,18 @@ impl ScreenProcess for ScreenChild {
         Box::pin(async move {
             match self
                 .ask_on(&mut *self.pipe.lock().await, &Request::View(title))
+                .await?
+            {
+                Answer::Done(_) => Ok(()),
+                _ => Err(mismatch()),
+            }
+        })
+    }
+
+    fn close_view(&self) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(async move {
+            match self
+                .ask_on(&mut *self.pipe.lock().await, &Request::CloseView)
                 .await?
             {
                 Answer::Done(_) => Ok(()),

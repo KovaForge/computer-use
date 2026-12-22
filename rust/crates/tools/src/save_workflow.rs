@@ -147,7 +147,22 @@ impl Tool for SaveWorkflow {
                     }
                 }
             }
-            let named = namings(&args, &steps, &request.fixed, &request.secret)?;
+            if let Some(recording) = session.recording()
+                && request.fixed.iter().any(|item| recording.is_secret(item))
+            {
+                return Err(invalid(
+                    "a secret from a replayed workflow can't be saved in `fixed`",
+                ));
+            }
+            let mut effective_secret = request.secret.clone();
+            if let Some(recording) = session.recording() {
+                for secret in recording.tainted_secrets() {
+                    if !effective_secret.contains(&secret) {
+                        effective_secret.push(secret);
+                    }
+                }
+            }
+            let named = namings(&args, &steps, &request.fixed, &effective_secret)?;
             let Some(store) = session.workflows() else {
                 return Ok(ToolOutput::error(NO_STORE));
             };
@@ -164,7 +179,7 @@ impl Tool for SaveWorkflow {
                 request.description,
                 &steps,
                 &request.fixed,
-                &request.secret,
+                &effective_secret,
                 &named,
             );
             let saved = workflow
@@ -323,8 +338,10 @@ fn namings(
                 "item {i} of `inputs` is in `fixed`, so it is not an input"
             )));
         }
-        let typed = slots.contains(&"type");
-        let opened = slots.iter().any(|tool| *tool != "type");
+        let typed = slots
+            .iter()
+            .any(|tool| workflow::slot(tool) == Some("text"));
+        let opened = slots.iter().any(|tool| workflow::slot(tool) == Some("url"));
         if typed && opened && !secret.iter().any(|s| s == text) {
             return Err(invalid(format!(
                 "item {i} of `inputs` is both a typed text and a URL, so one name can't cover \

@@ -30,9 +30,13 @@ pub(crate) async fn wait(screen: &dyn Screen, settle: Settle) {
     let Ok(mut prev_shot) = screen.screenshot().await else {
         return;
     };
-    let Some(mut prev_pixels) = decode(&prev_shot) else {
+    if !has_png_header(&prev_shot) {
         return;
-    };
+    }
+    // Defer full CPU PNG decoding until two consecutive shots actually differ
+    // in bytes: when the screen is already settled, `shot == prev_shot`
+    // short-circuits without decompressing any pixels.
+    let mut prev_pixels: Option<Pixels> = None;
     loop {
         let next = Instant::now() + settle.interval;
         if next >= end {
@@ -46,15 +50,26 @@ pub(crate) async fn wait(screen: &dyn Screen, settle: Settle) {
         if shot == prev_shot {
             return;
         }
+        let prev = match prev_pixels.take() {
+            Some(pixels) => pixels,
+            None => match decode(&prev_shot) {
+                Some(pixels) => pixels,
+                None => return,
+            },
+        };
         let Some(now_pixels) = decode(&shot) else {
             return;
         };
-        if now_pixels == prev_pixels {
+        if now_pixels == prev {
             return;
         }
         prev_shot = shot;
-        prev_pixels = now_pixels;
+        prev_pixels = Some(now_pixels);
     }
+}
+
+fn has_png_header(shot: &Png) -> bool {
+    png::Decoder::new(shot.0.as_slice()).read_info().is_ok()
 }
 
 #[derive(PartialEq, Eq)]

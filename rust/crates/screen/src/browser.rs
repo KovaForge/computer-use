@@ -15,6 +15,7 @@
 //! it about 200 ms after the pixels, and a page has its title long before it
 //! has loaded.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::DirBuilder;
 use std::io;
@@ -78,6 +79,14 @@ pub(crate) struct Browser {
     private_tab: Option<Tab>,
     /// The tab most recently navigated or brought to front.
     active: Option<Tab>,
+    /// Lazily attached page targets, keyed by targetId.
+    attached: HashMap<String, Tab>,
+    /// Open JavaScript dialogs by sessionId, tracked live from CDP events.
+    dialogs: Arc<std::sync::Mutex<HashMap<String, JsDialog>>>,
+    /// Crashed tabs (by sessionId or targetId), tracked live from CDP events.
+    crashed: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Background task keeping `dialogs` and `crashed` up to date.
+    watcher: tokio::task::JoinHandle<()>,
     /// The private windows' browser context: off the record, with cookies of
     /// its own, all gone with the browser.
     private: Option<String>,
@@ -86,6 +95,55 @@ pub(crate) struct Browser {
     no_window_yet: Option<u64>,
     /// It runs on a saved profile.
     saved: bool,
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+/// Why the active browser tab cannot currently answer CDP accessibility calls.
+#[derive(Clone, Debug)]
+pub(crate) enum TabBlock {
+    Dialog(JsDialog),
+    Crashed,
+}
+
+impl TabBlock {
+    pub(crate) fn agent_message(&self) -> String {
+        match self {
+            Self::Dialog(dialog) => dialog.agent_message(),
+            Self::Crashed => "The active browser tab crashed (Aw, Snap!); call open_url to reload \
+                 or navigate to another page."
+                .to_owned(),
+        }
+    }
+}
+
+/// An open JavaScript modal dialog (`alert`, `confirm`, `prompt`, `beforeunload`).
+#[derive(Clone, Debug)]
+pub(crate) struct JsDialog {
+    pub(crate) kind: String,
+    pub(crate) message: String,
+}
+
+impl JsDialog {
+    pub(crate) fn agent_message(&self) -> String {
+        if self.message.is_empty() {
+            format!(
+                "A JavaScript {} dialog is open; dismiss it with key Return or Escape \
+                 (or click its button on the screenshot).",
+                self.kind
+            )
+        } else {
+            format!(
+                "A JavaScript {} dialog is open ({:?}); dismiss it with key Return or Escape \
+                 (or click its button on the screenshot).",
+                self.kind, self.message
+            )
+        }
+    }
 }
 
 /// A page target, and the DevTools session attached to it. The target's id
@@ -134,15 +192,22 @@ impl ScreenChild {
             return Err(ScreenError("the call was stopped".to_owned()));
         }
         browser.active = Some(tab.clone());
+        self.clear_a11y_cache();
         let before_nav = self.status().await?.commits;
         let opened = browser.navigate(&tab, &page.url).await?;
-        if on_start_page {
+        self.clear_a11y_cache();
+        if on_start_page && browser.tab_block(&tab).is_none() {
             // The history holds only pages the agent opened: Back can't
             // lead to the start page.
-            browser
+            let _ = browser
                 .devtools
-                .call("Page.resetNavigationHistory", json!({}), Some(&tab.session))
-                .await?;
+                .call_within(
+                    Duration::from_secs(1),
+                    "Page.resetNavigationHistory",
+                    json!({}),
+                    Some(&tab.session),
+                )
+                .await;
         }
         if let Some(before) = browser.no_window_yet.take() {
             // A browser's first start from a cold disk can take half a
@@ -262,15 +327,25 @@ impl ScreenChild {
             .map_err(|e| ScreenError(format!("can't hand the browser its pipe: {e}")))?;
         let before = self.status().await?.windows;
         match self.run_app(command, BROWSER).await {
-            Ok(launched @ (Launched::Window { .. } | Launched::NoWindow { .. })) => Ok(Browser {
-                devtools: Arc::new(devtools),
-                tab: None,
-                private_tab: None,
-                active: None,
-                private: None,
-                no_window_yet: matches!(launched, Launched::NoWindow { .. }).then_some(before),
-                saved: saved.is_some(),
-            }),
+            Ok(launched @ (Launched::Window { .. } | Launched::NoWindow { .. })) => {
+                let devtools = Arc::new(devtools);
+                let dialogs = Arc::new(std::sync::Mutex::new(HashMap::new()));
+                let crashed = Arc::new(std::sync::Mutex::new(HashSet::new()));
+                let watcher = spawn_event_watcher(&devtools, &dialogs, &crashed);
+                Ok(Browser {
+                    devtools,
+                    tab: None,
+                    private_tab: None,
+                    active: None,
+                    attached: HashMap::new(),
+                    dialogs,
+                    crashed,
+                    watcher,
+                    private: None,
+                    no_window_yet: matches!(launched, Launched::NoWindow { .. }).then_some(before),
+                    saved: saved.is_some(),
+                })
+            }
             Ok(Launched::PasswordManager) => Err(ScreenError(format!(
                 "the browser {shown}'s window was refused as a password manager's"
             ))),
@@ -341,14 +416,26 @@ impl ScreenChild {
 }
 
 impl Browser {
-    /// Its DevTools pipe and the agent's tabs in it, normal and private, if
-    /// it is still running and has any.
+    /// Its DevTools pipe and the attached tabs in it, if it is still running
+    /// and has any.
     pub(crate) fn tabs(&self) -> Option<(Arc<DevTools>, Vec<Tab>)> {
-        let tabs: Vec<Tab> = self.tab.iter().chain(&self.private_tab).cloned().collect();
+        let mut seen = HashSet::new();
+        let mut tabs = Vec::new();
+        for tab in self
+            .active
+            .iter()
+            .chain(&self.tab)
+            .chain(&self.private_tab)
+            .chain(self.attached.values())
+        {
+            if seen.insert(tab.session.as_str()) {
+                tabs.push(tab.clone());
+            }
+        }
         (!self.devtools.closed() && !tabs.is_empty()).then(|| (self.devtools.clone(), tabs))
     }
 
-    /// Its DevTools pipe and the active tab, if still running.
+    /// Its DevTools pipe and the last known active tab, if still running.
     pub(crate) fn active_tab(&self) -> Option<(Arc<DevTools>, Tab)> {
         if self.devtools.closed() {
             return None;
@@ -359,6 +446,202 @@ impl Browser {
             .or(self.tab.as_ref())
             .or(self.private_tab.as_ref())?;
         Some((self.devtools.clone(), tab.clone()))
+    }
+
+    /// The open JavaScript dialog on `session`, if one is currently open.
+    pub(crate) fn open_dialog(&self, session: &str) -> Option<JsDialog> {
+        self.dialogs
+            .lock()
+            .ok()
+            .and_then(|map| map.get(session).cloned())
+    }
+
+    /// Whether `tab`'s renderer has crashed.
+    pub(crate) fn is_crashed(&self, tab: &Tab) -> bool {
+        self.crashed
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&tab.session) || set.contains(&tab.target))
+    }
+
+    /// Any blocking condition (open JS dialog or crashed renderer) on `tab`.
+    pub(crate) fn tab_block(&self, tab: &Tab) -> Option<TabBlock> {
+        if self.is_crashed(tab) {
+            return Some(TabBlock::Crashed);
+        }
+        self.open_dialog(&tab.session).map(TabBlock::Dialog)
+    }
+
+    /// Clears crashed state for `tab` before a fresh navigation.
+    fn clear_crashed(&self, tab: &Tab) {
+        if let Ok(mut set) = self.crashed.lock() {
+            set.remove(&tab.session);
+            set.remove(&tab.target);
+        }
+    }
+
+    /// Discovers the currently focused/visible page target across all open
+    /// tabs/windows, lazily attaching to newly opened page targets and pruning
+    /// closed ones. Returns the active tab and any blocking condition on it.
+    pub(crate) async fn sync_active_tab(
+        &mut self,
+    ) -> Option<(Arc<DevTools>, Tab, Option<TabBlock>)> {
+        if self.devtools.closed() {
+            return None;
+        }
+        // Let any already-delivered CDP events (such as dialog open/close or
+        // crash notices) land in `self.dialogs` / `self.crashed` first.
+        tokio::task::yield_now().await;
+        let Ok(pages) = self.pages().await else {
+            let (devtools, tab) = self.active_tab()?;
+            let block = self.tab_block(&tab);
+            return Some((devtools, tab, block));
+        };
+        let live_ids: HashSet<&str> = pages.iter().map(|p| p.target.as_str()).collect();
+        let mut gone_keys = Vec::new();
+        self.attached.retain(|target_id, tab| {
+            let alive = live_ids.contains(target_id.as_str());
+            if !alive {
+                gone_keys.push(tab.session.clone());
+                gone_keys.push(tab.target.clone());
+            }
+            alive
+        });
+        if !gone_keys.is_empty() {
+            if let Ok(mut dialogs) = self.dialogs.lock() {
+                for key in &gone_keys {
+                    dialogs.remove(key);
+                }
+            }
+            if let Ok(mut crashed) = self.crashed.lock() {
+                for key in &gone_keys {
+                    crashed.remove(key);
+                }
+            }
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|t| !live_ids.contains(t.target.as_str()))
+        {
+            self.active = None;
+        }
+        if self
+            .tab
+            .as_ref()
+            .is_some_and(|t| !live_ids.contains(t.target.as_str()))
+        {
+            self.tab = None;
+        }
+        if self
+            .private_tab
+            .as_ref()
+            .is_some_and(|t| !live_ids.contains(t.target.as_str()))
+        {
+            self.private_tab = None;
+        }
+
+        for page in &pages {
+            if !self.attached.contains_key(&page.target) {
+                let _ = self.attach_lenient(page.target.clone()).await;
+            }
+        }
+        let tabs: Vec<Tab> = pages
+            .iter()
+            .filter_map(|p| self.attached.get(&p.target).cloned())
+            .collect();
+        if tabs.is_empty() {
+            return None;
+        }
+        if tabs.len() == 1 {
+            let tab = tabs[0].clone();
+            self.active = Some(tab.clone());
+            let block = self.tab_block(&tab);
+            return Some((self.devtools.clone(), tab, block));
+        }
+
+        // Multiple tabs/windows exist: probe visibility and focus in parallel,
+        // skipping tabs that have a JS dialog open or a crashed renderer.
+        let mut set = tokio::task::JoinSet::new();
+        let mut states = vec![(false, false, false); tabs.len()];
+        for (idx, tab) in tabs.iter().enumerate() {
+            if self.tab_block(tab).is_some() {
+                states[idx] = (false, false, true);
+                continue;
+            }
+            let devtools = self.devtools.clone();
+            let session = tab.session.clone();
+            set.spawn(async move {
+                let reply = devtools
+                    .call_within(
+                        Duration::from_millis(250),
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": "([document.visibilityState === 'visible', document.hasFocus()])",
+                            "returnByValue": true
+                        }),
+                        Some(&session),
+                    )
+                    .await;
+                let (visible, focused) = reply
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v["result"]["value"].as_array().cloned())
+                    .map(|arr| {
+                        (
+                            arr.first().and_then(Value::as_bool).unwrap_or(false),
+                            arr.get(1).and_then(Value::as_bool).unwrap_or(false),
+                        )
+                    })
+                    .unwrap_or((false, false));
+                (idx, visible, focused)
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok((idx, visible, focused)) = res
+                && let Some(slot) = states.get_mut(idx)
+            {
+                slot.0 = visible;
+                slot.1 = focused;
+            }
+        }
+        // Re-check blocks in case a freshly attached tab just emitted one.
+        for (idx, tab) in tabs.iter().enumerate() {
+            if self.tab_block(tab).is_some()
+                && let Some(slot) = states.get_mut(idx)
+            {
+                slot.2 = true;
+            }
+        }
+
+        let prev_target = self.active.as_ref().map(|t| t.target.as_str());
+        let pick_matching = |pred: &dyn Fn(&(bool, bool, bool)) -> bool| -> Option<usize> {
+            let matching: Vec<usize> = states
+                .iter()
+                .enumerate()
+                .filter(|(_, st)| pred(st))
+                .map(|(i, _)| i)
+                .collect();
+            if matching.is_empty() {
+                return None;
+            }
+            if let Some(prev) = prev_target
+                && let Some(&idx) = matching.iter().find(|&&i| tabs[i].target == prev)
+            {
+                return Some(idx);
+            }
+            matching.first().copied()
+        };
+
+        let chosen_idx = pick_matching(&|&(vis, foc, _)| vis && foc)
+            .or_else(|| pick_matching(&|&(_, _, blocked)| blocked))
+            .or_else(|| pick_matching(&|&(vis, _, _)| vis))
+            .or_else(|| prev_target.and_then(|prev| tabs.iter().position(|t| t.target == prev)))
+            .unwrap_or(0);
+        let chosen = tabs[chosen_idx].clone();
+        self.active = Some(chosen.clone());
+        let block = self.tab_block(&chosen);
+        Some((self.devtools.clone(), chosen, block))
     }
 
     /// The tab `private` or normal pages open in: the last one, if it is
@@ -446,8 +729,12 @@ impl Browser {
             .collect())
     }
 
-    /// A session on `target` that reports its lifecycle events.
-    async fn attach(&self, target: String) -> Result<Tab, ScreenError> {
+    /// A session on `target` that reports its lifecycle events. Reuses an
+    /// existing attached session for `target` when already attached.
+    async fn attach(&mut self, target: String) -> Result<Tab, ScreenError> {
+        if let Some(existing) = self.attached.get(&target) {
+            return Ok(existing.clone());
+        }
         let attached = self
             .devtools
             .call(
@@ -469,12 +756,70 @@ impl Browser {
             .devtools
             .call("Inspector.enable", json!({}), Some(&session))
             .await;
-        Ok(Tab { target, session })
+        let tab = Tab {
+            target: target.clone(),
+            session,
+        };
+        self.attached.insert(target, tab.clone());
+        Ok(tab)
+    }
+
+    /// Like `attach`, but tolerates targets that refuse lifecycle setup or have
+    /// an open dialog blocking `Page.enable`.
+    async fn attach_lenient(&mut self, target: String) -> Result<Tab, ScreenError> {
+        if let Some(existing) = self.attached.get(&target) {
+            return Ok(existing.clone());
+        }
+        let attached = self
+            .devtools
+            .call_within(
+                Duration::from_secs(2),
+                "Target.attachToTarget",
+                json!({"targetId": target, "flatten": true}),
+                None,
+            )
+            .await?
+            .ok_or_else(|| ScreenError("timed out attaching to browser target".to_owned()))?;
+        let session = string(&attached, "sessionId")?;
+        let _ = self
+            .devtools
+            .call_within(
+                Duration::from_millis(500),
+                "Page.enable",
+                json!({}),
+                Some(&session),
+            )
+            .await;
+        let _ = self
+            .devtools
+            .call_within(
+                Duration::from_millis(500),
+                "Page.setLifecycleEventsEnabled",
+                json!({"enabled": true}),
+                Some(&session),
+            )
+            .await;
+        let _ = self
+            .devtools
+            .call_within(
+                Duration::from_millis(500),
+                "Inspector.enable",
+                json!({}),
+                Some(&session),
+            )
+            .await;
+        let tab = Tab {
+            target: target.clone(),
+            session,
+        };
+        self.attached.insert(target, tab.clone());
+        Ok(tab)
     }
 
     /// Opens `url` in `tab`, and waits until it has loaded and painted.
     async fn navigate(&self, tab: &Tab, url: &str) -> Result<OpenedPage, ScreenError> {
         let session = Some(tab.session.as_str());
+        self.clear_crashed(tab);
         // Its tab in front, and its window in front of the others.
         self.devtools
             .call("Page.bringToFront", json!({}), session)
@@ -493,6 +838,7 @@ impl Browser {
         let mut dialog_events = self.devtools.events();
         let dismisser = AbortOnDrop(tokio::spawn({
             let devtools = self.devtools.clone();
+            let dialogs = self.dialogs.clone();
             let sid = tab.session.clone();
             async move {
                 loop {
@@ -510,6 +856,11 @@ impl Browser {
                                     Some(&sid),
                                 )
                                 .await;
+                            if let Ok(mut map) = dialogs.lock()
+                                && map.get(&sid).is_some_and(|d| d.kind == "beforeunload")
+                            {
+                                map.remove(&sid);
+                            }
                         }
                         Ok(_) | Err(RecvError::Lagged(_)) => {}
                         Err(RecvError::Closed) => break,
@@ -529,21 +880,44 @@ impl Browser {
                 "the browser couldn't load it: {error}"
             )));
         }
-        let loaded = match navigated["loaderId"].as_str() {
-            None if navigated.is_null() => false,
+        let outcome = match navigated["loaderId"].as_str() {
+            None if navigated.is_null() => LoadOutcome::TimedOut,
             // A move within the page, which loads nothing.
-            None => true,
-            Some(loader) => timeout_at(deadline, load(&mut events, &tab.session, loader))
-                .await
-                .unwrap_or(Ok(false))?,
+            None => LoadOutcome::Loaded,
+            Some(loader) => timeout_at(
+                deadline,
+                load(&mut events, &tab.session, &tab.target, loader),
+            )
+            .await
+            .unwrap_or(Ok(LoadOutcome::TimedOut))?,
         };
-        let paint = self.devtools.call(
-            "Runtime.evaluate",
-            json!({"expression": TWO_FRAMES, "awaitPromise": true}),
-            session,
-        );
-        // A page that can't paint now (it isn't shown) still gets its turn.
-        let _ = timeout(PAINT_TIME, paint).await;
+        let (loaded, skip_paint) = match outcome {
+            LoadOutcome::Loaded => (true, false),
+            LoadOutcome::Stopped => (true, false),
+            LoadOutcome::TimedOut => (false, false),
+            LoadOutcome::DialogOpened(dialog) => {
+                if let Ok(mut map) = self.dialogs.lock() {
+                    map.insert(tab.session.clone(), dialog);
+                }
+                (false, true)
+            }
+            LoadOutcome::Crashed => {
+                if let Ok(mut set) = self.crashed.lock() {
+                    set.insert(tab.session.clone());
+                    set.insert(tab.target.clone());
+                }
+                (false, true)
+            }
+        };
+        if !skip_paint && self.tab_block(tab).is_none() {
+            let paint = self.devtools.call(
+                "Runtime.evaluate",
+                json!({"expression": TWO_FRAMES, "awaitPromise": true}),
+                session,
+            );
+            // A page that can't paint now (it isn't shown) still gets its turn.
+            let _ = timeout(PAINT_TIME, paint).await;
+        }
         let info = self
             .devtools
             .call(
@@ -563,25 +937,160 @@ impl Browser {
     }
 }
 
+enum LoadOutcome {
+    Loaded,
+    Stopped,
+    TimedOut,
+    DialogOpened(JsDialog),
+    Crashed,
+}
+
+fn spawn_event_watcher(
+    devtools: &Arc<DevTools>,
+    dialogs: &Arc<std::sync::Mutex<HashMap<String, JsDialog>>>,
+    crashed: &Arc<std::sync::Mutex<HashSet<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    let mut events = devtools.events();
+    let dialogs = dialogs.clone();
+    let crashed = crashed.clone();
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(event) if event.method == CLOSED => {
+                    if let Ok(mut map) = dialogs.lock() {
+                        map.clear();
+                    }
+                    if let Ok(mut set) = crashed.lock() {
+                        set.clear();
+                    }
+                    break;
+                }
+                Ok(event) if event.method == "Page.javascriptDialogOpening" => {
+                    if let Some(sid) = event.session {
+                        let kind = event.params["type"].as_str().unwrap_or("alert").to_owned();
+                        let message = event.params["message"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        if let Ok(mut map) = dialogs.lock() {
+                            map.insert(sid, JsDialog { kind, message });
+                        }
+                    }
+                }
+                Ok(event) if event.method == "Page.javascriptDialogClosed" => {
+                    if let Some(sid) = event.session
+                        && let Ok(mut map) = dialogs.lock()
+                    {
+                        map.remove(&sid);
+                    }
+                }
+                Ok(event) if event.method == "Inspector.targetCrashed" => {
+                    if let Some(sid) = event.session {
+                        if let Ok(mut map) = dialogs.lock() {
+                            map.remove(&sid);
+                        }
+                        if let Ok(mut set) = crashed.lock() {
+                            set.insert(sid);
+                        }
+                    }
+                }
+                Ok(event) if event.method == "Target.targetCrashed" => {
+                    if let Some(tid) = event.params["targetId"].as_str()
+                        && let Ok(mut set) = crashed.lock()
+                    {
+                        set.insert(tid.to_owned());
+                    }
+                }
+                Ok(event)
+                    if event.method == "Page.frameNavigated"
+                        && event.params["frame"]["parentId"].is_null() =>
+                {
+                    if let Ok(mut set) = crashed.lock() {
+                        if let Some(sid) = event.session.as_deref() {
+                            set.remove(sid);
+                        }
+                        if let Some(fid) = event.params["frame"]["id"].as_str() {
+                            set.remove(fid);
+                        }
+                    }
+                }
+                Ok(event) if event.method == "Target.detachedFromTarget" => {
+                    if let Some(sid) = event.params["sessionId"].as_str() {
+                        if let Ok(mut map) = dialogs.lock() {
+                            map.remove(sid);
+                        }
+                        if let Ok(mut set) = crashed.lock() {
+                            set.remove(sid);
+                        }
+                    }
+                }
+                Ok(event) if event.method == "Target.targetDestroyed" => {
+                    if let Some(tid) = event.params["targetId"].as_str()
+                        && let Ok(mut set) = crashed.lock()
+                    {
+                        set.remove(tid);
+                    }
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
 /// Waits for the `load` event of the navigation `loader` in `session`, or
 /// of the one that replaced it: a page that sends the browser on (with
 /// `location.replace`, say) before it has loaded never fires its own.
+/// Returns promptly on non-`beforeunload` JS dialogs, download/204 stops
+/// (`Page.frameStoppedLoading`), or renderer crashes.
 async fn load(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     session: &str,
+    target: &str,
     loader: &str,
-) -> Result<bool, ScreenError> {
+) -> Result<LoadOutcome, ScreenError> {
     let mut loader = loader.to_owned();
+    let mut started_or_navigated = false;
     loop {
         match events.recv().await {
             Ok(event) if event.method == CLOSED => {
                 return Err(ScreenError("the browser exited".to_owned()));
             }
             Ok(event)
+                if (event.method == "Inspector.targetCrashed"
+                    && event.session.as_deref() == Some(session))
+                    || (event.method == "Target.targetCrashed"
+                        && event.params["targetId"].as_str() == Some(target))
+                    || (event.method == "Target.detachedFromTarget"
+                        && event.params["sessionId"].as_str() == Some(session)) =>
+            {
+                return Ok(LoadOutcome::Crashed);
+            }
+            Ok(event)
+                if event.method == "Page.javascriptDialogOpening"
+                    && event.session.as_deref() == Some(session)
+                    && event.params["type"] != "beforeunload" =>
+            {
+                let kind = event.params["type"].as_str().unwrap_or("alert").to_owned();
+                let message = event.params["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                return Ok(LoadOutcome::DialogOpened(JsDialog { kind, message }));
+            }
+            Ok(event)
+                if event.method == "Page.frameStartedLoading"
+                    && event.session.as_deref() == Some(session)
+                    && event.params["frameId"].as_str() == Some(target) =>
+            {
+                started_or_navigated = true;
+            }
+            Ok(event)
                 if event.method == "Page.frameNavigated"
                     && event.session.as_deref() == Some(session)
                     && event.params["frame"]["parentId"].is_null() =>
             {
+                started_or_navigated = true;
                 if let Some(next) = event.params["frame"]["loaderId"].as_str() {
                     next.clone_into(&mut loader);
                 }
@@ -589,13 +1098,23 @@ async fn load(
             Ok(event)
                 if event.method == "Page.lifecycleEvent"
                     && event.session.as_deref() == Some(session)
-                    && event.params["name"] == "load"
                     && event.params["loaderId"] == loader =>
             {
-                return Ok(true);
+                started_or_navigated = true;
+                if event.params["name"] == "load" {
+                    return Ok(LoadOutcome::Loaded);
+                }
+            }
+            Ok(event)
+                if started_or_navigated
+                    && event.method == "Page.frameStoppedLoading"
+                    && event.session.as_deref() == Some(session)
+                    && event.params["frameId"].as_str() == Some(target) =>
+            {
+                return Ok(LoadOutcome::Stopped);
             }
             Ok(_) | Err(RecvError::Lagged(_)) => {}
-            Err(RecvError::Closed) => return Ok(false),
+            Err(RecvError::Closed) => return Ok(LoadOutcome::TimedOut),
         }
     }
 }

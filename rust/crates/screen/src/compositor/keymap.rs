@@ -19,6 +19,18 @@ const US_LAYOUT: &str = r#"xkb_keycodes { include "evdev+aliases(qwerty)" };
 /// Keycodes above this can confuse apps that still think in X11 terms.
 const LAST_X11_KEYCODE: u32 = 255;
 
+/// End of the standard main keyboard block (`<ESC>` = 9 through `<CAPS>` = 66).
+/// Indexing this block before extended/keypad/inet keys ensures every US ASCII
+/// symbol maps to its real physical US key (e.g. `Shift+<AE04>` for `$`,
+/// `Shift+<AE09>` for `(`, `Shift+<AB08>` for `<`) rather than extended keys.
+const MAIN_BLOCK_MAX: u32 = 66;
+
+/// Unused XKB key names (`<= LAST_X11_KEYCODE`) whose evdev codes map to
+/// printable DOM codes (`IntlRo`, `IntlYen`) in Chromium/Ozone. Other unused
+/// slots (`<JPCM>`, `<I120>`, `<I149>`...) map to non-printable DomCodes and
+/// are silently dropped by Chromium.
+const PRINTABLE_SPARES: &[&str] = &["AB11", "AE13"];
+
 /// A key that types a symbol, and whether it needs Shift for it.
 #[derive(Clone, Copy, Debug)]
 pub struct Key {
@@ -43,11 +55,22 @@ impl Keymap {
         let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
         let us = Compiled::new(&context, &source(&[], &[]))?;
         let keymap = &us.keymap;
-        let spare = (keymap.min_keycode().raw()..=keymap.max_keycode().raw().min(LAST_X11_KEYCODE))
+        let all_spare: Vec<String> = (keymap.min_keycode().raw()
+            ..=keymap.max_keycode().raw().min(LAST_X11_KEYCODE))
             .map(Keycode::new)
             .filter(|code| keymap.num_layouts_for_key(*code) == 0)
             .filter_map(|code| keymap.key_get_name(code).map(str::to_owned))
             .collect();
+        let printable: Vec<String> = all_spare
+            .iter()
+            .filter(|name| PRINTABLE_SPARES.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        let spare = if printable.is_empty() {
+            all_spare
+        } else {
+            printable
+        };
         let shift = us
             .find(Keysym::from(xkb::keysyms::KEY_Shift_L))
             .ok_or("the US keymap has no Shift key")?
@@ -129,12 +152,16 @@ impl Compiled {
         let mut shifted = xkb::State::new(&keymap);
         let shift = 1 << keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
         shifted.update_mask(shift, 0, 0, 0, 0, 0);
-        let codes = keymap.min_keycode().raw()..=keymap.max_keycode().raw();
+        let min = keymap.min_keycode().raw();
+        let max = keymap.max_keycode().raw().min(LAST_X11_KEYCODE);
+        let main_end = max.min(MAIN_BLOCK_MAX);
         let mut lookup = HashMap::with_capacity(256);
-        for (shift, state) in [(false, &plain), (true, &shifted)] {
-            for code in codes.clone().map(Keycode::new) {
-                if let [sym] = state.key_get_syms(code) {
-                    lookup.entry(*sym).or_insert(Key { code, shift });
+        for range in [min..=main_end, (main_end + 1)..=max] {
+            for (shift, state) in [(false, &plain), (true, &shifted)] {
+                for code in range.clone().map(Keycode::new) {
+                    if let [sym] = state.key_get_syms(code) {
+                        lookup.entry(*sym).or_insert(Key { code, shift });
+                    }
                 }
             }
         }

@@ -111,7 +111,8 @@ if [ -z "$FROM" ]; then
   info "2. enable the systemd user socket hypr-computer.socket (no sudo)"
   info "3. run a self-check (it clicks nothing and types no text); if it fails, put back what was there"
   info "4. register the MCP server with: ${CLIENTS:-no clients}, and point any registered one at it"
-  [ "$PYTHON" = 1 ] && info "5. replace the Python version in $OLD, keeping your saved browser profiles"
+  info "5. install the built-in agent skill into ~/.agents/skills and your agents' skill folders"
+  [ "$PYTHON" = 1 ] && info "6. replace the Python version in $OLD, keeping your saved browser profiles"
   if [ "$DRY" = 1 ]; then info "[dry-run] nothing was changed"; exit 0; fi
   if [ "$YES" = 0 ]; then
     ( : </dev/tty ) 2>/dev/null || die "no terminal to confirm on; re-run with --yes"
@@ -158,7 +159,7 @@ fi
 step "The hypr-computer command"
 mkdir -p "$BIN"
 ln -sfn "$LIB/hypr-computer" "$BIN/hypr-computer"
-info "$BIN/hypr-computer (update, uninstall, check, watch, stop, resume, take, give, allow, profile, log, version)"
+info "$BIN/hypr-computer (update, uninstall, check, watch, stop, resume, take, give, allow, profile, skill, log, version)"
 case ":$PATH:" in *":$BIN:"*) ;; *) warn "$BIN is not on your PATH; add it to use the command" ;; esac
 
 FAILED=() STRANDED=()
@@ -191,6 +192,9 @@ if agent claude plugin list 2>/dev/null | grep -q "hypr-computer@hypr-computer";
   agent claude plugin update hypr-computer@hypr-computer | sed 's/^/    /' || warn "can't update the Claude Code plugin"
 fi
 
+step "Agent skill"
+install_skill
+
 # The new version passed its self-check and every client points at it: from
 # here on it stays, even if removing the Python version is cut short.
 TXN=committed
@@ -216,13 +220,28 @@ die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 uninstall() {
   local runtime="$XDG_RUNTIME_DIR/hypr-computer" link="$BIN/hypr-computer"
   local profiles="${XDG_DATA_HOME:-$HOME/.local/share}/hypr-computer/profiles"
-  local units=() files=() plan=() left=() f out ours=0 enabled=0 ans
+  local units=() files=() plan=() left=() skill_links=() f out ours=0 enabled=0 ans lib_real p
+  local skill_candidates=(
+    "$HOME/.agents/skills/hypr-computer"
+    "$HOME/.claude/skills/hypr-computer"
+    "${CODEX_HOME:-$HOME/.codex}/skills/hypr-computer"
+    "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/hypr-computer"
+    "$HOME/.gemini/skills/hypr-computer"
+    "$HOME/.gemini/config/skills/hypr-computer"
+    "$HOME/.cursor/skills/hypr-computer"
+  )
+  lib_real=$(readlink -m "$LIB")
   for f in "$UNITS/hypr-computer.socket" "$UNITS/hypr-computer.service"; do [ -e "$f" ] && units+=("$f"); done
   systemctl --user is-enabled --quiet hypr-computer.socket 2>/dev/null && enabled=1
   # The link is ours only if it leads into $LIB; anything else there is the user's.
   if [ -L "$link" ]; then
-    case "$(readlink -m "$link")" in "$(readlink -m "$LIB")"/*) ours=1 ;; esac
+    case "$(readlink -m "$link")" in "$lib_real"/*) ours=1 ;; esac
   fi
+  for f in "${skill_candidates[@]}"; do
+    if [ -L "$f" ]; then
+      case "$(readlink -m "$f")" in "$lib_real"/*) skill_links+=("$f") ;; esac
+    fi
+  done
   for f in "$(client_file codex)" "$(client_file opencode)" "$(client_file gemini)" "$(client_file antigravity)" "$(client_file cursor)"; do
     has_entry "$f" && files+=("$f")
   done
@@ -231,6 +250,9 @@ uninstall() {
   [ -e "$runtime" ] && plan+=("$runtime")
   [ -e "$LIB" ] && plan+=("$LIB")
   [ "$ours" = 1 ] && plan+=("$link")
+  if [ "${#skill_links[@]}" -gt 0 ]; then
+    for f in "${skill_links[@]}"; do plan+=("$f"); done
+  fi
   has_agent claude && plan+=("claude's hypr-computer server, if it has one")
   for f in "${files[@]}"; do plan+=("the hypr-computer server in $f"); done
 
@@ -278,6 +300,20 @@ uninstall() {
     if [ -e "$f" ]; then left+=("$f"); else info "removed $f"; fi
   done
   if [ "$ours" = 1 ]; then rm -f "$link" && info "removed $link"; fi
+  if [ "${#skill_links[@]}" -gt 0 ]; then
+    for f in "${skill_links[@]}"; do
+      if rm -f "$f"; then
+        info "removed $f"
+        p=$(dirname "$f")
+        rmdir "$p" 2>/dev/null || true
+        if [ "$p" = "$HOME/.agents/skills" ]; then
+          rmdir "$HOME/.agents" 2>/dev/null || true
+        fi
+      else
+        left+=("$f")
+      fi
+    done
+  fi
 
   keep_note "$profiles"
   if [ "${#left[@]}" -gt 0 ]; then
@@ -364,6 +400,7 @@ detect() {
 same_files() {
   local f
   for f in "${BINARIES[@]}" install.sh; do cmp -s "$1/$f" "$LIB/$f" || return 1; done
+  [ -f "$LIB/skills/hypr-computer/SKILL.md" ] || return 1
 }
 
 # What install_files and install_units change, kept in $TMP/before so a
@@ -374,6 +411,11 @@ remember() {
   local f d c
   mkdir -p "$TMP/before"
   KEPT=() MADE=() REMEMBERED=new
+  SKILL_HAD=0 SKILL_MADE_LINKS=() SKILL_MADE_DIRS=()
+  if [ -f "$LIB/skills/hypr-computer/SKILL.md" ]; then
+    cp -p "$LIB/skills/hypr-computer/SKILL.md" "$TMP/before/SKILL.md"
+    SKILL_HAD=1
+  fi
   for f in "${BINARIES[@]/#/$LIB/}" "$LIB/install.sh" "$UNITS/hypr-computer.socket" "$UNITS/hypr-computer.service"; do
     KEPT+=("$f")
     if [ -e "$f" ]; then cp -p "$f" "$TMP/before/$(basename "$f")"; REMEMBERED=update; fi
@@ -417,6 +459,24 @@ roll_back() {
   done
   # A copy cut short.
   rm -f "$LIB"/.*.hypr-computer-new
+  rm -f "$LIB/skills/hypr-computer/.SKILL.md.hypr-computer-new"
+  if [ "${SKILL_HAD:-0}" = 1 ]; then
+    mkdir -p "$LIB/skills/hypr-computer"
+    put_back "$TMP/before/SKILL.md" "$LIB/skills/hypr-computer/SKILL.md"
+  else
+    rm -rf "$LIB/skills"
+  fi
+  if [ "${#SKILL_MADE_LINKS[@]}" -gt 0 ]; then
+    for f in "${SKILL_MADE_LINKS[@]}"; do
+      rm -f "$f" 2>/dev/null || warn "can't remove $f"
+    done
+  fi
+  if [ "${#SKILL_MADE_DIRS[@]}" -gt 0 ]; then
+    local i
+    for ((i=${#SKILL_MADE_DIRS[@]}-1; i>=0; i--)); do
+      rmdir "${SKILL_MADE_DIRS[i]}" 2>/dev/null || true
+    done
+  fi
   # The command. The link this install made goes before the user's own file
   # comes back, so nothing is written through it.
   case "$LINK" in
@@ -497,6 +557,88 @@ install_files() {
     chmod "$mode" "$tmp" && mv -f "$tmp" "$LIB/$f" || die "can't put $f in $LIB"
   done
   info "${BINARIES[*]} and install.sh"
+}
+
+# Writes the built-in agent skill into $LIB/skills/hypr-computer/SKILL.md and
+# links it into ~/.agents/skills and each present or registered client's skills
+# folder without overwriting user-owned skills.
+install_skill() {
+  local src="$LIB/skills/hypr-computer"
+  local tmp="$src/.SKILL.md.hypr-computer-new"
+  local codex_dir="${CODEX_HOME:-$HOME/.codex}"
+  local opencode_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  mkdir -p "$src"
+  if ! "$LIB/hypr-computer" skill print >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    warn "could not write agent skill in $src"
+    return 0
+  fi
+  if ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$src/SKILL.md"; then
+    rm -f "$tmp"
+    warn "could not write agent skill in $src"
+    return 0
+  fi
+  info "$src/SKILL.md"
+  link_skill "$HOME/.agents/skills/hypr-computer"
+  if [ -d "$HOME/.claude" ] || [[ ",$CLIENTS," == *",claude,"* ]]; then
+    link_skill "$HOME/.claude/skills/hypr-computer"
+  fi
+  if [ -d "$codex_dir" ] || [[ ",$CLIENTS," == *",codex,"* ]]; then
+    link_skill "$codex_dir/skills/hypr-computer"
+  fi
+  if [ -d "$opencode_dir" ] || [[ ",$CLIENTS," == *",opencode,"* ]]; then
+    link_skill "$opencode_dir/skills/hypr-computer"
+  fi
+  if [ -d "$HOME/.gemini" ] || [[ ",$CLIENTS," == *",gemini,"* ]]; then
+    link_skill "$HOME/.gemini/skills/hypr-computer"
+  fi
+  if [ -d "$HOME/.gemini/antigravity-cli" ] || [ -d "$HOME/.gemini/config" ] || [ -f "$HOME/.gemini/config/mcp_config.json" ] || [[ ",$CLIENTS," == *",antigravity,"* ]]; then
+    link_skill "$HOME/.gemini/config/skills/hypr-computer"
+  fi
+  if [ -d "$HOME/.cursor" ] || [[ ",$CLIENTS," == *",cursor,"* ]]; then
+    link_skill "$HOME/.cursor/skills/hypr-computer"
+  fi
+  return 0
+}
+
+# Links $LIB/skills/hypr-computer at `$1`, recording new dirs/links for rollback
+# and skipping any non-hypr-computer entry or read-only directory.
+link_skill() {
+  local dst=$1 src="$LIB/skills/hypr-computer"
+  if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
+    return 0
+  fi
+  if [ -e "$dst" ] || [ -L "$dst" ]; then
+    case "$(readlink -m "$dst")" in
+      "$(readlink -m "$LIB")"/*) ;;
+      *) warn "$dst already exists (not hypr-computer's); left as it is"; return 0 ;;
+    esac
+  fi
+  local missing=() cur parent i
+  parent=$(dirname "$dst")
+  cur=$parent
+  while [ ! -e "$cur" ] && [ "$cur" != "$HOME" ] && [ "$cur" != / ]; do
+    missing+=("$cur")
+    cur=$(dirname "$cur")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    for ((i=${#missing[@]}-1; i>=0; i--)); do
+      SKILL_MADE_DIRS+=("${missing[i]}")
+    done
+    if ! mkdir -p "$parent" 2>/dev/null; then
+      warn "could not create $parent for agent skill"
+      return 0
+    fi
+  fi
+  if [ ! -L "$dst" ]; then
+    SKILL_MADE_LINKS+=("$dst")
+  fi
+  if ! ln -sfn "$src" "$dst" 2>/dev/null; then
+    warn "could not link agent skill at $dst"
+    return 0
+  fi
+  info "linked $dst"
+  return 0
 }
 
 SOCKET_UNIT='[Unit]

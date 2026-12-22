@@ -38,6 +38,7 @@ fn handshake_then_the_tool_list() {
             "controls",
             "read_screen",
             "press_control",
+            "release_screen",
             "desktop_screenshot",
             "desktop_windows",
             "batch"

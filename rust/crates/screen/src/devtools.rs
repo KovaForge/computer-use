@@ -23,6 +23,10 @@ const ANSWER_TIME: Duration = Duration::from_secs(15);
 const EVENTS: usize = 4096;
 /// The largest message read; a page's events are far smaller.
 const MAX_MESSAGE: usize = 64 << 20;
+/// Capacity above which a drained read buffer is shrunk back down so a single
+/// large CDP response (such as `Accessibility.getFullAXTree`) does not
+/// permanently pin a multi-MB allocation.
+const BUFFER_SHRINK_THRESHOLD: usize = 64 << 10;
 
 /// The event every listener gets once the browser has closed its end.
 pub(crate) const CLOSED: &str = "hypr-computer.closed";
@@ -171,6 +175,19 @@ fn gone() -> ScreenError {
     ScreenError("the browser has exited".to_owned())
 }
 
+/// Drains `pos` consumed bytes from `buffer` and shrinks any oversized
+/// capacity once the remaining unread prefix fits within the steady-state
+/// threshold.
+fn drain_and_shrink(buffer: &mut Vec<u8>, pos: usize) {
+    if pos == 0 {
+        return;
+    }
+    buffer.drain(..pos);
+    if buffer.len() <= BUFFER_SHRINK_THRESHOLD && buffer.capacity() > BUFFER_SHRINK_THRESHOLD {
+        buffer.shrink_to(BUFFER_SHRINK_THRESHOLD);
+    }
+}
+
 /// Reads the browser's messages until it closes its end: answers go to who
 /// is waiting for them, events to every listener. Then nothing is waited
 /// for any more.
@@ -182,18 +199,19 @@ async fn read(
     let mut buffer = Vec::new();
     let mut chunk = vec![0; 64 << 10];
     while let Ok(n @ 1..) = from.read(&mut chunk).await {
+        let old_len = buffer.len();
         buffer.extend_from_slice(&chunk[..n]);
         let mut pos = 0;
-        while let Some(rel) = buffer[pos..].iter().position(|b| *b == 0) {
-            let end = pos + rel;
+        let mut scan = old_len;
+        while let Some(rel) = buffer[scan..].iter().position(|b| *b == 0) {
+            let end = scan + rel;
             if let Ok(message) = serde_json::from_slice::<Value>(&buffer[pos..end]) {
                 deliver(message, &waiting, &events);
             }
             pos = end + 1;
+            scan = pos;
         }
-        if pos > 0 {
-            buffer.drain(..pos);
-        }
+        drain_and_shrink(&mut buffer, pos);
         if buffer.len() > MAX_MESSAGE {
             break;
         }
@@ -208,24 +226,40 @@ async fn read(
     });
 }
 
-fn deliver(message: Value, waiting: &Mutex<Option<Waiting>>, events: &broadcast::Sender<Event>) {
-    if let Some(id) = message["id"].as_u64() {
+fn deliver(
+    mut message: Value,
+    waiting: &Mutex<Option<Waiting>>,
+    events: &broadcast::Sender<Event>,
+) {
+    let Some(obj) = message.as_object_mut() else {
+        return;
+    };
+    if let Some(id) = obj.get("id").and_then(Value::as_u64) {
         let answer = waiting
             .lock()
             .ok()
             .and_then(|mut w| w.as_mut().and_then(|w| w.remove(&id)));
         if let Some(answer) = answer {
-            let result = match message.get("error") {
-                Some(error) => Err(error["message"].as_str().unwrap_or("").to_owned()),
-                None => Ok(message["result"].clone()),
+            let result = match obj.remove("error") {
+                Some(Value::Object(mut error)) => match error.remove("message") {
+                    Some(Value::String(msg)) => Err(msg),
+                    _ => Err(String::new()),
+                },
+                Some(_) => Err(String::new()),
+                None => Ok(obj.remove("result").unwrap_or(Value::Null)),
             };
             let _ = answer.send(result);
         }
-    } else if let Some(method) = message["method"].as_str() {
+    } else if let Some(Value::String(method)) = obj.remove("method") {
+        let params = obj.remove("params").unwrap_or(Value::Null);
+        let session = match obj.remove("sessionId") {
+            Some(Value::String(session)) => Some(session),
+            _ => None,
+        };
         let _ = events.send(Event {
-            method: method.to_owned(),
-            params: message["params"].clone(),
-            session: message["sessionId"].as_str().map(str::to_owned),
+            method,
+            params,
+            session,
         });
     }
 }

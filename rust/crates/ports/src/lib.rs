@@ -126,6 +126,9 @@ pub enum Action {
     Type(String),
     /// Presses a key combination, like `ctrl+shift+t`, and lets go of it.
     Key(String),
+    /// Presses a key combination, holds it for `hold_ms` milliseconds, and
+    /// lets go of it.
+    KeyHold { combo: String, hold_ms: u32 },
     /// Moves the pointer to `at`, then turns the wheel `down` notches down
     /// and `right` notches right; negative is up or left.
     Scroll { at: Point, down: i32, right: i32 },
@@ -324,6 +327,10 @@ pub enum UserInput {
     Key { escape: bool },
     /// Anything else: motion, a release, scroll.
     Other,
+    /// The live view window closed or disconnected (not a user input to
+    /// forward or drop; notifies the daemon so a future tool call can reopen
+    /// the view).
+    ViewClosed,
 }
 
 /// What a screen's live view is told by the daemon.
@@ -354,6 +361,11 @@ pub trait ScreenProcess: Screen {
     /// Opens the screen's live view, a window called `title` on the user's
     /// desktop. It closes when the screen does.
     fn open_view(&self, title: String) -> BoxFuture<'_, Result<(), ScreenError>>;
+    /// Closes the screen's live view window on the user's desktop without
+    /// ending the screen or session. No-op when no view is open.
+    fn close_view(&self) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(async { Ok(()) })
+    }
     /// The next input the user gave in the live view, in order; `None` once
     /// the screen can report no more. Each must be answered with
     /// `ViewNotice::Forward` or `ViewNotice::Drop`, in order.

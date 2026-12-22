@@ -19,7 +19,7 @@ impl Tool for LaunchApp {
             "properties": {
                 "app": {
                     "type": "string",
-                    "description": "The program: a name on PATH, like foot or chromium, or a path.",
+                    "description": "The program: a name on PATH, like foot or pinta, or a path.",
                 },
                 "args": {
                     "type": "array",

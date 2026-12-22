@@ -42,9 +42,23 @@ const KEY_ESC: u32 = 1;
 #[derive(Clone, Copy, Debug)]
 enum Raw {
     Motion(Point),
-    Button { code: u32, pressed: bool, at: Point },
-    Axis { axis: Axis, value: f64, at: Point },
-    Key { code: u32, pressed: bool },
+    Button {
+        code: u32,
+        pressed: bool,
+        at: Point,
+    },
+    Axis {
+        axis: Axis,
+        value: f64,
+        at: Point,
+    },
+    Key {
+        code: u32,
+        pressed: bool,
+    },
+    /// A synthetic or superseded input whose daemon reply (`forward`/`drop`)
+    /// must be consumed in order without delivering anything to the screen.
+    Ignore,
 }
 
 impl Raw {
@@ -193,6 +207,13 @@ impl State {
                 self.user.undecided.pop_front();
             }
             ViewNotice::TakenOver => {
+                if self.view.is_none() {
+                    // The view closed before this take-over took effect; hand
+                    // the screen back so the session isn't left taken over
+                    // without a view.
+                    self.request_hand_back();
+                    return;
+                }
                 self.user.has_screen = true;
                 self.show_banner(true);
                 self.join_clipboards();
@@ -215,7 +236,7 @@ impl State {
     /// Opening the view never waits: the user may have closed it. (The
     /// daemon asks one thing at a time, so it comes with nothing deferred.)
     pub fn request(&mut self, request: Incoming) {
-        let view = matches!(request, Ok(Request::View(_)));
+        let view = matches!(request, Ok(Request::View(_) | Request::CloseView));
         if !view && (self.user.has_screen || !self.user.deferred.is_empty() || self.reading_user())
         {
             self.user.deferred.push_back(request);
@@ -272,9 +293,68 @@ impl State {
         self.user.undecided.push_back(raw);
     }
 
+    /// The live view is closing (user closed it or the desktop disconnected).
+    /// Suppresses any pending inputs from that view, notifies the daemon that
+    /// the view closed (#253), and if the user currently holds the screen,
+    /// releases held keys/buttons, parts clipboards, clears `has_screen`, and
+    /// asks the daemon to hand the screen back (via the double-Escape protocol
+    /// signal) before the view is dropped (#245).
+    pub fn view_closed(&mut self, notify: bool) {
+        for raw in &mut self.user.undecided {
+            *raw = Raw::Ignore;
+        }
+        if notify {
+            self.notify_view_closed();
+        }
+        if std::mem::replace(&mut self.user.has_screen, false) {
+            self.part_clipboards();
+            self.user.handed_back = Some(Instant::now());
+            self.release_user();
+            self.request_hand_back();
+            self.answer_deferred();
+        }
+    }
+
+    /// Tells the daemon the live view closed so a subsequent tool call on this
+    /// session can silently reopen it on the views workspace. Does not push to
+    /// `undecided` because the daemon does not answer `ViewClosed` with
+    /// `Forward`/`Drop`.
+    fn notify_view_closed(&mut self) {
+        let Some(link) = &mut self.user.link else {
+            return;
+        };
+        if link
+            .write_all(input_line(UserInput::ViewClosed).as_bytes())
+            .is_err()
+        {
+            self.unlink_user();
+        }
+    }
+
+    /// Tells the daemon to hand the screen back using the same double-Escape
+    /// signal as pressing Escape twice in the view. Pushing `Raw::Ignore` keeps
+    /// `undecided` aligned 1:1 with the daemon's `forward`/`drop` replies while
+    /// ensuring no synthetic Escape reaches the agent's app.
+    fn request_hand_back(&mut self) {
+        let escape = input_line(UserInput::Key { escape: true });
+        for _ in 0..2 {
+            let Some(link) = &mut self.user.link else {
+                return;
+            };
+            if link.write_all(escape.as_bytes()).is_err() {
+                self.unlink_user();
+                return;
+            }
+            self.user.undecided.push_back(Raw::Ignore);
+        }
+    }
+
     /// Gives the screen an input the daemon let through. A release only if
     /// it gave the press.
     fn give_user(&mut self, raw: Raw) {
+        if matches!(raw, Raw::Ignore) {
+            return;
+        }
         self.give_user_input(raw);
         self.input_given();
     }
@@ -312,6 +392,7 @@ impl State {
                 }
                 self.user_key(code, pressed);
             }
+            Raw::Ignore => {}
         }
     }
 
