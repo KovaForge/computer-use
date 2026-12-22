@@ -78,7 +78,7 @@ const A11Y_VARS: &[(&str, &str)] = &[
 impl ScreenChild {
     pub(crate) async fn start_app(&self, app: AppCommand) -> Result<Launched, ScreenError> {
         let _ = self.ensure_bus().await;
-        let command = self.app_command(&app.program, &app.args)?;
+        let command = self.app_command_with_env(&app.program, &app.args, &app.env)?;
         self.run_app(command, &name_of(&app.program)).await
     }
 
@@ -89,6 +89,18 @@ impl ScreenChild {
         program: impl AsRef<OsStr>,
         args: &[String],
     ) -> Result<Command, ScreenError> {
+        self.app_command_with_env(program, args, &[])
+    }
+
+    /// FORK PATCH: #4: applies validated extra env vars before the sandbox,
+    /// Wayland, accessibility, and proxy variables so callers can never
+    /// override them.
+    pub(crate) fn app_command_with_env(
+        &self,
+        program: impl AsRef<OsStr>,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<Command, ScreenError> {
         let runtime = self.app_runtime_dir();
         match DirBuilder::new().mode(0o700).create(&runtime) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
@@ -97,6 +109,9 @@ impl ScreenChild {
             _ => {}
         }
         let mut command = Command::new(program);
+        for (name, value) in env {
+            command.env(name, value);
+        }
         command
             .args(args)
             .env("WAYLAND_DISPLAY", self.socket())

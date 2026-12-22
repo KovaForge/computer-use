@@ -57,6 +57,8 @@ pub struct AppCommand {
     /// A name to look up on `PATH`, or a path.
     pub program: String,
     pub args: Vec<String>,
+    /// FORK PATCH: #4: validated extra environment variables for the app.
+    pub env: Vec<(String, String)>,
 }
 
 /// What became of an app started on a screen.

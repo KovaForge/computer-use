@@ -3,7 +3,7 @@
 use ports::{Action, BoxFuture, Screen};
 use serde_json::{Map, Value, json};
 
-use crate::args;
+use crate::args::{self, invalid};
 use crate::registry::{CallError, Tool, ToolOutput, ToolSpec};
 
 pub struct Scroll;
@@ -56,7 +56,19 @@ impl Tool for Scroll {
             let at = args::point(&args, "x", "y")?;
             let names = DIRECTIONS.map(|(name, _)| name);
             let direction = args::choice(&args, "direction", "down", &names)?;
-            let amount = args::count(&args, "amount", 3, (1, 50))?;
+            // FORK PATCH: #4: give a clear direction hint for negative/zero amount.
+            let amount = match args.get("amount") {
+                Some(value)
+                    if value.as_i64().is_some_and(|n| n <= 0)
+                        || value.as_f64().is_some_and(|n| n <= 0.0) =>
+                {
+                    return Err(invalid(format!(
+                        "`amount` must be a positive whole number from 1 to 50, not {value}; \
+                         use `direction` (up, down, left, right) with a positive `amount`"
+                    )));
+                }
+                _ => args::count(&args, "amount", 3, (1, 50))?,
+            };
             let (down, right) = DIRECTIONS
                 .iter()
                 .find(|(name, _)| *name == direction)
