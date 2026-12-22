@@ -7,11 +7,19 @@ mod agent_display;
 mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
+mod check_permissions;
 mod click;
 mod clipboard;
+mod cursor_tools;
+pub(crate) mod desktop_pointer_guard;
 mod double_click;
 mod drag;
+mod get_config;
+mod get_cursor_position;
+mod get_desktop_state;
+pub(crate) mod get_screen_size;
 mod get_window_state;
+pub(crate) mod health_report;
 mod hotkey;
 mod invoke_menu;
 mod kill_app;
@@ -20,31 +28,17 @@ mod list_apps;
 mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
-mod press_key;
-mod right_click;
-mod scroll;
-mod set_value;
-pub(crate) mod set_window_frame;
-mod type_text;
-// `screenshot` / `screenshot_compat` modules removed in PR #1692 —
-// `get_window_state` capture_mode:"vision" is the canonical screenshot
-// path. The capture functions they wrapped (ScreenCaptureKit, CGWindow,
-// etc.) live elsewhere under CuaDriverCore::Capture and are reached
-// through GetWindowStateTool.
-mod check_permissions;
-mod cursor_tools;
-mod desktop_pointer_guard;
-mod get_accessibility_tree;
-mod get_config;
-mod get_cursor_position;
-mod get_desktop_state;
-pub(crate) mod get_screen_size;
-pub(crate) mod health_report;
 mod move_cursor;
 mod page;
 mod pixel_route;
+mod press_key;
 pub(crate) mod px_frame;
+mod right_click;
+mod scroll;
 mod set_config;
+mod set_value;
+pub(crate) mod set_window_frame;
+mod type_text;
 mod zoom;
 
 use cua_driver_core::{
@@ -958,11 +952,8 @@ pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationL
     }
 }
 
-/// Finish the post-action observation window and release the wildcard
-/// focus-steal lease. The observation bound is a daemon-launch setting
-/// (`CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` / `CUA_DRIVER_WINDOW_CHANGE_POLL_MS`),
-/// never a per-call argument: every ingress strips `_`-prefixed arguments, so
-/// a tool call cannot shorten focus protection for itself.
+/// Finish the synchronous report. The host controls the suppression
+/// deadline through `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`.
 pub(crate) async fn finish_window_observation(
     snapshot: crate::window_change_detector::Snapshot,
 ) -> crate::window_change_detector::Changes {
@@ -1042,9 +1033,8 @@ pub(crate) async fn focus_by_pixel(
             return Ok(true);
         }
     } else if !foreground {
-        return Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "focus pixel-click at ({x:.0},{y:.0}) failed."
-        )));
+        // Keep ClickTool's refusal code, reason, and recovery guidance.
+        return Err(focus);
     }
 
     // Some renderer surfaces do not expose a usable AX focus action. The
@@ -1066,9 +1056,8 @@ pub(crate) async fn focus_by_pixel(
         .invoke(click_args)
         .await;
     if focus.is_error == Some(true) {
-        return Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "focus pixel-click at ({x:.0},{y:.0}) failed."
-        )));
+        // Keep ClickTool's refusal code, reason, and recovery guidance.
+        return Err(focus);
     }
     // Let the renderer register focus before the keystrokes.
     await_pixel_focus(pid, window_id, x, y).await;
@@ -1096,6 +1085,312 @@ fn focus_click_args(
         args[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
     }
     args
+}
+
+#[cfg(test)]
+mod pixel_focus_refusal_tests {
+    use super::*;
+    use crate::ax::snapshot::AxSnapshot;
+    use cua_driver_core::authorization::PermissionMode;
+    use cua_driver_core::protocol::{Content, ToolResult};
+    use cua_driver_core::session_authorization::{
+        EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
+    };
+    use cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
+    use cua_driver_core::tool::{Tool, ToolDef};
+    use std::time::Duration;
+
+    fn unrestricted_context() -> Arc<EffectiveAuthorizationContext> {
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Unrestricted],
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        SessionAuthorizationRegistry::with_ceiling(ceiling)
+            .compatibility_context(PermissionMode::Unrestricted, None)
+            .unwrap()
+    }
+
+    fn first_text(result: &ToolResult) -> &str {
+        result
+            .content
+            .iter()
+            .find_map(|content| match content {
+                Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("error text")
+    }
+
+    struct SeedSnapshotTool {
+        def: ToolDef,
+        state: Arc<ToolState>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for SeedSnapshotTool {
+        fn def(&self) -> &ToolDef {
+            &self.def
+        }
+
+        async fn invoke(&self, args: serde_json::Value) -> ToolResult {
+            let pid = args["pid"].as_i64().expect("pid") as i32;
+            let wid = args["window_id"].as_u64().expect("window_id");
+            let session_id = args.get("_session_id").and_then(serde_json::Value::as_str);
+            self.state
+                .snapshots
+                .publish_for_session(pid, wid, AxSnapshot::from_nodes(&[]), session_id, Some(1.0))
+                .expect("snapshot published");
+            ToolResult::text("seeded")
+        }
+    }
+
+    fn test_registry(state: Arc<ToolState>) -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register_session_tools();
+        registry.register(Box::new(SeedSnapshotTool {
+            def: ToolDef {
+                name: "get_window_state".to_owned(),
+                description: "seed a test screenshot snapshot for the dispatched session"
+                    .to_owned(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pid": {"type": "integer"},
+                        "window_id": {"type": "integer"},
+                        "session": {"type": "string"},
+                    },
+                    "required": ["pid", "window_id"],
+                }),
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            state: state.clone(),
+        }));
+        registry.register(Box::new(click::ClickTool::new(state.clone())));
+        registry.register(Box::new(type_text::TypeTextTool::new(state)));
+        registry
+    }
+
+    #[tokio::test]
+    async fn keyboard_pixel_focus_preserves_the_click_refusal_in_both_delivery_modes() {
+        // No real window, snapshot, or input: both click rungs must refuse
+        // screenshot coordinates before attempting any native delivery.
+        let state = Arc::new(ToolState::new(false, true, None));
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+        for foreground in [false, true] {
+            let expected = click::ClickTool::new(state.clone())
+                .invoke(serde_json::json!({
+                    "pid": pid, "window_id": wid, "x": 12, "y": 34,
+                    "delivery_mode": if foreground { "foreground" } else { "background" },
+                    "action": if foreground { "press" } else { "focus" },
+                    "session": "pixel-focus-refusal",
+                }))
+                .await;
+            let structured = expected
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "screenshot_context_missing");
+            assert_eq!(structured["reason"], "window_never_read");
+            let actual = focus_by_pixel(
+                &state,
+                pid,
+                Some(wid),
+                12.0,
+                34.0,
+                foreground,
+                Some("pixel-focus-refusal".into()),
+                None,
+                false,
+                false,
+                None,
+            )
+            .await
+            .expect_err("unread screenshot coordinates must not reach keyboard delivery");
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "foreground={foreground}: preserve the entire refusal, including recovery guidance",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_pixel_focus_preserves_the_click_refusal_in_both_delivery_modes() {
+        // Native window pixels skip the screenshot-context gate and hit the
+        // live-frame refusal instead; both rungs must return it intact.
+        let state = Arc::new(ToolState::new(false, true, None));
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+        for foreground in [false, true] {
+            let mut click_args = serde_json::json!({
+                "pid": pid, "window_id": wid, "x": 12, "y": 34,
+                "delivery_mode": if foreground { "foreground" } else { "background" },
+                "action": if foreground { "press" } else { "focus" },
+                "session": "pixel-focus-refusal-native",
+            });
+            click_args[NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
+            let expected = click::ClickTool::new(state.clone())
+                .invoke(click_args)
+                .await;
+            let structured = expected
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "px_window_not_found");
+            let actual = focus_by_pixel(
+                &state,
+                pid,
+                Some(wid),
+                12.0,
+                34.0,
+                foreground,
+                Some("pixel-focus-refusal-native".into()),
+                None,
+                false,
+                true,
+                None,
+            )
+            .await
+            .expect_err("native pixels for a missing window must not reach keyboard delivery");
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "foreground={foreground}: preserve the native-pixel refusal verbatim",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn type_text_dispatch_preserves_pixel_focus_refusal_and_recovery_guidance() {
+        let state = Arc::new(ToolState::new(false, true, None));
+        let registry = test_registry(state);
+        let ctx = unrestricted_context();
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+
+        // Background without window_id reaches the background focus rung;
+        // foreground with window_id bypasses the background gate and reaches
+        // the foreground fallback rung.
+        for (foreground, window_id) in [(false, None), (true, Some(wid))] {
+            let delivery_mode = if foreground {
+                "foreground"
+            } else {
+                "background"
+            };
+            let action = if foreground { "press" } else { "focus" };
+            let mut click_args = serde_json::json!({
+                "pid": pid,
+                "x": 12,
+                "y": 34,
+                "delivery_mode": delivery_mode,
+                "action": action,
+                "session": format!("pixel-focus-click-{delivery_mode}"),
+            });
+            let mut type_args = serde_json::json!({
+                "pid": pid,
+                "x": 12,
+                "y": 34,
+                "text": "hello",
+                "delivery_mode": delivery_mode,
+                "session": format!("pixel-focus-type-{delivery_mode}"),
+            });
+            if let Some(id) = window_id {
+                click_args["window_id"] = serde_json::json!(id);
+                type_args["window_id"] = serde_json::json!(id);
+            }
+
+            let expected = registry
+                .invoke_with_context("click", click_args, ctx.clone())
+                .await;
+            let actual = registry
+                .invoke_with_context("type_text", type_args, ctx.clone())
+                .await;
+
+            assert_eq!(actual.is_error, Some(true), "delivery_mode={delivery_mode}");
+            assert!(
+                !first_text(&actual).contains("focus pixel-click"),
+                "delivery_mode={delivery_mode}: refusal text must not be masked: {}",
+                first_text(&actual),
+            );
+            let structured = actual
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "screenshot_context_missing");
+            assert_eq!(structured["reason"], "window_never_read");
+            assert!(
+                structured["hint"]
+                    .as_str()
+                    .is_some_and(|hint| !hint.is_empty()),
+                "delivery_mode={delivery_mode}: preserve producer hint",
+            );
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "delivery_mode={delivery_mode}: preserve the full dispatched refusal",
+            );
+        }
+
+        // Once a screenshot frame exists for the session, ClickTool refuses
+        // with px_window_not_found; keeping that structured payload intact lets
+        // ToolRegistry attach both hint and next_call.
+        let session = "pixel-focus-type-missing-window";
+        let seed = registry
+            .invoke_with_context(
+                "get_window_state",
+                serde_json::json!({ "pid": pid, "window_id": wid, "session": session }),
+                ctx.clone(),
+            )
+            .await;
+        assert_ne!(seed.is_error, Some(true));
+
+        let actual = registry
+            .invoke_with_context(
+                "type_text",
+                serde_json::json!({
+                    "pid": pid,
+                    "window_id": wid,
+                    "x": 12,
+                    "y": 34,
+                    "text": "hello",
+                    "delivery_mode": "foreground",
+                    "session": session,
+                }),
+                ctx,
+            )
+            .await;
+        assert_eq!(actual.is_error, Some(true));
+        assert!(
+            !first_text(&actual).contains("focus pixel-click"),
+            "refusal text must not be masked: {}",
+            first_text(&actual),
+        );
+        let structured = actual
+            .structured_content
+            .as_ref()
+            .expect("structured refusal");
+        assert_eq!(structured["code"], "px_window_not_found");
+        assert!(
+            structured["hint"]
+                .as_str()
+                .is_some_and(|hint| !hint.is_empty()),
+            "ToolRegistry must attach recovery hint for preserved refusal code",
+        );
+        assert_eq!(
+            structured["next_call"],
+            serde_json::json!({
+                "tool": "list_windows",
+                "arguments": { "pid": pid },
+            }),
+        );
+    }
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
@@ -1263,7 +1558,7 @@ pub fn config_file_path() -> std::path::PathBuf {
 
 /// Load `DriverConfig` from `~/.cua-driver/config.json`, falling back to
 /// defaults for any missing or unrecognised keys.  Called at MCP startup so
-/// that `cua-driver config set capture_mode vision` (CLI) carries over into
+/// that `cua-driver config set max_image_dimension 1024` carries over into
 /// the next MCP session without requiring a per-call `set_config`.
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
@@ -1276,8 +1571,6 @@ pub fn load_driver_config() -> DriverConfig {
         Ok(v) => v,
         Err(_) => return cfg, // malformed file — use defaults
     };
-    // `capture_mode` is per-call now; old on-disk `capture_mode` and
-    // `capture_scope` keys are intentionally inert.
     if let Some(v) = json.get("max_image_dimension").and_then(|v| v.as_u64()) {
         if let Ok(v32) = u32::try_from(v) {
             cfg.max_image_dimension = v32;
@@ -1287,7 +1580,8 @@ pub fn load_driver_config() -> DriverConfig {
     cfg
 }
 
-/// Convert native pixels from `get_desktop_state` into logical points.
+/// Convert uncapped native pixels from `get_desktop_state` into logical points.
+/// Capped coordinates are scaled back by `desktop_capture_scale` at dispatch.
 pub fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
     let ratio = get_screen_size::main_screen_size().map_or(1.0, |(_, _, s)| s);
     (x / ratio, y / ratio)
@@ -1315,14 +1609,9 @@ pub fn write_driver_config_key(key: &str, value: &serde_json::Value) -> Result<(
 
 /// Per-session config overrides layered over the global persisted `DriverConfig`.
 ///
-/// The cua-driver daemon is one shared process: every `cua-driver mcp` proxy
-/// connects to it and shares its `ToolState`. `DriverConfig` is therefore
-/// multi-tenant AND persisted to disk — so without session scoping, session A's
-/// `set_config capture_mode=vision` clobbers session B's value and flips the
-/// on-disk default under everyone. These overrides fix that: a named MCP session
-/// gets an in-memory, non-persisted override keyed by its `_session_id`; the
-/// anonymous session (CLI / one-shot `call`) still writes the shared global +
-/// disk. `None` fields mean "fall through to the global layer".
+/// Named MCP sessions get in-memory overrides keyed by `_session_id`.
+/// Anonymous CLI calls update the shared on-disk defaults. Missing fields
+/// inherit the global value.
 #[derive(Clone, Default)]
 pub struct ConfigOverrides {
     pub max_image_dimension: Option<u32>,
@@ -1538,11 +1827,9 @@ pub(crate) fn cursor_overlay_unavailable() -> cua_driver_core::protocol::ToolRes
     }))
 }
 
-/// Register all macOS tools into the registry. `compat` is retained for
-/// launch compatibility but currently has no effect on the tool surface.
+/// Register all macOS tools into the registry.
 pub fn register_all(
     registry: &mut ToolRegistry,
-    compat: bool,
     cursor_overlay_available: bool,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
@@ -1551,6 +1838,7 @@ pub fn register_all(
     // from elements no caller sets a timeout on, so one blocked app cannot
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
+    cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
         registry.guard_store(),
@@ -1714,11 +2002,6 @@ pub fn register_all(
         registry,
         Arc::new(clipboard::MacosClipboard::new()),
     );
-    // The standalone `screenshot` tool was removed in #1692. Window capture
-    // now comes from `get_window_state` (tree plus screenshot by default), while
-    // `get_desktop_state` handles explicit full-display capture. `capture_mode`
-    // is deprecated and ignored. `compat` no longer gates a tool swap here.
-    let _ = compat;
     registry.register(Box::new(get_screen_size::GetScreenSizeTool));
     registry.register(Box::new(get_desktop_state::GetDesktopStateTool::new(
         state.clone(),
@@ -1754,9 +2037,6 @@ pub fn register_all(
     ));
     registry.register(Box::new(get_config::GetConfigTool::new(state.clone())));
     registry.register(Box::new(set_config::SetConfigTool::new(state.clone())));
-    registry.register(Box::new(
-        get_accessibility_tree::GetAccessibilityTreeTool::new(state.clone()),
-    ));
     registry.register(Box::new(zoom::ZoomTool {
         state: state.clone(),
     }));
@@ -1773,7 +2053,7 @@ pub fn register_all(
         registry.protected_resource_ownership(),
     );
     cua_driver_core::browser::register_browser_tools(&browser_engine, registry);
-    // Recording / replay + session-lifecycle tools are platform-independent.
+    // Recording and session lifecycle tools are platform-independent.
     registry.register_recording_tools();
     registry.register_session_tools();
 }

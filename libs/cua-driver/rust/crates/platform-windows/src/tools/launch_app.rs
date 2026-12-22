@@ -124,6 +124,38 @@ fn should_restore_foreground_after_launch(shape: LaunchTargetShape) -> bool {
 /// than left behind.
 const STANDARD_USER_SHELL_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
+type ShellLaunch = (u32, Option<std::collections::HashSet<u64>>);
+
+fn is_explorer_launch_target(target: &str) -> bool {
+    let trimmed = target.trim().trim_matches('"');
+    if trimmed
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .starts_with(r"shell:appsfolder\microsoft.windows.explorer")
+    {
+        return true;
+    }
+    let file = trimmed.rsplit(['\\', '/']).next().unwrap_or("");
+    file.eq_ignore_ascii_case("explorer") || file.eq_ignore_ascii_case("explorer.exe")
+}
+
+fn windows_to_json(wins: &[crate::win32::WindowInfo]) -> Vec<serde_json::Value> {
+    let window_count = wins.len();
+    wins.iter()
+        .enumerate()
+        .map(|(position, w)| {
+            json!({
+                "window_id": w.hwnd,
+                "title": w.title,
+                "bounds": { "x": w.x, "y": w.y, "width": w.width, "height": w.height },
+                "layer": 0,
+                "z_index": z_index_from_front_to_back(window_count, position),
+                "is_on_screen": w.is_on_screen,
+            })
+        })
+        .collect()
+}
+
 pub struct LaunchAppTool;
 static LAUNCH_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
@@ -147,8 +179,8 @@ impl Tool for LaunchAppTool {
                 (full path to an executable). If both `name` and `path` are given, `path` wins. \
                 `urls` opens each URL in the default browser without activating it.\n\n\
                 Routing order: explicit `aumid` (or a `bundle_id` containing `!`) activates the \
-                packaged app via `IApplicationActivationManager::ActivateApplication`, returning \
-                the real packaged-process pid — required on Win11 for built-in apps like \
+                packaged app via `IApplicationActivationManager::ActivateApplication`, which \
+                captures the real packaged-process pid — required on Win11 for built-in apps like \
                 Notepad, Calculator, and Paint, which now ship as Microsoft Store packages \
                 where the legacy .exe in System32 is a ~7 KB stub that exits immediately. A \
                 plain `name` first attempts a `shell:AppsFolder` lookup; packaged matches use \
@@ -159,7 +191,9 @@ impl Tool for LaunchAppTool {
                 window has materialized yet (transient; rare), `windows` comes back empty — \
                 call `list_windows(pid)` explicitly a moment later. `bundle_id` in the \
                 response is set to the AUMID actually used for packaged-app launches and \
-                `null` for ShellExecuteEx launches.\n\n\
+                `null` for ShellExecuteEx launches. When `ApplicationFrameHost.exe` owns a \
+                packaged app's frame, `pid` is that shared host (pass it with the window_id) \
+                and `app_pid` is the launched app's own process.\n\n\
                 Windows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via \
                 LaunchServices; Windows has no LaunchServices, so `path` is the canonical form). \
                 The macOS-specific `webkit_inspector_port`, \
@@ -281,11 +315,6 @@ impl Tool for LaunchAppTool {
                     .collect()
             })
             .unwrap_or_default();
-        if args.get("cdp_debugging_port").is_some() {
-            return ToolResult::error(
-                cua_driver_core::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL,
-            );
-        }
         if launch_path_opt
             .as_deref()
             .into_iter()
@@ -479,7 +508,7 @@ impl Tool for LaunchAppTool {
         // ShellExecuteExW. Both branches still need to handle `urls`
         // (additional URLs always go through ShellExecuteExW since the
         // Start Menu doesn't activate by URL).
-        let pid = if let Some(aumid) = aumid_for_uwp.clone() {
+        let (pid, pre_launch_explorer_hwnds) = if let Some(aumid) = aumid_for_uwp.clone() {
             let aumid_clone = aumid.clone();
             let args_clone = extra_joined.clone();
             let activation = tokio::task::spawn_blocking(move || {
@@ -487,7 +516,7 @@ impl Tool for LaunchAppTool {
             })
             .await;
             match activation {
-                Ok(Ok(p)) => p,
+                Ok(Ok(p)) => (p, None),
                 Ok(Err(e)) => {
                     return ToolResult::error(format!(
                         "Failed to activate packaged app {aumid:?}: {e}"
@@ -506,6 +535,9 @@ impl Tool for LaunchAppTool {
             };
             let urls_clone = urls.clone();
             let target_for_shell = target_file_opt.clone();
+            let explorer_target = target_for_shell
+                .as_deref()
+                .is_some_and(is_explorer_launch_target);
             let extra_for_shell = extra_joined.clone();
             let n_show_for_shell = n_show;
             let direct_minimized_exe = start_minimized
@@ -524,7 +556,10 @@ impl Tool for LaunchAppTool {
             // UI so that case fails fast with an error code; the timeout is the
             // backstop for any *other* blocking broker dialog (SmartScreen, an
             // elevation/consent surface) so a bad target can't hang the daemon.
-            let launch = tokio::task::spawn_blocking(move || -> anyhow::Result<u32> {
+            let launch = tokio::task::spawn_blocking(move || -> anyhow::Result<ShellLaunch> {
+                let pre_launch_explorer_hwnds = explorer_target
+                    .then(crate::win32::snapshot_visible_explorer_windows)
+                    .flatten();
                 use windows::core::{PCWSTR, PWSTR};
                 use windows::Win32::Foundation::CloseHandle;
                 use windows::Win32::System::Threading::{
@@ -665,7 +700,7 @@ impl Tool for LaunchAppTool {
                     }
                 }
 
-                Ok(pid)
+                Ok((pid, pre_launch_explorer_hwnds))
             });
             // 15s is generous: ShellExecuteExW returns once activation starts
             // (process created), not when the window appears, so a healthy
@@ -676,7 +711,7 @@ impl Tool for LaunchAppTool {
             let result = tokio::time::timeout(std::time::Duration::from_secs(15), launch).await;
 
             match result {
-                Ok(Ok(Ok(p))) => p,
+                Ok(Ok(Ok(launched))) => launched,
                 Ok(Ok(Err(e))) if name_lookup_missed => {
                     return ToolResult::error(format!(
                         "App {:?} was not found in shell:AppsFolder or by Windows PATH/association lookup: {e}",
@@ -755,7 +790,8 @@ impl Tool for LaunchAppTool {
 
         // Resolve the pid's windows so the caller can skip a list_windows
         // round-trip — same approach as Swift's `resolveWindows`. Retry
-        // 5×200ms; Win32 window registration can lag the launch.
+        // 5×200ms (10×200ms for File Explorer handoffs); Win32 window
+        // registration can lag the launch.
         //
         // Launcher-stub fallback: when the launched binary is a wrapper that
         // re-execs and exits (GIMP's `gimp-3.exe` → `gimp-3.2.exe`; LO's
@@ -765,38 +801,25 @@ impl Tool for LaunchAppTool {
         // descendant + name-related processes and pick the first one with a
         // window. The resolved pid is reflected in the response's `pid` field
         // so callers can target it with subsequent calls. See #1615.
+        let spawned_pid = pid;
         let mut windows_json: Vec<serde_json::Value> = Vec::new();
         let mut resolved_pid: u32 = pid;
+        let mut app_pid: Option<u32> = None;
 
-        // UWP / packaged-app host-window resolution. `launch_uwp` returns the
-        // real packaged-app pid (e.g. CalculatorApp.exe), but a UWP app's
-        // top-level window — the HWND a caller must actually drive — is owned
-        // by `ApplicationFrameHost.exe`, not by that process. The app process
-        // only owns a `CoreWindow` reparented as a child of the AFH frame, so
-        // `list_windows(Some(app_pid))` is empty and the generic retry loop
-        // below would either spin out to a stub-fallback miss or return no
-        // windows at all (the original "launch_app of a UWP app returns empty
-        // windows[] / a pid you can't drive" bug). Map app_pid → its AFH host
-        // frame and report `(frame_hwnd, afh_pid)` so the returned handles
-        // resolve in `get_window_state` and element actions land. Retry: the
-        // frame can lag the activation by a few hundred ms.
-        if aumid_for_uwp.is_some() {
+        // Check both kinds of packaged window on each retry. Store apps
+        // that own their HWND should not pay the full frame timeout (#9740).
+        if aumid_for_uwp.is_some() && pid != 0 {
             for _ in 0..10 {
-                let host =
-                    tokio::task::spawn_blocking(move || crate::win32::resolve_uwp_host_window(pid))
-                        .await
-                        .unwrap_or(None);
-                if let Some(w) = host {
-                    windows_json = vec![json!({
-                        "window_id": w.hwnd, "title": w.title,
-                        "bounds": { "x": w.x, "y": w.y, "width": w.width, "height": w.height },
-                        "layer": 0,
-                        "z_index": 0,
-                        "is_on_screen": true,
-                    })];
-                    // Report the AFH pid: that's the pid that owns the frame
-                    // HWND, so `get_window_state(resolved_pid, window_id)`
-                    // validates and `list_windows(Some(resolved_pid))` lists it.
+                let wins = tokio::task::spawn_blocking(move || {
+                    crate::win32::windows::find_packaged_launch_windows(pid)
+                })
+                .await
+                .unwrap_or_default();
+                if let Some(w) = wins.first() {
+                    windows_json = windows_to_json(&wins);
+                    // Window tools require the frame owner's pid. A shared
+                    // ApplicationFrameHost also needs the app's own identity.
+                    app_pid = (w.pid != pid).then_some(pid);
                     resolved_pid = w.pid;
                     break;
                 }
@@ -804,27 +827,45 @@ impl Tool for LaunchAppTool {
             }
         }
 
-        for _ in 0..5 {
+        let primary_attempts = if pre_launch_explorer_hwnds.is_some() {
+            10
+        } else if pid != 0 {
+            5
+        } else {
+            0
+        };
+        for attempt in 0..primary_attempts {
             if !windows_json.is_empty() {
                 break;
             }
-            let wins = tokio::task::spawn_blocking(move || crate::win32::list_windows(Some(pid)))
-                .await
-                .unwrap_or_default();
-            if !wins.is_empty() {
-                let window_count = wins.len();
-                windows_json = wins.iter().enumerate().map(|(position, w)| json!({
-                    "window_id": w.hwnd, "title": w.title,
-                    "bounds":    { "x": w.x, "y": w.y, "width": w.width, "height": w.height },
-                    "layer":     0,
-                    "z_index":   z_index_from_front_to_back(window_count, position),
-                    "is_on_screen": w.is_on_screen,
-                })).collect();
-                break;
+            if pid != 0 {
+                let wins =
+                    tokio::task::spawn_blocking(move || crate::win32::list_windows(Some(pid)))
+                        .await
+                        .unwrap_or_default();
+                if !wins.is_empty() {
+                    windows_json = windows_to_json(&wins);
+                    break;
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if let Some(pre_hwnds) = pre_launch_explorer_hwnds.as_ref() {
+                let pre_hwnds = pre_hwnds.clone();
+                if let Some((explorer_pid, wins)) = tokio::task::spawn_blocking(move || {
+                    crate::win32::find_new_explorer_windows(&pre_hwnds)
+                })
+                .await
+                .unwrap_or(None)
+                {
+                    windows_json = windows_to_json(&wins);
+                    resolved_pid = explorer_pid;
+                    break;
+                }
+            }
+            if attempt + 1 < primary_attempts {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
         }
-        if windows_json.is_empty() {
+        if windows_json.is_empty() && pid != 0 {
             // Launcher-stub fallback. Compute the exe basename from the
             // launchable target so name-based matching has something to work
             // with (e.g. "gimp-3.exe" → prefix "gimp" matches "gimp-3.2.exe").
@@ -873,14 +914,7 @@ impl Tool for LaunchAppTool {
                         .await
                         .unwrap_or_default();
                         if !wins.is_empty() {
-                            let window_count = wins.len();
-                            windows_json = wins.iter().enumerate().map(|(position, w)| json!({
-                                "window_id": w.hwnd, "title": w.title,
-                                "bounds": { "x": w.x, "y": w.y, "width": w.width, "height": w.height },
-                                "layer": 0,
-                                "z_index": z_index_from_front_to_back(window_count, position),
-                                "is_on_screen": w.is_on_screen,
-                            })).collect();
+                            windows_json = windows_to_json(&wins);
                             resolved_pid = candidate_pid;
                             break 'outer;
                         }
@@ -946,12 +980,10 @@ impl Tool for LaunchAppTool {
                 .and_then(|t| t.rsplit(['\\', '/']).next())
                 .unwrap_or("")
                 .to_owned();
-            // parent_pid is the launched pid family root — used below to
-            // constrain the post-launch minimize sweep to descendants /
-            // name-relatives of the launched app, so we don't accidentally
-            // minimize a user's unrelated app that started during the 5 s
-            // poll window.
-            let parent_pid = pid;
+            // parent_pid is the launched pid family root — keep the original
+            // spawned pid so a handoff to the existing desktop shell does not
+            // sweep unrelated apps the user launches from the taskbar.
+            let parent_pid = spawned_pid;
             let immediate_hwnds_for_poll = immediate_hwnds.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 use windows::Win32::Foundation::HWND;
@@ -993,6 +1025,9 @@ impl Tool for LaunchAppTool {
                     IsIconic, ShowWindow, SW_SHOWMINNOACTIVE,
                 };
                 let _foreground_lock = launch_foreground_lock;
+                if parent_pid == 0 {
+                    return;
+                }
                 let mut minimized: HashSet<u64> = immediate_hwnds_for_poll.into_iter().collect();
                 let mut idle_ticks_after_any_hit: u8 = 0;
                 let mut hit_count_total = minimized.len();
@@ -1089,7 +1124,7 @@ impl Tool for LaunchAppTool {
             Some(a) => serde_json::Value::String(a.clone()),
             None => serde_json::Value::Null,
         };
-        let structured = json!({
+        let mut structured = json!({
             "pid":       pid,
             "bundle_id": bundle_id_response,
             "name":      display,
@@ -1097,6 +1132,10 @@ impl Tool for LaunchAppTool {
             "active":    false,  // SW_SHOWNOACTIVATE — Swift's background-launch invariant
             "windows":   windows_json,
         });
+        if let Some(app_pid) = app_pid {
+            structured["app_pid"] = json!(app_pid);
+            summary.push_str(&format!("\nApp process: pid {app_pid}."));
+        }
         ToolResult::text(summary).with_structured(structured)
     }
 }
@@ -1242,5 +1281,31 @@ mod chromium_flag_injection_tests {
             .iter()
             .any(|a| a == "--disable-backgrounding-occluded-windows"));
         assert!(args.iter().any(|a| a == "--disable-renderer-backgrounding"));
+    }
+}
+
+#[cfg(test)]
+mod explorer_launch_target_tests {
+    use super::is_explorer_launch_target;
+
+    #[test]
+    fn detects_explorer_launch_targets() {
+        for target in [
+            "explorer",
+            "Explorer.EXE",
+            r"C:\Windows\explorer.exe",
+            "C:/Windows/explorer.exe",
+            r#""C:\Windows\explorer.exe""#,
+            r"shell:AppsFolder\Microsoft.Windows.Explorer",
+            r"shell:appsFolder\Microsoft.Windows.Explorer_cw5n1h2txyewy!App",
+        ] {
+            assert!(is_explorer_launch_target(target), "{target} should match");
+        }
+        for target in ["", "notepad.exe", "iexplorer.exe", r"C:\explorer\app.exe"] {
+            assert!(
+                !is_explorer_launch_target(target),
+                "{target} should not match"
+            );
+        }
     }
 }

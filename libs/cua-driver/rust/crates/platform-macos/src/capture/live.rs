@@ -5,16 +5,20 @@
 //! callback nor this worker can deliver pixels or grant an action token.
 //! Keep native start/stop, both blocking, off the async runtime.
 
-use super::{build_window_capture_plan, current_window_capture_identity, lock_window_plan_cache};
+use super::{
+    build_window_capture_plan, current_window_capture_identity, evict_window_capture_plan,
+    lock_window_plan_cache, WindowCaptureMode,
+};
 use anyhow::{ensure, Context, Result};
+use cua_driver_core::desktop_state::Repaint;
 use screencapturekit::cm::SCFrameStatus;
 use screencapturekit::prelude::{
     CMSampleBuffer, CMSampleBufferExt, CMTime, ErrorHandler, SCStream, SCStreamConfiguration,
     SCStreamOutputType,
 };
-use std::sync::{mpsc, Once};
+use std::sync::{mpsc, Arc, Once};
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
 pub struct Surface(SCStream);
 
@@ -37,7 +41,7 @@ impl Drop for Surface {
 pub fn subscribe(
     pid: u32,
     window: u64,
-    paint: watch::Sender<u64>,
+    paint: Repaint,
     stop: mpsc::SyncSender<()>,
     ready: &oneshot::Sender<()>,
 ) -> Result<Surface> {
@@ -48,7 +52,7 @@ pub fn subscribe(
 fn start(
     pid: u32,
     window: u32,
-    paint: watch::Sender<u64>,
+    paint: Repaint,
     stop: mpsc::SyncSender<()>,
     ready: &oneshot::Sender<()>,
 ) -> Result<SCStream> {
@@ -60,13 +64,25 @@ fn start(
         crate::capture_consent::direct_capture_consented(),
         "window stream needs direct capture consent"
     );
-    let identity = current_window_capture_identity(window)?;
+    let mode = WindowCaptureMode::LiveStream;
+    let identity = current_window_capture_identity(window, mode)?;
     ensure!(identity.pid == i32::try_from(pid)?, "window owner changed");
-    let cached = lock_window_plan_cache().get_cloned_at(&window, Instant::now());
-    let plan = match cached.filter(|plan| plan.identity == identity) {
-        Some(plan) => plan,
-        None => build_window_capture_plan(window, identity)?,
+    let cached = lock_window_plan_cache().get_cloned_at(&(window, mode), Instant::now());
+    let plan = match cached {
+        Some(plan) if plan.identity == identity => plan,
+        stale => {
+            if let Some(stale) = stale {
+                evict_window_capture_plan(window, mode, &stale);
+            }
+            let built = build_window_capture_plan(window, identity)?;
+            lock_window_plan_cache().insert_at((window, mode), Arc::clone(&built), Instant::now());
+            built
+        }
     };
+    ensure!(
+        !plan.uses_display_crop,
+        "live window stream requires desktopIndependentWindow filter"
+    );
     // A small surface is sufficient. The ordinary SDK still takes the
     // full target image at the requested size after each coalesced repaint.
     let (w, h) = watch_size(
@@ -105,7 +121,7 @@ fn start(
                     }
                 });
                 if content {
-                    paint.send_modify(|n| *n += 1);
+                    paint.publish();
                 } else if matches!(
                     status,
                     Some(SCFrameStatus::Stopped | SCFrameStatus::Suspended | SCFrameStatus::Blank)
@@ -117,7 +133,7 @@ fn start(
         )
         .context("window stream handler refused")?;
     ensure!(
-        !ready.is_closed() && current_window_capture_identity(window)? == identity,
+        !ready.is_closed() && current_window_capture_identity(window, mode)? == identity,
         "window subscription expired"
     );
     stream

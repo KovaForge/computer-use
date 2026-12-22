@@ -41,22 +41,16 @@ see the extension contract for the stable codes.
 
 ## Get Cua Driver
 
-**Install Cua Driver on its own.** Cua Driver is a standalone product: it needs
-no Cua Spaces, no VM and no sandbox. It runs on macOS 14 or later, Windows and
-Linux, and works on the real desktop of the computer it is installed on.
+Install the standalone Cua Driver CLI on macOS 14+, Windows, or Linux (no Cua
+Spaces, no VM, and no sandbox needed):
 
 ```bash
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"   # macOS and Linux
 irm https://cua.ai/driver/install.ps1 | iex                       # Windows (PowerShell)
 ```
 
-**Optional on a Mac: get Cua Driver with Cua Spaces.** Cua Spaces for Mac
-(macOS 26 or later) is a separate product that can carry Cua Driver, run it in
-the background, keep it up to date and connect Claude Code and Codex to it.
-Download it from
-[cua.ai/download](https://cua.ai/download). Permissions are granted to Cua Spaces,
-and its Cua Driver page shows whether Cua Driver is running, with **Repair** and
-**Test now**. See [how the install works](https://cua.ai/docs/cua-driver/guides/cua-spaces).
+Already using Cua Spaces on macOS 26+? Cua Spaces also bundles Cua Driver: see
+[Get Cua Driver with Cua Spaces](https://cua.ai/docs/cua-driver/guides/cua-spaces).
 
 ## Integration surfaces
 
@@ -74,20 +68,25 @@ language-native MCP facade and have no `/sdk`, `/mcp`, or `/native` public
 suffix. MCP remains implemented by the `cua-driver` executable as the
 runtime-neutral agent boundary.
 
-## Computer History macOS preview
+### Embedded Wayland sessions
 
-> **Deprecated.** Computer History is deprecated. It is off by default, agents are no longer told to call `history_status` or `history_query`, and both tools will be removed in the release after 26 Nov 2026. To remove stored data, run `cua-driver history delete --yes`.
+The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK` and
+`HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. With native Wayland
+enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
+`XDG_RUNTIME_DIR` using the display name and the process ID serving
+`WAYLAND_DISPLAY`. An explicit socket takes precedence. Before using niri or
+Hyprland IPC, the driver verifies that the IPC socket and `WAYLAND_DISPLAY`
+belong to the same compositor process so a stale or inherited
+`HYPRLAND_INSTANCE_SIGNATURE` does not hijack another Wayland compositor. When
+listing windows, an attested niri session takes precedence over Hyprland.
 
-Nightly macOS builds can provide an opt-in, encrypted history of actions
-performed through Cua Driver. The preview stores a strict metadata allowlist,
-stays local, and exposes permission-gated `history_status` and `history_query`
-tools for read-only agent hydration. It never stores screenshots, typed text,
-clipboard contents, raw arguments or results, accessibility trees, paths,
-window titles, or URLs.
-
-See [Try the Computer History macOS
-preview](docs/computer-history-preview.md) for installation, lifecycle,
-inspection, deletion, and stable-channel return instructions.
+On Linux, `list_windows` reports an error whenever the active window-enumeration
+backend fails, including Wayland compositor IPC (such as niri, Hyprland, Sway or
+Umbriel), verified GNOME Shell or KWin helpers, Wayland foreign-toplevel
+protocols, the AT-SPI or XWayland fallback when those protocols are absent, and
+X11 (for example when `DISPLAY` is unset or unreachable). A successful response
+with `windows: []` means the backend succeeded and the desktop is empty or no
+windows matched the filters.
 
 ## Permission modes
 
@@ -222,9 +221,6 @@ Register the standard MCP server:
 claude mcp add --transport stdio cua-driver -- cua-driver mcp
 ```
 
-The old `--claude-code-computer-use-compat` flag has been removed, and
-`cua-driver` now exits with an error that names it. It had no effect on the
-tool surface, so delete it from older registrations and use the command above.
 There is no standalone `screenshot` tool. Use `get_window_state` for a window
 tree plus screenshot, `get_desktop_state` for a full-display screenshot, and
 `zoom` for a cropped region.

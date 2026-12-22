@@ -310,6 +310,10 @@ fn listed_windows(windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
 pub fn remember_observed_window_origins(windows: &[WindowInfo]) {
     if let Ok(mut registry) = observed_origin_registry().lock() {
         for window in windows {
+            // One origin is kept per process, and it is its window's.
+            if kwin_capture::popup_owner(window.xid).is_some() {
+                continue;
+            }
             if let Some(pid) = window.pid {
                 // Generic foreign-toplevel and AT-SPI fallbacks use (0,0) when
                 // they do not know compositor geometry. Do not let that
@@ -825,6 +829,10 @@ fn foreign_toplevel_state_is_activated(state: &[u8]) -> bool {
         .any(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four-byte state")) == 2)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("compositor does not expose {0}")]
+struct ProtocolUnsupported(&'static str);
+
 /// Enumerate native Wayland toplevels via wlr-foreign-toplevel-management.
 /// `xid` begins as the foreign-toplevel handle's connection-scoped protocol id.
 /// The dispatcher replaces it with a stable compositor or AT-SPI identity when
@@ -832,6 +840,12 @@ fn foreign_toplevel_state_is_activated(state: &[u8]) -> bool {
 /// (the protocol does not surface position/size). app_id is folded into the
 /// title (`"<title> [<app_id>]"`) so callers matching on either still match.
 pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
+    list_windows_with_sway(None)
+}
+
+fn list_windows_with_sway(
+    prefetched_sway: Option<&[sway_ipc::Window]>,
+) -> anyhow::Result<Vec<WindowInfo>> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
@@ -840,7 +854,7 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
     let mut state = State::default();
     queue.roundtrip(&mut state)?; // registry globals -> bind manager
     if state.manager.is_none() {
-        anyhow::bail!("compositor does not expose zwlr_foreign_toplevel_manager_v1");
+        return Err(ProtocolUnsupported("zwlr_foreign_toplevel_manager_v1").into());
     }
     // Manager emits a `toplevel` per window; each handle then emits title/app_id
     // and a `done`. A few roundtrips drain the initial enumeration.
@@ -848,7 +862,14 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
         queue.roundtrip(&mut state)?;
     }
 
-    let sway_windows = sway_ipc::list_windows().unwrap_or_default();
+    let owned_sway;
+    let sway_windows = match prefetched_sway {
+        Some(windows) => windows,
+        None => {
+            owned_sway = sway_ipc::list_windows().unwrap_or_default();
+            owned_sway.as_slice()
+        }
+    };
     let mut used_sway_ids = HashSet::new();
     let mut out = Vec::new();
     for (id, tl) in &state.toplevels {
@@ -1319,6 +1340,9 @@ impl WindowRoute {
                 kwin_capture::capture(xid, pid)
                     .map_err(|error| {
                         tracing::debug!("KWin window capture refused: {error:#}");
+                        if error.is::<kwin_capture::WindowMinimized>() {
+                            return error;
+                        }
                         surface_identity_unproven(xid, "KWin could not capture this exact window")
                     })
                     .into()
@@ -1550,10 +1574,15 @@ impl DisplayRoute {
             // The desktop action frame spans every powered output. The routes
             // after this copy only the first output, so a multi-monitor layout
             // is composed per output; a single output passes on.
-            DisplayRoute::HyprlandOutputs => match hyprland::composite_desktop_capture() {
-                Some(capture) => capture.into(),
-                None => Outcome::NotApplicable,
-            },
+            DisplayRoute::HyprlandOutputs => {
+                if !hyprland::is_session() {
+                    return Outcome::NotApplicable;
+                }
+                match hyprland::composite_desktop_capture() {
+                    Some(capture) => capture.into(),
+                    None => Outcome::NotApplicable,
+                }
+            }
             // The opt-in GNOME compositor helper avoids probing wlroots-only
             // protocols and captures the Shell stage without consent. If the
             // helper is present but capture fails, do not fall through to
@@ -2256,10 +2285,17 @@ fn kwin_bound<T>(
 }
 
 fn no_input_activation(window_id: u64) -> anyhow::Error {
-    anyhow::anyhow!(
+    let base = format!(
         "foreground_unavailable: this Wayland compositor does not expose a verified, \
          target-addressable activation adapter for window {window_id}; refusing global \
          input because it could affect the wrong application"
+    );
+    let hint = kwin_capture::is_confirmed_session()
+        .then(kwin_access::input_refusal_hint)
+        .flatten();
+    anyhow::anyhow!(
+        "{}",
+        crate::kwin_registration::append_hint(&base, hint.as_deref())
     )
 }
 
@@ -4695,7 +4731,16 @@ pub fn inject_drag(
 }
 
 fn wayland_atspi_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
-    let mut windows = crate::atspi::list_windows(filter_pid);
+    reconcile_wayland_atspi_windows(crate::atspi::list_windows(filter_pid))
+}
+
+fn wayland_atspi_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
+    Ok(reconcile_wayland_atspi_windows(
+        crate::atspi::list_windows_checked(filter_pid)?,
+    ))
+}
+
+fn reconcile_wayland_atspi_windows(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
     // AT-SPI can retain a toolkit's default placement (commonly 120,120)
     // after Sway has placed the real toplevel at another origin. Reconcile the
     // fallback records with compositor-owned metadata before exposing them to
@@ -4767,10 +4812,11 @@ fn niri_window_info(window: niri::Window) -> WindowInfo {
 }
 
 /// Windows listed through ext-foreign-toplevel-list when the compositor can
-/// also copy each one by its handle. Sway keeps its IPC-attested container
-/// ids and the cua compositor its own targets, so neither switches.
+/// also copy each one by its handle. Callers handle Sway (which keeps its
+/// IPC-attested container ids) first, and the cua compositor / Umbriel keep
+/// their own targets, so none of those switch.
 fn ext_capture_listing() -> Option<Vec<WindowInfo>> {
-    if is_inject_mode() || sway_ipc::list_windows().is_some() || umbriel_ipc::is_session() {
+    if is_inject_mode() || umbriel_ipc::is_session() {
         return None;
     }
     let windows = match ext_toplevel::list_capturable_windows() {
@@ -4802,14 +4848,54 @@ fn apply_pid_filter(mut windows: Vec<WindowInfo>, filter_pid: Option<u32>) -> Ve
     windows
 }
 
-/// Window-enumeration dispatcher: native Wayland when available, else X11.
-pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
+static WLR_OR_EXT_RECOGNIZED: OnceLock<()> = OnceLock::new();
+
+enum NativeListing {
+    Windows(Vec<WindowInfo>),
+    Unsupported(anyhow::Error),
+}
+
+/// Fallible window enumeration: native Wayland when available, else X11.
+///
+/// Propagates real compositor, helper, AT-SPI, and X11 enumeration failures as
+/// `Err` instead of collapsing them to an empty list, so security-critical
+/// guards (such as [`crate::security_prompt`]) fail closed.
+pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
+    list_windows_checked_with_note(filter_pid).map(|(windows, _)| windows)
+}
+
+/// Like [`list_windows_checked`], also returning an optional plain-text note
+/// (for example when native KWin enumeration falls back to the read-only KWin
+/// helper because of a desktop-entry mismatch).
+pub(crate) fn list_windows_checked_with_note(
+    filter_pid: Option<u32>,
+) -> anyhow::Result<(Vec<WindowInfo>, Option<String>)> {
+    use anyhow::Context as _;
+
     if is_wayland() {
+        // Check niri before Hyprland (matching `Desktop::attested` and
+        // `display_routes`): a niri session launched from Hyprland can inherit
+        // `HYPRLAND_INSTANCE_SIGNATURE`.
+        if niri::is_session() {
+            // niri IPC attests PIDs and its own window ids. Once niri is
+            // recognised, an IPC failure must not fall back to the
+            // foreign-toplevel title join, which loses that id namespace.
+            let windows = niri::list_windows().context("niri window enumeration unavailable")?;
+            return Ok((
+                listed_windows(apply_pid_filter(
+                    windows.into_iter().map(niri_window_info).collect(),
+                    filter_pid,
+                )),
+                None,
+            ));
+        }
         if hyprland::is_session() {
             // Hyprland IPC already attests PID and full native identity. A
             // foreign-toplevel title join only makes that identity weaker.
-            return match hyprland::list_windows() {
-                Ok(windows) => listed_windows(apply_pid_filter(
+            let windows =
+                hyprland::list_windows().context("Hyprland window enumeration unavailable")?;
+            return Ok((
+                listed_windows(apply_pid_filter(
                     windows
                         .into_iter()
                         .map(|w| WindowInfo {
@@ -4827,163 +4913,233 @@ pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
                         .collect(),
                     filter_pid,
                 )),
-                Err(error) => {
-                    tracing::warn!("Hyprland window enumeration unavailable: {error:#}");
-                    Vec::new()
-                }
-            };
-        }
-        if niri::is_session() {
-            // niri IPC attests PIDs and its own window ids. Once niri is
-            // recognised, an IPC failure must not fall back to the
-            // foreign-toplevel title join, which loses that id namespace.
-            return match niri::list_windows() {
-                Ok(windows) => listed_windows(apply_pid_filter(
-                    windows.into_iter().map(niri_window_info).collect(),
-                    filter_pid,
-                )),
-                Err(error) => {
-                    tracing::warn!("niri window enumeration unavailable: {error:#}");
-                    Vec::new()
-                }
-            };
+                None,
+            ));
         }
         if umbriel_ipc::is_session() {
-            return match umbriel_ipc::list_windows_result() {
-                Ok(windows) => {
-                    let mut out = Vec::with_capacity(windows.len());
-                    for w in windows {
-                        remember_identity(
-                            w.id,
-                            &Toplevel {
-                                title: w.title.clone(),
-                                app_id: w.app_id.clone(),
-                                closed: false,
-                                activated: w.focused,
-                            },
-                        );
-                        out.push(WindowInfo {
-                            xid: w.id,
-                            pid: Some(w.pid),
-                            app_name: w.app_id,
-                            title: w.title,
-                            is_on_screen: w.visible,
-                            z_index: None,
-                            x: w.x,
-                            y: w.y,
-                            width: w.width,
-                            height: w.height,
-                        });
-                    }
-                    listed_windows(apply_pid_filter(out, filter_pid))
-                }
-                Err(error) => {
-                    tracing::warn!("Umbriel window enumeration unavailable: {error:#}");
-                    Vec::new()
-                }
-            };
+            let windows = umbriel_ipc::list_windows_result()
+                .context("Umbriel window enumeration unavailable")?;
+            let mut out = Vec::with_capacity(windows.len());
+            for w in windows {
+                remember_identity(
+                    w.id,
+                    &Toplevel {
+                        title: w.title.clone(),
+                        app_id: w.app_id.clone(),
+                        closed: false,
+                        activated: w.focused,
+                    },
+                );
+                out.push(WindowInfo {
+                    xid: w.id,
+                    pid: Some(w.pid),
+                    app_name: w.app_id,
+                    title: w.title,
+                    is_on_screen: w.visible,
+                    z_index: None,
+                    x: w.x,
+                    y: w.y,
+                    width: w.width,
+                    height: w.height,
+                });
+            }
+            return Ok((listed_windows(apply_pid_filter(out, filter_pid)), None));
         }
         // A verified GNOME helper already supplies exact IDs and ownership.
         // Do not probe unrelated compositor protocols for every preview frame.
-        if let Some(ws) = shell_helper::list_windows(filter_pid) {
-            return listed_windows(ws);
+        if let Some(ws) = shell_helper::list_windows_checked(filter_pid)? {
+            return Ok((listed_windows(ws), None));
         }
+        let mut kwin_capture_error = None;
         if kwin_capture::may_be_session() && kwin_access::allowed() {
             match kwin_capture::list_windows() {
-                Ok(ws) => return listed_windows(apply_pid_filter(ws, filter_pid)),
-                Err(error) => tracing::debug!("KWin window enumeration unavailable: {error:#}"),
+                Ok(ws) => {
+                    kwin_capture::mark_session_recognized();
+                    return Ok((listed_windows(apply_pid_filter(ws, filter_pid)), None));
+                }
+                Err(error) => {
+                    kwin_capture_error = Some(error);
+                }
             }
         }
-        if let Some(ws) = kwin_helper::list_window_infos() {
-            return listed_windows(apply_pid_filter(ws, filter_pid));
+        if let Some(ws) = kwin_helper::list_window_infos_checked()? {
+            kwin_capture::mark_session_recognized();
+            let note = if let Some(error) = kwin_capture_error.as_ref() {
+                let hint = kwin_capture::is_protocol_unavailable(error)
+                    .then(kwin_access::enumeration_fallback_hint)
+                    .flatten();
+                if let Some(hint) = hint {
+                    tracing::warn!(
+                        "KWin window enumeration unavailable ({error:#}); fell back to the \
+                         read-only KWin helper. {hint}"
+                    );
+                    Some(crate::kwin_registration::helper_fallback_note(&hint))
+                } else {
+                    tracing::warn!(
+                        "KWin window enumeration unavailable ({error:#}); fell back to the \
+                         read-only KWin helper"
+                    );
+                    None
+                }
+            } else {
+                None
+            };
+            return Ok((listed_windows(apply_pid_filter(ws, filter_pid)), note));
         }
+        if let Some(error) = kwin_capture_error {
+            if kwin_capture::is_confirmed_session() {
+                let hint = kwin_capture::is_protocol_unavailable(&error)
+                    .then(kwin_access::enumeration_fallback_hint)
+                    .flatten();
+                let context = crate::kwin_registration::append_hint(
+                    "KWin window enumeration unavailable",
+                    hint.as_deref(),
+                );
+                tracing::warn!("{context}: {error:#}");
+                return Err(error.context(context));
+            }
+            tracing::debug!("KWin window enumeration unavailable: {error:#}");
+        }
+        let sway_windows =
+            sway_ipc::list_windows_checked().context("Sway IPC window enumeration unavailable")?;
         // A compositor that copies toplevels by their ext handle gets ext
         // window_ids, so window capture names the exact toplevel (#5327).
         // Otherwise prefer the richer wlroots protocol; ext-foreign-toplevel
-        // is then only consulted when wlroots yields no windows (including
-        // when its manager global is absent).
-        let native = match ext_capture_listing() {
-            Some(ws) => Ok(ws),
-            None => match list_windows() {
-                Ok(ws) if !ws.is_empty() => Ok(enrich_native_windows(
-                    ws,
-                    wayland_atspi_windows(filter_pid),
-                    is_inject_mode(),
-                )),
-                Ok(_) => ext_toplevel::list_windows(),
-                Err(wlr_error) => ext_toplevel::list_windows().map_err(|ext_error| {
-                    anyhow::anyhow!(
-                        "wlr provider failed ({wlr_error}); ext provider failed ({ext_error})"
-                    )
-                }),
-            },
-        };
-        match native {
-            Ok(ws) if !ws.is_empty() => {
-                if let Some(pid) = filter_pid {
-                    if let Some(filtered) = native_windows_for_pid(ws, pid) {
-                        return listed_windows(filtered);
+        // is then only consulted when wlroots is unsupported or yields no
+        // windows.
+        let native = if let Some(sway_windows) = sway_windows.as_deref() {
+            let ws = list_windows_with_sway(Some(sway_windows))
+                .context("Sway/wlroots window enumeration unavailable")?;
+            let _ = WLR_OR_EXT_RECOGNIZED.set(());
+            NativeListing::Windows(if ws.is_empty() {
+                ws
+            } else {
+                enrich_native_windows(ws, wayland_atspi_windows(filter_pid), is_inject_mode())
+            })
+        } else if let Some(ws) = ext_capture_listing() {
+            let _ = WLR_OR_EXT_RECOGNIZED.set(());
+            NativeListing::Windows(ws)
+        } else {
+            match list_windows_with_sway(Some(&[])) {
+                Ok(ws) => {
+                    let _ = WLR_OR_EXT_RECOGNIZED.set(());
+                    let ws = if ws.is_empty() {
+                        match ext_toplevel::list_windows() {
+                            Ok(ext_ws) => ext_ws,
+                            Err(ext_error) if ext_error.is::<ProtocolUnsupported>() => Vec::new(),
+                            Err(ext_error) => {
+                                tracing::debug!(
+                                    "ext toplevel fallback unavailable after empty wlr list: {ext_error:#}"
+                                );
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        enrich_native_windows(
+                            ws,
+                            wayland_atspi_windows(filter_pid),
+                            is_inject_mode(),
+                        )
+                    };
+                    NativeListing::Windows(ws)
+                }
+                Err(wlr_error) if wlr_error.is::<ProtocolUnsupported>() => {
+                    match ext_toplevel::list_windows() {
+                        Ok(ws) => {
+                            let _ = WLR_OR_EXT_RECOGNIZED.set(());
+                            NativeListing::Windows(ws)
+                        }
+                        Err(ext_error)
+                            if ext_error.is::<ProtocolUnsupported>()
+                                && WLR_OR_EXT_RECOGNIZED.get().is_none() =>
+                        {
+                            NativeListing::Unsupported(anyhow::anyhow!(
+                                "wlr provider failed ({wlr_error}); ext provider failed ({ext_error})"
+                            ))
+                        }
+                        Err(ext_error) => {
+                            return Err(anyhow::anyhow!(
+                                "wlr provider failed ({wlr_error}); ext provider failed ({ext_error})"
+                            ));
+                        }
                     }
+                }
+                Err(wlr_error) => {
+                    return Err(wlr_error.context("wlroots window enumeration unavailable"));
+                }
+            }
+        };
+        return match native {
+            NativeListing::Windows(ws) => {
+                if !ws.is_empty() {
+                    let Some(pid) = filter_pid else {
+                        return Ok((listed_windows(ws), None));
+                    };
+                    if let Some(filtered) = native_windows_for_pid(ws, pid) {
+                        return Ok((listed_windows(filtered), None));
+                    }
+                    // A compositor window without pid metadata cannot satisfy a
+                    // pid-scoped request. Continue to the AT-SPI registry.
+                }
+                let atspi_ws = wayland_atspi_windows(filter_pid);
+                if !atspi_ws.is_empty() {
+                    return Ok((listed_windows(atspi_ws), None));
+                }
+                // Last resort under Wayland when native enumeration already
+                // succeeded with no matching windows: check XWayland if present.
+                Ok((listed_windows(crate::x11::list_windows(filter_pid)), None))
+            }
+            NativeListing::Unsupported(native_error) => {
+                tracing::debug!(
+                    "native Wayland protocols unavailable ({native_error}); trying AT-SPI registry"
+                );
+                let atspi_ws =
+                    wayland_atspi_windows_checked(filter_pid).map_err(|atspi_error| {
+                        anyhow::anyhow!(
+                            "{native_error}; AT-SPI window enumeration failed ({atspi_error:#})"
+                        )
+                    })?;
+                // On hybrid Wayland sessions without either foreign-toplevel
+                // protocol (e.g. GNOME without the helper extension), combine
+                // XWayland clients (real XID + geometry) with native AT-SPI
+                // frames whose pid X11 did not expose (#1978).
+                //
+                // Caveats for the merged AT-SPI entries: they carry a synthetic
+                // (non-X11) xid and zero geometry (x/y/w/h = 0), like the
+                // wlroots AT-SPI fallback — so `bring_to_front` /
+                // `screenshot_window` / pixel translation against them error
+                // cleanly rather than acting. Dedup is per-pid, so the rare app
+                // owning both an XWayland window and a separate native-Wayland
+                // toplevel lists only the XWayland one.
+                let mut ws = if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+                    crate::x11::list_windows_checked(filter_pid)
+                        .context("XWayland window enumeration unavailable")?
                 } else {
-                    return listed_windows(ws);
+                    Vec::new()
+                };
+                let seen: HashSet<u32> = ws.iter().filter_map(|w| w.pid).collect();
+                let already_covered = filter_pid.is_some_and(|p| seen.contains(&p));
+                if !already_covered {
+                    merge_atspi_windows(&mut ws, &seen, atspi_ws);
                 }
-                // A compositor window without pid metadata cannot satisfy a
-                // pid-scoped request. Continue to the AT-SPI registry.
-                let ws = wayland_atspi_windows(filter_pid);
-                if !ws.is_empty() {
-                    return listed_windows(ws);
-                }
+                Ok((listed_windows(ws), None))
             }
-            Ok(_) => {
-                if let Some(ws) = shell_helper::list_windows(filter_pid).filter(|ws| !ws.is_empty())
-                {
-                    return listed_windows(ws);
-                }
-                let ws = wayland_atspi_windows(filter_pid);
-                if !ws.is_empty() {
-                    return listed_windows(ws);
-                }
-            }
-            Err(e) => {
-                if let Some(ws) = shell_helper::list_windows(filter_pid).filter(|ws| !ws.is_empty())
-                {
-                    tracing::debug!(
-                        "native Wayland protocols unavailable ({e}); using compositor helper"
-                    );
-                    return listed_windows(ws);
-                }
-                tracing::warn!("native Wayland list_windows failed: {e}; trying AT-SPI registry");
-                let ws = wayland_atspi_windows(filter_pid);
-                if !ws.is_empty() {
-                    return listed_windows(ws);
-                }
-            }
-        }
-        // Last resort under Wayland: an Xwayland app may still have an X11 XID.
+        };
     }
-    // If native enumeration and its AT-SPI fallback found nothing, X11 may still
-    // expose XWayland clients. Merge one final AT-SPI snapshot so native windows
-    // remain visible on hybrid sessions even when neither foreign-toplevel
-    // protocol is advertised (#1978). Gated on the native-Wayland opt-in.
-    //
-    // Caveats for the merged AT-SPI entries: they carry a synthetic (non-X11)
-    // xid and zero geometry (x/y/w/h = 0), like the existing wlroots AT-SPI
-    // fallback — so `bring_to_front` / `screenshot_window` / pixel translation
-    // against them error cleanly rather than acting (input on GNOME/KDE routes
-    // by pid + screen coords, not xid, so it's unaffected). Dedup is per-pid, so
-    // the rare app owning BOTH an XWayland window and a separate native-Wayland
-    // toplevel would list only the XWayland one.
-    let mut ws = crate::x11::list_windows(filter_pid);
-    if is_wayland() {
-        let seen: std::collections::HashSet<u32> = ws.iter().filter_map(|w| w.pid).collect();
-        // A specific pid already resolved via X11 needs no AT-SPI walk (a full
-        // D-Bus enumeration of every registered app): it can only add duplicates.
-        let already_covered = filter_pid.is_some_and(|p| seen.contains(&p));
-        if !already_covered {
-            merge_atspi_windows(&mut ws, &seen, wayland_atspi_windows(filter_pid));
+    crate::x11::list_windows_checked(filter_pid)
+        .context("X11 window enumeration unavailable")
+        .map(|ws| (listed_windows(ws), None))
+}
+
+/// Window-enumeration dispatcher: native Wayland when available, else X11.
+pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
+    match list_windows_checked(filter_pid) {
+        Ok(windows) => windows,
+        Err(error) => {
+            tracing::warn!("window enumeration unavailable: {error:#}");
+            Vec::new()
         }
     }
-    listed_windows(ws)
 }
 
 fn merge_atspi_windows(
@@ -5774,6 +5930,18 @@ mod tests {
         assert_eq!(observed_window_origin(pid), Some((120, 80)));
 
         remember_observed_window_origins(&[window(2, Some(pid), "Unknown")]);
+        assert_eq!(observed_window_origin(pid), Some((120, 80)));
+    }
+
+    #[test]
+    fn a_kwin_popup_does_not_replace_its_window_s_observed_origin() {
+        let pid = u32::MAX - 18;
+        let mut parent = window(1, Some(pid), "Parent");
+        (parent.x, parent.y) = (120, 80);
+        let popup = kwin_capture::register_popup("origin-popup", "main");
+        let mut popup = window(popup, Some(pid), "Popup of Parent");
+        (popup.x, popup.y) = (300, 200);
+        remember_observed_window_origins(&[parent, popup]);
         assert_eq!(observed_window_origin(pid), Some((120, 80)));
     }
 

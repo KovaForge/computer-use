@@ -346,7 +346,16 @@ def test_quick_stage_is_wired_into_heavy_workflows():
         assert jobs['quick']['uses'] == './.github/workflows/ci-quick.yml', path.name
         # The stage starts on pull requests and merge queue entries (CUA-3856).
         assert 'merge_group' in workflow[True], path.name
-        assert jobs['quick']['if'] == "(github.event_name == 'pull_request' || github.event_name == 'merge_group')"
+        events = "(github.event_name == 'pull_request' || github.event_name == 'merge_group')"
+        if path.name == 'e2e-cua-driver-release-gate.yml':
+            # The gate always reports a result. Its extra preflight only runs
+            # when the event can select desktop work.
+            events = ("github.event_name == 'merge_group' || (github.event_name == 'pull_request' "
+                      "&& contains(github.event.pull_request.labels.*.name, 'e2e-gate'))")
+            assert 'labeled' in workflow[True]['pull_request']['types']
+            assert 'unlabeled' in workflow[True]['pull_request']['types']
+            assert 'always()' in jobs['result']['if']
+        assert jobs['quick']['if'] == events, path.name
         for name, job in jobs.items():
             if name == 'quick':
                 continue
@@ -437,6 +446,7 @@ def pr_payload(head_repo='test/repo', head_ref='feat/x', pr_labels='', login='so
 
 def driver_bound_pr(**changes):
     return pr_payload(**{'head_ref': DRIVER_BOUND_REF, 'login': 'cua-release-bot[bot]', 'user_type': 'Bot',
+                         'changed_files': len(driver_bound_files()),
                          'title': 'fix(cua-sandbox): accept cua-driver 0.77', **changes})
 
 
@@ -590,20 +600,27 @@ def test_a_driver_bound_pull_request_off_main_draft_closed_or_moved_needs_the_lo
     needs_local_ci(pr=driver_bound_pr(**changes))
 
 
-@pytest.mark.parametrize('files, changed', [
-    ([{'filename': 'bin/ci', 'status': 'modified'}], 9),
-    ([{'filename': '.github/workflows/ci-quick.yml', 'status': 'modified'}], 9),
-    ([{'filename': 'libs/python/cua-sandbox/cua_sandbox/x.py', 'status': 'modified'}], 9),
-    ([{'filename': 'uv.lock', 'status': 'renamed', 'previous_filename': 'bin/ci'}], 9),
+@pytest.mark.parametrize('extra, replace_last', [
+    ({'filename': 'bin/ci', 'status': 'modified'}, False),
+    ({'filename': '.github/workflows/ci-quick.yml', 'status': 'modified'}, False),
+    ({'filename': 'libs/python/cua-sandbox/cua_sandbox/x.py', 'status': 'modified'}, False),
+    ({'filename': 'uv.lock', 'status': 'modified'}, False),
+    ({'status': 'renamed', 'previous_filename': 'bin/ci'}, True),
 ])
-def test_a_driver_bound_pull_request_with_other_files_needs_the_local_ci_status(files, changed):
-    needs_local_ci(pr=driver_bound_pr(changed_files=changed), files=driver_bound_files() + files)
+def test_a_driver_bound_pull_request_with_other_files_needs_the_local_ci_status(extra, replace_last):
+    base = driver_bound_files()
+    if replace_last:
+        files = base[:-1] + [{'filename': base[-1]['filename'], **extra}]
+    else:
+        files = base + [extra]
+    needs_local_ci(pr=driver_bound_pr(changed_files=len(files)), files=files)
 
 
 def test_a_driver_bound_file_list_that_is_empty_short_or_miscounted_needs_the_local_ci_status():
+    base = driver_bound_files()
     needs_local_ci(pr=driver_bound_pr(changed_files=0), files=[])
-    needs_local_ci(pr=driver_bound_pr(changed_files=7), files=driver_bound_files()[1:])  # no pyproject
-    needs_local_ci(pr=driver_bound_pr(changed_files=9))
+    needs_local_ci(pr=driver_bound_pr(changed_files=len(base) - 1), files=base[1:])  # no pyproject
+    needs_local_ci(pr=driver_bound_pr(changed_files=len(base) + 1))
     full_page = [{'filename': f'f{i}', 'status': 'modified'} for i in range(100)]
     needs_local_ci(pr=driver_bound_pr(changed_files=100), files=full_page)
 

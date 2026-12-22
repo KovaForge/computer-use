@@ -122,14 +122,9 @@ fn window_timeout_schema(default: u64) -> Value {
         "maximum": TIMEOUT_MS_MAX,
         "default": default,
         "description": format!(
-            "Wall-clock budget in milliseconds for the accessibility-tree walk \
-             (default {default}, min {TIMEOUT_MS_MIN}, max {TIMEOUT_MS_MAX}). \
-             Set get_window_state.timeout_ms to change the default for all reads. \
-             Only when unset does Linux give the first read 2000 ms. \
-             Bounds the WHOLE walk. When the budget runs out the tool returns the PARTIAL tree \
-             it has, flagged with `truncated: true`, `truncation_reason`, `nodes_visited`, \
-             `nodes_pending` and `elements_complete: false`; retry with a larger value \
-             (e.g. 5000) or narrow with `query` / `max_depth`."
+            "Tree walk budget in ms (default {default}, configurable via get_window_state.timeout_ms). \
+             Linux allows 2000 ms on the first read if unset. On timeout the tree is partial \
+             (truncated:true, elements_complete:false). Raise the budget or narrow the read."
         )
     })
 }
@@ -143,18 +138,20 @@ pub fn refresh_window_timeout(schema: &mut Value) {
     }
 }
 
-/// Shared `get_desktop_state.max_image_dimension`: an opt-in long-edge cap
-/// whose downsizing is mapped back for later desktop-scope actions
+/// Shared `get_desktop_state.max_image_dimension`: a long-edge cap whose
+/// downsizing is mapped back for later desktop-scope actions
 /// (`crate::desktop_capture_scale`) and by the capture's `capture_id`.
 pub fn desktop_max_image_dimension_schema() -> Value {
     json!({
         "type": "integer",
         "minimum": 0,
         "description": "Optional long-edge cap for the returned PNG, in pixels (aspect ratio \
-            preserved). Omitted or 0 returns the full-size capture. When the cap downsizes \
-            the image, the response reports `screenshot_original_width/height`, and x/y read \
-            off it for this session's later scope:\"desktop\" actions (or passed with its \
-            `capture_id`) are mapped back to the full-size frame automatically."
+            preserved). Pass 0 for full-size native capture. When omitted, macOS uses the \
+            configured default (1366 unless changed via config), while Linux and Windows \
+            return the full-size capture. When the cap downsizes the image, the response \
+            reports `screenshot_original_width/height`, and x/y read off it for this \
+            session's later scope:\"desktop\" actions (or passed with its `capture_id`) \
+            are mapped back to the full-size frame automatically."
     })
 }
 
@@ -181,7 +178,6 @@ fn shared_param_canonical(name: &str) -> Option<Value> {
         "button" => button_schema(),
         "scope" => scope_schema(),
         "element_token" => element_token_schema(),
-        "capture_mode" => crate::capture_mode::capture_mode_schema(),
         "timeout_ms" => timeout_ms_schema(),
         _ => return None,
     };
@@ -373,15 +369,14 @@ mod tests {
 
     #[test]
     fn wrong_enum_is_flagged() {
-        // The exact capture_mode regression we just fixed: a stale 3-mode enum.
         let tool = json!({
             "type": "object",
             "properties": {
-                "capture_mode": { "type": "string", "enum": ["som", "vision", "ax"] }
+                "button": { "type": "string", "enum": ["left", "right"] }
             }
         });
-        let v = shared_schema_violations("get_window_state", &tool);
-        assert_eq!(v.len(), 1, "stale capture_mode enum must be flagged: {v:?}");
+        let v = shared_schema_violations("click", &tool);
+        assert_eq!(v.len(), 1, "stale button enum must be flagged: {v:?}");
     }
 
     #[test]

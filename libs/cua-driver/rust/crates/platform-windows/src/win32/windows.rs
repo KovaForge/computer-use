@@ -534,6 +534,42 @@ fn window_class_name(hwnd: HWND) -> String {
     }
 }
 
+/// One launch poll. A packaged desktop app such as Notepad owns its windows
+/// directly, so waiting for an ApplicationFrameHost frame will always time out.
+pub(crate) fn find_packaged_launch_windows(app_pid: u32) -> Vec<WindowInfo> {
+    select_packaged_launch_windows(
+        resolve_uwp_host_window(app_pid),
+        || list_windows(Some(app_pid)),
+        window_class_name,
+    )
+}
+
+fn select_packaged_launch_windows(
+    frame: Option<WindowInfo>,
+    app_windows: impl FnOnce() -> Vec<WindowInfo>,
+    class_name: impl Fn(HWND) -> String,
+) -> Vec<WindowInfo> {
+    if let Some(frame) = frame {
+        return vec![frame];
+    }
+
+    // A CoreWindow can still be waiting to be reparented into its frame.
+    // Once a directly owned window is ready, keep the whole PID listing in
+    // z-order, including minimized windows, just like the normal launch path.
+    let windows = app_windows();
+    if windows.iter().any(|w| {
+        w.is_on_screen
+            && !matches!(
+                class_name(HWND(w.hwnd as *mut _)).as_str(),
+                "" | "Windows.UI.Core.CoreWindow"
+            )
+    }) {
+        windows
+    } else {
+        Vec::new()
+    }
+}
+
 /// Resolve a packaged-app (UWP) process id to the `ApplicationFrameWindow`
 /// that actually hosts it.
 ///
@@ -736,26 +772,112 @@ pub fn resolve_uwp_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
 /// so another process cannot borrow an app's identity by giving its own
 /// window the frame class and reparenting that app's window under it.
 pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
-    let host = crate::history::process_executable_path(host_pid)?;
+    let host = super::apps::process_executable_path(host_pid)?;
     let trusted = crate::browser_platform::system_directory_path()
         .ok()?
         .join("ApplicationFrameHost.exe");
-    if !host
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&trusted.to_string_lossy())
-    {
+    if !host.eq_ignore_ascii_case(&trusted.to_string_lossy()) {
         return None;
     }
     resolve_uwp_app_pid(host_pid, frame_hwnd)
+}
+
+fn trusted_windows_directory() -> Option<String> {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    // Query the shared Windows directory from the OS rather than `SYSTEMROOT`
+    // or a per-user Terminal Services override; fail closed on error.
+    let mut buffer = vec![0u16; 32_768];
+    let length = unsafe { GetSystemWindowsDirectoryW(Some(buffer.as_mut_slice())) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    let dir = std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..length]));
+    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+    canonical.to_str().map(str::to_owned)
+}
+
+/// Only the system's own `<WindowsDir>\explorer.exe` is trusted for a
+/// `CabinetWClass` handoff, preventing another process that registers the same
+/// window class from being resolved as File Explorer.
+fn is_explorer_cabinet_window(hwnd: HWND, expected_pid: Option<u32>, windows_dir: &str) -> bool {
+    let class = crate::explorer_handoff::EXPLORER_WINDOW_CLASS;
+    if window_class_name(hwnd) != class || window_is_cloaked(hwnd) == Some(true) {
+        return false;
+    }
+    let raw_hwnd = hwnd.0 as usize as u64;
+    crate::explorer_handoff::is_verified_explorer_owner_with(
+        window_owner_pid(raw_hwnd),
+        expected_pid,
+        windows_dir,
+        super::apps::process_executable_path,
+        |pid| window_owner_pid(raw_hwnd) == Some(pid) && window_class_name(hwnd) == class,
+    )
+}
+
+/// Snapshot visible, uncloaked top-level `CabinetWClass` handles owned by
+/// `<WindowsDir>\explorer.exe` before launching `explorer.exe`. Returns `None`
+/// if the Windows directory or `EnumWindows` cannot be queried so callers fail
+/// closed instead of mistaking a pre-existing window for the new one.
+pub(crate) fn snapshot_visible_explorer_windows() -> Option<HashSet<u64>> {
+    struct SnapshotState {
+        windows_dir: String,
+        hwnds: HashSet<u64>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut SnapshotState);
+        if IsWindowVisible(hwnd).0 != 0
+            && is_explorer_cabinet_window(hwnd, None, &state.windows_dir)
+        {
+            state.hwnds.insert(hwnd.0 as usize as u64);
+        }
+        TRUE
+    }
+    let mut state = SnapshotState {
+        windows_dir: trusted_windows_directory()?,
+        hwnds: HashSet::new(),
+    };
+    unsafe { EnumWindows(Some(cb), LPARAM(&mut state as *mut SnapshotState as isize)) }.ok()?;
+    Some(state.hwnds)
+}
+
+/// Select newly opened File Explorer windows from a front-to-back listing,
+/// binding to the frontmost matching window's owning pid.
+fn select_new_explorer_windows(
+    windows: Vec<WindowInfo>,
+    pre_launch_hwnds: &HashSet<u64>,
+    mut is_explorer_cabinet: impl FnMut(&WindowInfo) -> bool,
+) -> Option<(u32, Vec<WindowInfo>)> {
+    let mut new_windows = windows
+        .into_iter()
+        .filter(|w| !pre_launch_hwnds.contains(&w.hwnd) && is_explorer_cabinet(w));
+    let first = new_windows.next()?;
+    let owner_pid = first.pid;
+    let mut owned = vec![first];
+    owned.extend(new_windows.filter(|w| w.pid == owner_pid));
+    Some((owner_pid, owned))
+}
+
+/// Find newly opened, uncloaked `CabinetWClass` window(s) owned by
+/// `<WindowsDir>\explorer.exe` after a delegating `explorer.exe` launch.
+pub(crate) fn find_new_explorer_windows(
+    pre_launch_hwnds: &HashSet<u64>,
+) -> Option<(u32, Vec<WindowInfo>)> {
+    let windows_dir = trusted_windows_directory()?;
+    select_new_explorer_windows(list_windows_via_win32(None), pre_launch_hwnds, |w| {
+        is_explorer_cabinet_window(HWND(w.hwnd as *mut _), Some(w.pid), &windows_dir)
+    })
 }
 
 #[cfg(test)]
 mod exact_window_tests {
     use super::{
         exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
-        owner_chain_reaches_target, post_action_foreground_allowed, target_dismissed,
-        window_is_on_screen, PidWindowLookup, PostActionForegroundRelation, WindowInfo,
+        owner_chain_reaches_target, post_action_foreground_allowed, select_new_explorer_windows,
+        select_packaged_launch_windows, target_dismissed, window_is_on_screen, PidWindowLookup,
+        PostActionForegroundRelation, WindowInfo,
     };
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn window(pid: u32, hwnd: u64) -> WindowInfo {
@@ -770,6 +892,85 @@ mod exact_window_tests {
             is_on_screen: true,
             minimized: false,
         }
+    }
+
+    #[test]
+    fn packaged_desktop_windows_are_ready_on_the_first_frame_miss() {
+        let mut minimized = window(42, 11);
+        minimized.minimized = true;
+        minimized.is_on_screen = false;
+        let wins = select_packaged_launch_windows(
+            None,
+            || vec![window(42, 10), minimized],
+            |_| "Notepad".into(),
+        );
+        assert_eq!(wins.iter().map(|w| w.hwnd).collect::<Vec<_>>(), [10, 11]);
+    }
+
+    #[test]
+    fn a_transient_core_window_or_off_screen_window_does_not_end_the_frame_wait() {
+        let mut hidden = window(42, 11);
+        hidden.is_on_screen = false;
+        let wins = select_packaged_launch_windows(
+            None,
+            || vec![window(42, 10), hidden],
+            |hwnd| match hwnd.0 as u64 {
+                10 => "Windows.UI.Core.CoreWindow".into(),
+                _ => "Notepad".into(),
+            },
+        );
+        assert!(wins.is_empty());
+    }
+
+    #[test]
+    fn a_hosted_launch_reports_only_the_matching_frame_and_its_owner() {
+        let wins = select_packaged_launch_windows(
+            Some(window(77, 20)),
+            || vec![window(42, 10)],
+            |_| "Notepad".into(),
+        );
+        assert_eq!(wins.len(), 1);
+        assert_eq!((wins[0].pid, wins[0].hwnd), (77, 20));
+    }
+
+    #[test]
+    fn explorer_selection_excludes_pre_existing_and_non_explorer_windows() {
+        let pre = HashSet::from([0x1001, 0x1002]);
+        let listed = vec![
+            window(999, 0x3001),
+            window(4567, 0x2003),
+            window(4567, 0x1001),
+            window(4567, 0x1002),
+        ];
+        let (pid, wins) = select_new_explorer_windows(listed, &pre, |w| w.pid == 4567).unwrap();
+        assert_eq!(pid, 4567);
+        assert_eq!(
+            wins.into_iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+            [0x2003]
+        );
+        assert!(select_new_explorer_windows(
+            vec![window(4567, 0x1001), window(999, 0x3001)],
+            &pre,
+            |w| w.pid == 4567
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn explorer_selection_binds_to_frontmost_owner_pid() {
+        let pre = HashSet::from([0x1001]);
+        let listed = vec![
+            window(6789, 0x2004),
+            window(4567, 0x2005),
+            window(6789, 0x2006),
+        ];
+        let (pid, wins) =
+            select_new_explorer_windows(listed, &pre, |w| matches!(w.pid, 4567 | 6789)).unwrap();
+        assert_eq!(pid, 6789);
+        assert_eq!(
+            wins.into_iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+            [0x2004, 0x2006]
+        );
     }
 
     #[test]
