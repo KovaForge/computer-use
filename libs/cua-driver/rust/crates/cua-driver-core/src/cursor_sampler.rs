@@ -194,64 +194,224 @@ const HYPRLAND_QUERY_DEADLINE: Duration = Duration::from_millis(100);
 #[cfg(target_os = "linux")]
 const HYPRLAND_REPLY_LIMIT: usize = 128;
 
+// FORK PATCH: #1 - fall back to live Hyprland IPC sockets when HYPRLAND_INSTANCE_SIGNATURE is stale or unset.
 #[cfg(target_os = "linux")]
-fn sample_hyprland_cursor(stop: &AtomicBool) -> Option<(f64, f64)> {
-    let path = hyprland_socket_path(|name| std::env::var_os(name))?;
-    query_hyprland_cursor(&path, stop)
+enum CursorQueryOutcome {
+    Position(f64, f64),
+    Unreachable,
+    Other,
 }
 
 #[cfg(target_os = "linux")]
-fn hyprland_socket_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    // Explicit session metadata wins over a signature inherited from a
-    // parent Hyprland session (e.g. nested GNOME, Sway, or X11).
+fn is_valid_hyprland_signature(signature: &str) -> bool {
+    !signature.is_empty()
+        && signature
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_session_allowed(env: &impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     if let Some(kind) = env("XDG_SESSION_TYPE").filter(|v| !v.is_empty()) {
-        if !kind.to_str()?.eq_ignore_ascii_case("wayland") {
-            return None;
+        if !kind
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("wayland"))
+        {
+            return false;
         }
     }
     let current = env("XDG_CURRENT_DESKTOP").filter(|v| !v.is_empty());
     let session = env("XDG_SESSION_DESKTOP").filter(|v| !v.is_empty());
-    // The current desktop can differ from the login session in a nested
-    // compositor. Only fall back to session metadata when it is absent.
     if let Some(desktop) = current.or(session) {
-        if !desktop
-            .to_str()?
-            .split(':')
-            .any(|part| part.eq_ignore_ascii_case("Hyprland"))
-        {
-            return None;
+        if !desktop.to_str().is_some_and(|s| {
+            s.split(':')
+                .any(|part| part.eq_ignore_ascii_case("Hyprland"))
+        }) {
+            return false;
         }
     }
-    let signature = env("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let signature = signature.to_str()?;
-    if signature.is_empty()
-        || signature == "."
-        || signature == ".."
-        || signature.contains(['/', '\0'])
-    {
-        return None;
-    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_runtime_dir(env: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let runtime = env("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
-    if !runtime.is_absolute() {
+    runtime.is_absolute().then_some(runtime)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_hyprland_lock(content: &str) -> Option<(u32, String)> {
+    let mut lines = content.lines();
+    let pid = lines.next()?.trim().parse::<u32>().ok()?;
+    if pid == 0 {
         return None;
     }
+    let display = lines.next()?.trim();
+    if display.is_empty() {
+        return None;
+    }
+    Some((pid, display.to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_lock_matches(instance_dir: &std::path::Path, wayland_display: Option<&str>) -> bool {
+    let lock_path = instance_dir.join("hyprland.lock");
+    let Ok(meta) = std::fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&lock_path) else {
+        return false;
+    };
+    let Some((pid, lock_display)) = parse_hyprland_lock(&content) else {
+        return false;
+    };
+    if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        return false;
+    }
+    match wayland_display {
+        Some(expected) if !expected.is_empty() => lock_display == expected,
+        _ => true,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_fallback_socket_paths(
+    runtime: &std::path::Path,
+    exclude_signature: Option<&str>,
+    wayland_display: Option<&str>,
+) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    let hypr_dir = runtime.join("hypr");
+    let Ok(hypr_meta) = std::fs::symlink_metadata(&hypr_dir) else {
+        return Vec::new();
+    };
+    if !hypr_meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&hypr_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(bool, std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(signature) = name.to_str() else {
+            continue;
+        };
+        if !is_valid_hyprland_signature(signature) || exclude_signature == Some(signature) {
+            continue;
+        }
+        let instance_dir = entry.path();
+        let sock = instance_dir.join(".socket.sock");
+        let Ok(sock_meta) = std::fs::symlink_metadata(&sock) else {
+            continue;
+        };
+        if !sock_meta.file_type().is_socket() {
+            continue;
+        }
+        let mtime = sock_meta
+            .modified()
+            .or_else(|_| entry.metadata().and_then(|m| m.modified()))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let lock_match = hyprland_lock_matches(&instance_dir, wayland_display);
+        candidates.push((lock_match, mtime, sock));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().map(|(_, _, path)| path).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn sample_hyprland_cursor(stop: &AtomicBool) -> Option<(f64, f64)> {
+    sample_hyprland_cursor_with_env(|name| std::env::var_os(name), stop)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_hyprland_cursor_with_env(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    stop: &AtomicBool,
+) -> Option<(f64, f64)> {
+    if !hyprland_session_allowed(&env) {
+        return None;
+    }
+    let runtime = hyprland_runtime_dir(&env)?;
+    let wayland_display = env("WAYLAND_DISPLAY").and_then(|v| v.into_string().ok());
+    let raw_sig = env("HYPRLAND_INSTANCE_SIGNATURE");
+    let configured_sig = match raw_sig {
+        Some(ref value) if !value.is_empty() => {
+            let s = value.to_str()?;
+            if !is_valid_hyprland_signature(s) {
+                return None;
+            }
+            Some(s)
+        }
+        _ => None,
+    };
+
+    if let Some(sig) = configured_sig {
+        let primary = runtime.join("hypr").join(sig).join(".socket.sock");
+        match query_hyprland_cursor_outcome(&primary, stop) {
+            CursorQueryOutcome::Position(x, y) => return Some((x, y)),
+            CursorQueryOutcome::Other => return None,
+            CursorQueryOutcome::Unreachable => {}
+        }
+    }
+
+    for candidate in
+        hyprland_fallback_socket_paths(&runtime, configured_sig, wayland_display.as_deref())
+    {
+        match query_hyprland_cursor_outcome(&candidate, stop) {
+            CursorQueryOutcome::Position(x, y) => return Some((x, y)),
+            CursorQueryOutcome::Other => return None,
+            CursorQueryOutcome::Unreachable => continue,
+        }
+    }
+    None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn hyprland_socket_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if !hyprland_session_allowed(&env) {
+        return None;
+    }
+    let signature = env("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let signature = signature.to_str()?;
+    if !is_valid_hyprland_signature(signature) {
+        return None;
+    }
+    let runtime = hyprland_runtime_dir(&env)?;
     // Hyprland v0.45.0 hyprctl/main.cpp:getRuntimeDir/request:
     // $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock,
     // or /run/user/<uid>/hypr/... when XDG_RUNTIME_DIR is unset.
     Some(runtime.join("hypr").join(signature).join(".socket.sock"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn query_hyprland_cursor(path: &std::path::Path, stop: &AtomicBool) -> Option<(f64, f64)> {
+    match query_hyprland_cursor_outcome(path, stop) {
+        CursorQueryOutcome::Position(x, y) => Some((x, y)),
+        CursorQueryOutcome::Unreachable | CursorQueryOutcome::Other => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_hyprland_cursor_outcome(path: &std::path::Path, stop: &AtomicBool) -> CursorQueryOutcome {
     use std::io::{ErrorKind, Read};
     use std::net::Shutdown;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
     if stop.load(Ordering::Relaxed) {
-        return None;
+        return CursorQueryOutcome::Other;
     }
 
     let deadline = Instant::now() + HYPRLAND_QUERY_DEADLINE;
@@ -259,7 +419,7 @@ fn query_hyprland_cursor(path: &std::path::Path, stop: &AtomicBool) -> Option<(f
     // SAFETY: sockaddr_un is a plain C struct; zero initializes the pathname.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
-        return None;
+        return CursorQueryOutcome::Other;
     }
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (dst, src) in address.sun_path.iter_mut().zip(bytes) {
@@ -276,7 +436,7 @@ fn query_hyprland_cursor(path: &std::path::Path, stop: &AtomicBool) -> Option<(f
         )
     };
     if fd < 0 {
-        return None;
+        return CursorQueryOutcome::Other;
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     // SAFETY: address is initialized and its size matches the supplied length.
@@ -292,32 +452,49 @@ fn query_hyprland_cursor(path: &std::path::Path, stop: &AtomicBool) -> Option<(f
     // evaluates this socket synchronously; an unclosed connection freezes
     // the compositor until its five-second timeout, so we always drop.
     if connected != 0 {
-        return None;
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        return if matches!(errno, Some(libc::ENOENT | libc::ECONNREFUSED)) {
+            CursorQueryOutcome::Unreachable
+        } else {
+            CursorQueryOutcome::Other
+        };
     }
     let mut stream = std::os::unix::net::UnixStream::from(fd);
-    write_all_deadline(&mut stream, HYPRLAND_CURSORPOS_REQUEST, deadline, stop)?;
-    stream.shutdown(Shutdown::Write).ok()?;
+    let Some(()) = write_all_deadline(&mut stream, HYPRLAND_CURSORPOS_REQUEST, deadline, stop)
+    else {
+        return CursorQueryOutcome::Other;
+    };
+    if stream.shutdown(Shutdown::Write).is_err() {
+        return CursorQueryOutcome::Other;
+    }
 
     let mut reply = Vec::with_capacity(HYPRLAND_REPLY_LIMIT);
     let mut chunk = [0; HYPRLAND_REPLY_LIMIT];
     loop {
         if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            return None;
+            return CursorQueryOutcome::Other;
         }
         match stream.read(&mut chunk) {
             // The peer can close after the deadline or a stop while this
             // thread was descheduled past the check above.
-            Ok(0) if stop.load(Ordering::Relaxed) || Instant::now() >= deadline => return None,
-            Ok(0) => return parse_hypr_cursorpos_json(&reply),
+            Ok(0) if stop.load(Ordering::Relaxed) || Instant::now() >= deadline => {
+                return CursorQueryOutcome::Other
+            }
+            Ok(0) => {
+                return match parse_hypr_cursorpos_json(&reply) {
+                    Some((x, y)) => CursorQueryOutcome::Position(x, y),
+                    None => CursorQueryOutcome::Other,
+                };
+            }
             Ok(n) if reply.len() + n <= HYPRLAND_REPLY_LIMIT => {
                 reply.extend_from_slice(&chunk[..n])
             }
-            Ok(_) => return None,
+            Ok(_) => return CursorQueryOutcome::Other,
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(_) => return CursorQueryOutcome::Other,
         }
     }
 }
@@ -641,6 +818,159 @@ mod linux_cursor_tests {
             parse_hypr_cursorpos_json(br#"{"x":4367,"y":-964,"extra":true}"#),
             Some((4367.0, -964.0))
         );
+    }
+
+    // FORK PATCH: #1 - unit tests for stale/missing HYPRLAND_INSTANCE_SIGNATURE fallback.
+    #[test]
+    fn cursor_sampler_falls_back_from_stale_or_missing_hyprland_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path();
+        let hypr = runtime.join("hypr");
+        std::fs::create_dir_all(&hypr).unwrap();
+
+        let my_pid = std::process::id();
+
+        let stale_dir = hypr.join("stale_sig");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let dead_sock = stale_dir.join(".socket.sock");
+        let dead_listener = UnixListener::bind(&dead_sock).unwrap();
+        drop(dead_listener);
+
+        let wrong_dir = hypr.join("wrong_display");
+        std::fs::create_dir_all(&wrong_dir).unwrap();
+        let wrong_sock = wrong_dir.join(".socket.sock");
+        let wrong_listener = UnixListener::bind(&wrong_sock).unwrap();
+        std::fs::write(
+            wrong_dir.join("hyprland.lock"),
+            format!("{my_pid}\nwayland-9\n"),
+        )
+        .unwrap();
+        let wrong_handle = std::thread::spawn(move || {
+            let _ = wrong_listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok((mut s, _)) = wrong_listener.accept() {
+                    let _ = s.write_all(br#"{"x":1,"y":1}"#);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let live_dir = hypr.join("live_sig");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let live_sock = live_dir.join(".socket.sock");
+        let live_listener = UnixListener::bind(&live_sock).unwrap();
+        std::fs::write(
+            live_dir.join("hyprland.lock"),
+            format!("{my_pid}\nwayland-1\n"),
+        )
+        .unwrap();
+        let live_handle = std::thread::spawn(move || {
+            let mut served = 0usize;
+            while served < 2 {
+                if let Ok((mut s, _)) = live_listener.accept() {
+                    let mut req = Vec::new();
+                    let _ = s.read_to_end(&mut req);
+                    let _ = s.write_all(br#"{"x":42,"y":99}"#);
+                    served += 1;
+                }
+            }
+        });
+
+        let invalid_dir = hypr.join("bad-sig");
+        std::fs::create_dir_all(&invalid_dir).unwrap();
+        let _invalid_listener = UnixListener::bind(invalid_dir.join(".socket.sock")).unwrap();
+
+        let symlink_dir = hypr.join("sym_sig");
+        std::os::unix::fs::symlink(&live_dir, &symlink_dir).unwrap();
+
+        let fallback = hyprland_fallback_socket_paths(runtime, Some("stale_sig"), Some("wayland-1"));
+        assert_eq!(fallback.first(), Some(&live_sock));
+        assert!(!fallback.iter().any(|p| p.to_string_lossy().contains("bad-sig")));
+        assert!(!fallback.iter().any(|p| p.to_string_lossy().contains("sym_sig")));
+
+        let runtime_str = runtime.to_str().unwrap().to_string();
+        let stale_env = [
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "Hyprland"),
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("XDG_RUNTIME_DIR", runtime_str.as_str()),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "stale_sig"),
+        ];
+        assert_eq!(
+            sample_hyprland_cursor_with_env(
+                |name| {
+                    stale_env
+                        .iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| (*v).into())
+                },
+                &AtomicBool::new(false)
+            ),
+            Some((42.0, 99.0))
+        );
+
+        let missing_env = [
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "Hyprland"),
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("XDG_RUNTIME_DIR", runtime_str.as_str()),
+        ];
+        assert_eq!(
+            sample_hyprland_cursor_with_env(
+                |name| {
+                    missing_env
+                        .iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| (*v).into())
+                },
+                &AtomicBool::new(false)
+            ),
+            Some((42.0, 99.0))
+        );
+
+        let bad_sig_env = [
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "Hyprland"),
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("XDG_RUNTIME_DIR", runtime_str.as_str()),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "../escape"),
+        ];
+        assert_eq!(
+            sample_hyprland_cursor_with_env(
+                |name| {
+                    bad_sig_env
+                        .iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| (*v).into())
+                },
+                &AtomicBool::new(false)
+            ),
+            None
+        );
+
+        let gnome_env = [
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "GNOME"),
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("XDG_RUNTIME_DIR", runtime_str.as_str()),
+        ];
+        assert_eq!(
+            sample_hyprland_cursor_with_env(
+                |name| {
+                    gnome_env
+                        .iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| (*v).into())
+                },
+                &AtomicBool::new(false)
+            ),
+            None
+        );
+
+        live_handle.join().unwrap();
+        let _ = wrong_handle.join();
     }
 }
 
