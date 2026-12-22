@@ -353,11 +353,11 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "a11y_snapshot",
-            "description": "Capture the accessibility tree JSON for a desktop window via cua-driver (with Wayland enabled and live Hyprland session signature injected). Optionally filter by window_id, pid, app substring, query, and max_depth.",
+            "description": "Capture the accessibility tree JSON for a desktop window via cua-driver (requires a running cua-driver serve daemon with CUA_DRIVER_RS_ENABLE_WAYLAND=1). Target by pid, app substring, or cua-driver window_id; when window_id (or pid) is omitted, it is resolved via cua-driver call list_windows. Optionally filter with query and max_depth.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional exact window_id from list_windows" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional exact cua-driver window_id (resolved via cua-driver call list_windows when omitted; note that cua-realtime's list_windows does not emit window_id)" },
                     "pid": { "type": "integer", "minimum": 1, "description": "Optional process ID of the target window" },
                     "app": { "type": "string", "description": "Optional case-insensitive app name or window title substring" },
                     "query": { "type": "string", "description": "Optional accessibility query filter passed to get_window_state" },
@@ -605,6 +605,25 @@ fn resolve_cua_driver_bin() -> std::path::PathBuf {
     std::path::PathBuf::from("cua-driver")
 }
 
+const CUA_DRIVER_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn run_command_output_with_timeout(
+    mut cmd: tokio::process::Command,
+    label: &str,
+    timeout: std::time::Duration,
+) -> std::result::Result<std::process::Output, String> {
+    // Ensure a hung child is killed when the timeout drops the output future.
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(err)) => Err(format!("failed to run {label}: {err}")),
+        Err(_) => Err(format!(
+            "{label} timed out after {:.1}s",
+            timeout.as_secs_f64()
+        )),
+    }
+}
+
 async fn run_cua_driver_call(tool: &str, args: &Value) -> std::result::Result<Value, String> {
     let mut cmd = tokio::process::Command::new(resolve_cua_driver_bin());
     cmd.args(["call", tool, &args.to_string()]);
@@ -612,10 +631,12 @@ async fn run_cua_driver_call(tool: &str, args: &Value) -> std::result::Result<Va
     if let Some(sig) = discover_hyprland_signature() {
         cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
     }
-    let out = cmd
-        .output()
-        .await
-        .map_err(|err| format!("failed to run cua-driver {tool}: {err}"))?;
+    let out = run_command_output_with_timeout(
+        cmd,
+        &format!("cua-driver {tool}"),
+        CUA_DRIVER_CALL_TIMEOUT,
+    )
+    .await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -869,5 +890,24 @@ mod tests {
 
         let missing = parse_a11y_snapshot_request(&json!({ "app": "nonexistent" })).unwrap();
         assert!(select_window_target(&sample, &missing).is_err());
+    }
+
+    #[tokio::test]
+    async fn cua_driver_command_helper_times_out() {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("5");
+        let start = std::time::Instant::now();
+        let err = run_command_output_with_timeout(
+            cmd,
+            "cua-driver test_hang",
+            std::time::Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("cua-driver test_hang") && err.contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }
