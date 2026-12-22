@@ -92,6 +92,8 @@ fn launch_app_rejects_reserved_and_invalid_env_entries() {
         "LD_LIBRARY_PATH",
         "LD_AUDIT",
         "LD_DYNAMIC_WEAK",
+        "LD_DEBUG",
+        "LD_ORIGIN_PATH",
         "PATH",
         "HOME",
         "XDG_CONFIG_HOME",

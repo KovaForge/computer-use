@@ -17,10 +17,6 @@ const RESERVED_ENV: &[&str] = &[
     "HYPRLAND_INSTANCE_SIGNATURE",
     "DBUS_SESSION_BUS_ADDRESS",
     "DISPLAY",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "LD_DYNAMIC_WEAK",
     "PATH",
     "HOME",
     "XDG_CONFIG_HOME",
@@ -85,7 +81,7 @@ fn valid_env_name(name: &str) -> bool {
 }
 
 fn is_reserved_env(name: &str) -> bool {
-    RESERVED_ENV.contains(&name) || name.starts_with("HYPR_COMPUTER_")
+    RESERVED_ENV.contains(&name) || name.starts_with("LD_") || name.starts_with("HYPR_COMPUTER_")
 }
 
 impl Tool for LaunchApp {
@@ -109,7 +105,7 @@ impl Tool for LaunchApp {
                 "env": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": "Optional extra environment variables (KEY: VALUE) for the app. Sandbox, loader, PATH, HOME, XDG_*_HOME, proxy, and HYPR_COMPUTER_* variables are refused.",
+                    "description": "Optional extra environment variables (KEY: VALUE) for the app. Sandbox, loader (LD_*), PATH, HOME, XDG_*_HOME, proxy, and HYPR_COMPUTER_* variables are refused.",
                 },
             },
             "required": ["app"],
