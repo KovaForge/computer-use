@@ -31,6 +31,8 @@ fn handshake_then_the_tool_list() {
             "key",
             "scroll",
             "drag",
+            "mouse_down",
+            "mouse_up",
             "open_url",
             "save_workflow",
             "run_workflow",

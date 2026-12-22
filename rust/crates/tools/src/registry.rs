@@ -16,9 +16,9 @@ use crate::args;
 use crate::recording::{self, Recording};
 use crate::settle::Settle;
 use crate::{
-    batch, click, controls, drag, forget_workflow, key, launch_app, r#move, open_url,
-    press_control, read_screen, release_screen, run_workflow, save_workflow, screenshot, scroll,
-    r#type,
+    batch, click, controls, drag, forget_workflow, key, launch_app, mouse_down, mouse_up, r#move,
+    open_url, press_control, read_screen, release_screen, run_workflow, save_workflow, screenshot,
+    scroll, r#type,
 };
 // FORK PATCH: #2: the tools for the user's real desktop.
 use crate::{desktop_input, desktop_screenshot, desktop_windows};
@@ -34,6 +34,9 @@ const TOOLS: &[&dyn Tool] = &[
     &key::Key,
     &scroll::Scroll,
     &drag::Drag,
+    // FORK PATCH: #3: hold and release pointer buttons across tool calls.
+    &mouse_down::MouseDown,
+    &mouse_up::MouseUp,
     &open_url::OpenUrl,
     &save_workflow::SaveWorkflow,
     &run_workflow::RunWorkflow,

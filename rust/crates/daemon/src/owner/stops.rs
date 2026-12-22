@@ -132,6 +132,7 @@ impl State {
     pub(super) fn stop_all(&mut self, reply: oneshot::Sender<Reply>) {
         self.stops.step(Event::StopAll);
         let ids = self.stop_ids();
+        self.release_stopped_buttons(&ids);
         info!("stopped every agent ({})", ids.len());
         let answer = match ids.len() {
             0 => "No agent is working. Agents that start now are stopped until \
@@ -179,6 +180,24 @@ impl State {
         };
         let _ = reply.send(Reply::Done(answer));
         self.after_stop_step();
+    }
+
+    /// FORK PATCH: #3: releases buttons left held across tool calls for
+    /// stopped sessions that have no input call currently in flight.
+    pub(super) fn release_stopped_buttons(&self, ids: &[SessionId]) {
+        for &id in ids {
+            if self.stops.get(id).is_some_and(|s| s.call == Call::Idle)
+                && let Some(screen) = self
+                    .sessions
+                    .data(id)
+                    .and_then(|live| live.screen.as_ref())
+                    .cloned()
+            {
+                tokio::spawn(async move {
+                    let _ = screen.release_buttons().await;
+                });
+            }
+        }
     }
 
     /// The sessions `Stops` knows.

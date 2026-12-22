@@ -44,6 +44,17 @@ fn act(state: &mut State, action: Action) -> Result<(), String> {
             Ok(())
         }
         Action::Drag { .. } => Err("a drag comes as a press, moves and a release".to_owned()),
+        Action::DragHold { .. } => Err("a held drag comes as a press and moves".to_owned()),
+        Action::MouseDown { at, button } => {
+            state.press_button(at, button)?;
+            state.note_agent_press(at);
+            Ok(())
+        }
+        Action::MouseUp { at, button } => {
+            state.release_button(at, button)?;
+            state.note_agent_release_at(at);
+            Ok(())
+        }
     }
 }
 
@@ -133,6 +144,16 @@ pub fn answer(state: &mut State, request: Incoming, out: &mut impl Write) -> io:
         Ok(Request::CloseView) => {
             state.release_view("released by agent");
             out.write_all(Reply::Done(state.commits).line().as_bytes())?;
+        }
+        Ok(Request::ReleaseButtons) => {
+            if state.held_buttons.is_empty() {
+                out.write_all(Reply::Done(state.commits).line().as_bytes())?;
+            } else {
+                give(state, out, |state| {
+                    state.release_agent_buttons();
+                    Ok(())
+                })?;
+            }
         }
         Err(line) => {
             let why = format!("unknown request {line:?}");

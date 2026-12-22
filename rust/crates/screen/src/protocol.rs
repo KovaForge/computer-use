@@ -118,6 +118,8 @@ pub enum Request {
     /// screen. Answered with [`Reply::Done`]; closing a closed view changes
     /// nothing.
     CloseView,
+    /// FORK PATCH: #3: release any pointer buttons the agent left held down.
+    ReleaseButtons,
 }
 
 impl Request {
@@ -145,6 +147,26 @@ impl Request {
                 line.push('\n');
                 line
             }
+            Request::Act(Action::DragHold(points)) => {
+                let mut line = String::from("draghold");
+                for p in points {
+                    line.push_str(&format!(" {} {}", p.x, p.y));
+                }
+                line.push('\n');
+                line
+            }
+            Request::Act(Action::MouseDown { at, button }) => {
+                format!("mousedown {} {} {}\n", at.x, at.y, button.name())
+            }
+            Request::Act(Action::MouseUp {
+                at: Some(at),
+                button,
+            }) => {
+                format!("mouseup {} {} {}\n", at.x, at.y, button.name())
+            }
+            Request::Act(Action::MouseUp { at: None, button }) => {
+                format!("mouseup {}\n", button.name())
+            }
             Request::Press(at) => format!("press {} {}\n", at.x, at.y),
             Request::Moves(points) => {
                 let mut line = String::from("moves");
@@ -161,6 +183,7 @@ impl Request {
             Request::Windows => "windows\n".to_owned(),
             Request::View(title) => format!("view {}\n", escape(title)),
             Request::CloseView => "close-view\n".to_owned(),
+            Request::ReleaseButtons => "release-buttons\n".to_owned(),
         }
     }
 
@@ -226,9 +249,35 @@ impl Request {
                 let pts = parse_points(rest, 2)?;
                 Some(Request::Act(Action::Drag(pts)))
             }
+            ("draghold", _) => {
+                let pts = parse_points(rest, 2)?;
+                Some(Request::Act(Action::DragHold(pts)))
+            }
+            ("mousedown", _) => {
+                let [x, y, button] = words(rest)?;
+                Some(Request::Act(Action::MouseDown {
+                    at: point(x, y)?,
+                    button: Button::from_name(button)?,
+                }))
+            }
+            ("mouseup", _) => {
+                let parts: Vec<&str> = rest.split(' ').collect();
+                match parts.as_slice() {
+                    [button] => Some(Request::Act(Action::MouseUp {
+                        at: None,
+                        button: Button::from_name(button)?,
+                    })),
+                    [x, y, button] => Some(Request::Act(Action::MouseUp {
+                        at: Some(point(x, y)?),
+                        button: Button::from_name(button)?,
+                    })),
+                    _ => None,
+                }
+            }
             ("windows", "") => Some(Request::Windows),
             ("view", _) => unescape(rest).map(Request::View),
             ("close-view", "") => Some(Request::CloseView),
+            ("release-buttons", "") => Some(Request::ReleaseButtons),
             _ => None,
         }
     }

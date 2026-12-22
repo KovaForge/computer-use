@@ -246,7 +246,8 @@ impl Pipe {
                 | Request::KeyDown(_)
                 | Request::KeyUp(_)
                 | Request::View(_)
-                | Request::CloseView,
+                | Request::CloseView
+                | Request::ReleaseButtons,
                 Some(Reply::Done(commits)),
             ) => Ok(Ok(Answer::Done(commits))),
             (_, Some(Reply::Error(why))) => Ok(Err(why)),
@@ -340,7 +341,10 @@ impl ScreenChild {
         action: Action,
         gate: &dyn InputGate,
     ) -> Result<(), ScreenError> {
-        let watch = if matches!(action, Action::Move(_) | Action::Drag(_)) {
+        let watch = if matches!(
+            action,
+            Action::Move(_) | Action::Drag(_) | Action::DragHold(_) | Action::MouseDown { .. }
+        ) {
             None
         } else {
             self.watch_navigation().await
@@ -359,7 +363,10 @@ impl ScreenChild {
         action: Action,
         gate: &dyn InputGate,
     ) -> Result<(), ScreenError> {
-        let watch = if matches!(action, Action::Move(_) | Action::Drag(_)) {
+        let watch = if matches!(
+            action,
+            Action::Move(_) | Action::Drag(_) | Action::DragHold(_) | Action::MouseDown { .. }
+        ) {
             None
         } else {
             self.watch_navigation().await
@@ -692,6 +699,18 @@ impl ScreenProcess for ScreenChild {
         Box::pin(async move {
             match self
                 .ask_on(&mut *self.pipe.lock().await, &Request::CloseView)
+                .await?
+            {
+                Answer::Done(_) => Ok(()),
+                _ => Err(mismatch()),
+            }
+        })
+    }
+
+    fn release_buttons(&self) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(async move {
+            match self
+                .ask_on(&mut *self.pipe.lock().await, &Request::ReleaseButtons)
                 .await?
             {
                 Answer::Done(_) => Ok(()),

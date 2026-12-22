@@ -55,6 +55,8 @@ pub struct State {
     pub user: User,
     /// Live-view agent cursor and click ripple state.
     pub overlay: AgentOverlay,
+    /// FORK PATCH: #3: pointer buttons the agent left held down.
+    pub held_buttons: Vec<ports::Button>,
     /// Cached encoded PNG for the latest rendered `self.frame`, plus reusable
     /// scratch buffers so screenshots avoid repeated multi-MB allocations.
     pub last_png: Option<(u64, Vec<u8>)>,
@@ -165,6 +167,7 @@ impl State {
             views_opened: 0,
             user: User::default(),
             overlay: AgentOverlay::default(),
+            held_buttons: Vec::new(),
             last_png: None,
             rgb_scratch: Vec::new(),
             space,

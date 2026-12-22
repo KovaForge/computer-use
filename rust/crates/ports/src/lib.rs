@@ -136,6 +136,15 @@ pub enum Action {
     /// remaining point in order, and releases at the last. Always has at
     /// least two points.
     Drag(Vec<Point>),
+    /// FORK PATCH: #3: Like [`Action::Drag`], but leaves the left button held
+    /// at the last point.
+    DragHold(Vec<Point>),
+    /// FORK PATCH: #3: Moves the pointer to `at` and presses `button` without
+    /// releasing it.
+    MouseDown { at: Point, button: Button },
+    /// FORK PATCH: #3: Moves the pointer to `at` (if given) and releases
+    /// `button`.
+    MouseUp { at: Option<Point>, button: Button },
 }
 
 /// A web page for the screen's browser to open.
@@ -414,6 +423,11 @@ pub trait ScreenProcess: Screen {
     /// until they are gone, and removes the files they leave. Needs nothing
     /// from the screen itself.
     fn teardown(&self) -> BoxFuture<'_, ()>;
+    /// FORK PATCH: #3: releases any pointer buttons the agent left held down
+    /// between tool calls.
+    fn release_buttons(&self) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 string_error!(

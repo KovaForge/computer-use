@@ -106,6 +106,13 @@ impl Tool for Drag {
                                     the button, each {\"x\": x, \"y\": y} or [x, y] (2 to 200 points). \
                                     Use instead of x1/y1/x2/y2 for curves and drawing.",
                 },
+                "release": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Release the left button at the end. Pass false to leave it \
+                                    held for mid-drag screenshots, Escape, or a later `mouse_up`. \
+                                    Default true.",
+                },
                 "screenshot": args::screenshot_schema(),
             },
         });
@@ -131,17 +138,24 @@ impl Tool for Drag {
     ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
         Box::pin(async move {
             let points = parse_points(&args)?;
+            let release = args::flag_or(&args, "release", true)?;
             let count = points.len();
             let (Some(&from), Some(&to)) = (points.first(), points.last()) else {
                 return Err(invalid("`points` must have at least 2 points"));
             };
-            Ok(match screen.act(Action::Drag(points)).await {
+            let action = if release {
+                Action::Drag(points)
+            } else {
+                Action::DragHold(points)
+            };
+            let held = if release { "" } else { " (left button held)" };
+            Ok(match screen.act(action).await {
                 Ok(()) if count == 2 => ToolOutput::text(format!(
-                    "Dragged from ({}, {}) to ({}, {}).",
+                    "Dragged from ({}, {}) to ({}, {}){held}.",
                     from.x, from.y, to.x, to.y
                 )),
                 Ok(()) => ToolOutput::text(format!(
-                    "Dragged through {count} points from ({}, {}) to ({}, {}).",
+                    "Dragged through {count} points from ({}, {}) to ({}, {}){held}.",
                     from.x, from.y, to.x, to.y
                 )),
                 Err(e) => ToolOutput::error(format!("Couldn't drag: {e}")),

@@ -290,7 +290,18 @@ impl State {
     }
 
     pub fn note_agent_release(&mut self, at: Point) {
-        self.pulse(at, false, None);
+        self.note_agent_release_at(Some(at));
+    }
+
+    /// FORK PATCH: #3: keeps the cursor pressed while any agent button remains held.
+    pub fn note_agent_release_at(&mut self, at: Option<Point>) {
+        if let Some(pos) = at.or(self.overlay.cursor) {
+            let pressed = !self.held_buttons.is_empty();
+            self.pulse(pos, pressed, None);
+        } else {
+            self.overlay.pressed = !self.held_buttons.is_empty();
+            self.sync_view_overlay();
+        }
     }
 
     pub fn note_agent_scroll(&mut self, at: Point) {

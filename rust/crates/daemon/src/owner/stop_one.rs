@@ -24,6 +24,7 @@ impl State {
         for &id in &ids {
             self.stops.step(Event::Stop(id));
         }
+        self.release_stopped_buttons(&ids);
         let stays = if ids.len() == 1 {
             "Its screen stays"
         } else {

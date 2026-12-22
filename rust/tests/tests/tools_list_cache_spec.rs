@@ -214,6 +214,8 @@ fn the_tools_keep_their_names_and_order() {
             "key",
             "scroll",
             "drag",
+            "mouse_down",
+            "mouse_up",
             "open_url",
             "save_workflow",
             "run_workflow",

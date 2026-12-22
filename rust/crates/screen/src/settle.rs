@@ -104,108 +104,8 @@ pub(crate) fn parts(action: Action, dnd_dwell: bool) -> Result<Vec<Part>, Screen
             .chunks(TYPE_PART)
             .map(|part| Part::immediate(Request::Act(Action::Type(part.iter().collect()))))
             .collect(),
-        Action::Drag(points) => {
-            if points.len() < 2 {
-                return Err(ScreenError("a drag needs at least two points".to_owned()));
-            }
-            for &p in &points {
-                if let Some(why) = off_screen(p) {
-                    return Err(ScreenError(why));
-                }
-            }
-            let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
-                return Err(ScreenError("a drag needs at least two points".to_owned()));
-            };
-            let along = |a: u32, b: u32, step: u32, total: u32| {
-                let (a, b) = (i64::from(a), i64::from(b));
-                (a + (b - a) * i64::from(step) / i64::from(total)) as u32
-            };
-            let interpolate = |a: Point, b: Point| {
-                let dist = a.x.abs_diff(b.x).max(a.y.abs_diff(b.y));
-                let mut seg = Vec::new();
-                if dist > 0 {
-                    let steps = dist.div_ceil(DRAG_PIXEL_STEP).clamp(1, MAX_SEG_STEPS);
-                    for step in 1..=steps {
-                        seg.push(Point {
-                            x: along(a.x, b.x, step, steps),
-                            y: along(a.y, b.y, step, steps),
-                        });
-                    }
-                }
-                seg
-            };
-
-            let is_curve = points.len() > 2;
-            let mut out = Vec::new();
-            // Position the pointer at `first` and let the app read `wl_pointer.enter`
-            // before pressing, preventing apps like GTK4/Pinta from drawing from (0, 0).
-            out.push(Part::immediate(Request::Act(Action::Move(first))));
-            out.push(Part::paced(
-                Request::Press(first),
-                if dnd_dwell {
-                    PRESS_SETTLE
-                } else {
-                    Duration::ZERO
-                },
-            ));
-
-            if is_curve {
-                let mut segs = Vec::new();
-                for pair in points.windows(2) {
-                    let seg = interpolate(pair[0], pair[1]);
-                    if !seg.is_empty() {
-                        segs.push(seg);
-                    }
-                }
-                if segs.is_empty() {
-                    segs.push(vec![last]);
-                }
-                // For standalone curve drags, nudge one interpolated step past the
-                // drag threshold and wait `DRAG_START_SETTLE` before sweeping out of
-                // the element so HTML5 `dragstart` reliably fires on slow renderers.
-                if dnd_dwell && segs[0].len() > 1 {
-                    let nudge = segs[0].remove(0);
-                    out.push(Part::paced(Request::Moves(vec![nudge]), DRAG_START_SETTLE));
-                }
-                let last_idx = segs.len().saturating_sub(1);
-                for (i, seg) in segs.into_iter().enumerate() {
-                    let pace = if dnd_dwell && i == last_idx {
-                        DROP_CONFIRM_PACE
-                    } else if i < last_idx {
-                        CURVE_FRAME_PACE
-                    } else {
-                        Duration::ZERO
-                    };
-                    out.push(Part::paced(Request::Moves(seg), pace));
-                }
-            } else {
-                let mut moves = interpolate(first, last);
-                if moves.is_empty() {
-                    moves.push(last);
-                }
-                let chunks: Vec<_> = moves.chunks(MOVE_CHUNK).collect();
-                let last_idx = chunks.len().saturating_sub(1);
-                for (i, chunk) in chunks.into_iter().enumerate() {
-                    let pace = if dnd_dwell && i == last_idx {
-                        DROP_CONFIRM_PACE
-                    } else if dnd_dwell && i == 0 {
-                        DRAG_START_SETTLE
-                    } else {
-                        Duration::ZERO
-                    };
-                    out.push(Part::paced(Request::Moves(chunk.to_vec()), pace));
-                }
-            }
-
-            if dnd_dwell {
-                // Send a follow-up motion at `last` once `dragenter`/`dragover` has
-                // run, then dwell so `wl_data_offer.accept`/`set_actions` arrives
-                // before `Release`.
-                out.push(Part::paced(Request::Moves(vec![last]), DROP_DWELL));
-            }
-            out.push(Part::immediate(Request::Release(last)));
-            out
-        }
+        Action::Drag(points) => return drag_parts(points, true, dnd_dwell),
+        Action::DragHold(points) => return drag_parts(points, false, false),
         Action::KeyHold { combo, hold_ms } if hold_ms > 0 => vec![
             Part::paced(
                 Request::KeyDown(combo.clone()),
@@ -216,6 +116,117 @@ pub(crate) fn parts(action: Action, dnd_dwell: bool) -> Result<Vec<Part>, Screen
         Action::KeyHold { combo, .. } => vec![Part::immediate(Request::Act(Action::Key(combo)))],
         action => vec![Part::immediate(Request::Act(action))],
     })
+}
+
+/// FORK PATCH: #3: drag waypoints as protocol parts; `release = false` keeps
+/// the left button held at the final point.
+fn drag_parts(
+    points: Vec<Point>,
+    release: bool,
+    dnd_dwell: bool,
+) -> Result<Vec<Part>, ScreenError> {
+    if points.len() < 2 {
+        return Err(ScreenError("a drag needs at least two points".to_owned()));
+    }
+    for &p in &points {
+        if let Some(why) = off_screen(p) {
+            return Err(ScreenError(why));
+        }
+    }
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+        return Err(ScreenError("a drag needs at least two points".to_owned()));
+    };
+    let along = |a: u32, b: u32, step: u32, total: u32| {
+        let (a, b) = (i64::from(a), i64::from(b));
+        (a + (b - a) * i64::from(step) / i64::from(total)) as u32
+    };
+    let interpolate = |a: Point, b: Point| {
+        let dist = a.x.abs_diff(b.x).max(a.y.abs_diff(b.y));
+        let mut seg = Vec::new();
+        if dist > 0 {
+            let steps = dist.div_ceil(DRAG_PIXEL_STEP).clamp(1, MAX_SEG_STEPS);
+            for step in 1..=steps {
+                seg.push(Point {
+                    x: along(a.x, b.x, step, steps),
+                    y: along(a.y, b.y, step, steps),
+                });
+            }
+        }
+        seg
+    };
+
+    let is_curve = points.len() > 2;
+    let mut out = Vec::new();
+    // Position the pointer at `first` and let the app read `wl_pointer.enter`
+    // before pressing, preventing apps like GTK4/Pinta from drawing from (0, 0).
+    out.push(Part::immediate(Request::Act(Action::Move(first))));
+    out.push(Part::paced(
+        Request::Press(first),
+        if dnd_dwell {
+            PRESS_SETTLE
+        } else {
+            Duration::ZERO
+        },
+    ));
+
+    if is_curve {
+        let mut segs = Vec::new();
+        for pair in points.windows(2) {
+            let seg = interpolate(pair[0], pair[1]);
+            if !seg.is_empty() {
+                segs.push(seg);
+            }
+        }
+        if segs.is_empty() {
+            segs.push(vec![last]);
+        }
+        // For standalone curve drags, nudge one interpolated step past the
+        // drag threshold and wait `DRAG_START_SETTLE` before sweeping out of
+        // the element so HTML5 `dragstart` reliably fires on slow renderers.
+        if dnd_dwell && segs[0].len() > 1 {
+            let nudge = segs[0].remove(0);
+            out.push(Part::paced(Request::Moves(vec![nudge]), DRAG_START_SETTLE));
+        }
+        let last_idx = segs.len().saturating_sub(1);
+        for (i, seg) in segs.into_iter().enumerate() {
+            let pace = if dnd_dwell && i == last_idx {
+                DROP_CONFIRM_PACE
+            } else if i < last_idx {
+                CURVE_FRAME_PACE
+            } else {
+                Duration::ZERO
+            };
+            out.push(Part::paced(Request::Moves(seg), pace));
+        }
+    } else {
+        let mut moves = interpolate(first, last);
+        if moves.is_empty() {
+            moves.push(last);
+        }
+        let chunks: Vec<_> = moves.chunks(MOVE_CHUNK).collect();
+        let last_idx = chunks.len().saturating_sub(1);
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let pace = if dnd_dwell && i == last_idx {
+                DROP_CONFIRM_PACE
+            } else if dnd_dwell && i == 0 {
+                DRAG_START_SETTLE
+            } else {
+                Duration::ZERO
+            };
+            out.push(Part::paced(Request::Moves(chunk.to_vec()), pace));
+        }
+    }
+
+    if release {
+        if dnd_dwell {
+            // Send a follow-up motion at `last` once `dragenter`/`dragover` has
+            // run, then dwell so `wl_data_offer.accept`/`set_actions` arrives
+            // before `Release`.
+            out.push(Part::paced(Request::Moves(vec![last]), DROP_DWELL));
+        }
+        out.push(Part::immediate(Request::Release(last)));
+    }
+    Ok(out)
 }
 
 impl ScreenChild {

@@ -59,14 +59,44 @@ impl State {
 
     /// Moves to `at` and presses the left button there: a drag's start.
     pub fn press(&mut self, at: Point) -> Result<(), String> {
-        self.move_pointer(at)?;
-        self.button(Button::Left, ButtonState::Pressed)
+        self.press_button(at, Button::Left)
     }
 
     /// Moves to `at` and releases the left button there: a drag's end.
     pub fn release(&mut self, at: Point) -> Result<(), String> {
+        self.release_button(Some(at), Button::Left)
+    }
+
+    /// FORK PATCH: #3: moves to `at` and presses `button` without releasing.
+    pub fn press_button(&mut self, at: Point, button: Button) -> Result<(), String> {
         self.move_pointer(at)?;
-        self.button(Button::Left, ButtonState::Released)
+        self.button(button, ButtonState::Pressed)?;
+        if !self.held_buttons.contains(&button) {
+            self.held_buttons.push(button);
+        }
+        Ok(())
+    }
+
+    /// FORK PATCH: #3: moves to `at` (if given) and releases `button`.
+    pub fn release_button(&mut self, at: Option<Point>, button: Button) -> Result<(), String> {
+        if let Some(at) = at {
+            self.move_pointer(at)?;
+        }
+        self.button(button, ButtonState::Released)?;
+        self.held_buttons.retain(|held| *held != button);
+        Ok(())
+    }
+
+    /// FORK PATCH: #3: releases every pointer button the agent left held down.
+    pub fn release_agent_buttons(&mut self) {
+        let held = std::mem::take(&mut self.held_buttons);
+        if held.is_empty() {
+            return;
+        }
+        for button in held {
+            let _ = self.button(button, ButtonState::Released);
+        }
+        self.note_agent_release_at(None);
     }
 
     /// Turns the wheel one notch at a time, as a mouse does.

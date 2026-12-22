@@ -215,6 +215,7 @@ impl State {
                     return;
                 }
                 self.user.has_screen = true;
+                self.release_agent_buttons();
                 self.show_banner(true);
                 self.join_clipboards();
             }

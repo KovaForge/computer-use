@@ -25,6 +25,8 @@ mod drag;
 mod forget_workflow;
 mod key;
 mod launch_app;
+mod mouse_down;
+mod mouse_up;
 mod r#move;
 mod open_url;
 mod press_control;
