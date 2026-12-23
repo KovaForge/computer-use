@@ -54,6 +54,19 @@ security unlock-keychain "$SIGNING_KEYCHAIN"
 export CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN="$SIGNING_KEYCHAIN"
 ```
 
+`codesign` can use an identity only when its keychain is in your search list.
+If signing fails with `no identity found` although `security find-identity`
+lists the certificate (seen when installing over SSH), add the keychain once.
+`list-keychains -s` replaces the whole list, so this keeps the existing entries:
+
+```bash
+(
+  IFS=$'\n'
+  security list-keychains -d user -s \
+    $(security list-keychains -d user | sed 's/^ *"//; s/"$//') "$SIGNING_KEYCHAIN"
+)
+```
+
 To use an existing certificate without allowing the installer to select a
 different identity from that keychain, also provide its exact SHA-1 fingerprint:
 
