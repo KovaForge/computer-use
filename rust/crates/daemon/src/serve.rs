@@ -59,6 +59,8 @@ pub struct Wiring {
     pub user_desktop: Option<Arc<dyn UserDesktop>>,
     /// FORK PATCH: #2: whether the settings turn `desktop_input` on.
     pub desktop_input: bool,
+    /// FORK PATCH: #5: whether actions end with a screenshot unless told not to.
+    pub screenshot_after_actions: bool,
 }
 
 /// Runs until `stop` is cancelled, which `watch_signals` does on SIGTERM or
@@ -80,6 +82,7 @@ pub async fn run(
         workflows,
         user_desktop,
         desktop_input,
+        screenshot_after_actions,
     } = wiring;
     let Listening {
         listener,
@@ -103,6 +106,8 @@ pub async fn run(
     );
     // FORK PATCH: #2
     let owner = owner.with_user_desktop(user_desktop, desktop_input);
+    // FORK PATCH: #5
+    let owner = owner.with_screenshot_after_actions(screenshot_after_actions);
     let catalog = Arc::new(Catalog::new(Registry::builtin()));
     let sessions = TaskTracker::new();
     // Socket-activated daemons (owned_path is None) can exit cleanly after

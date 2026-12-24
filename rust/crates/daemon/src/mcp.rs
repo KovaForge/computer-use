@@ -121,7 +121,15 @@ impl ServerHandler for SessionServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
         info.server_info = Implementation::new("hypr-computer", env!("CARGO_PKG_VERSION"));
-        info.instructions = Some(INSTRUCTIONS.to_owned());
+        // FORK PATCH: #5
+        let mut instructions = INSTRUCTIONS.to_owned();
+        if self.session.screenshot_after_actions() {
+            instructions.push_str(
+                "\n- Here every action (click, type, key, scroll, ...) already ends with a \
+                 screenshot: don't call screenshot after one. Pass `screenshot: false` to skip it.",
+            );
+        }
+        info.instructions = Some(instructions);
         info
     }
 

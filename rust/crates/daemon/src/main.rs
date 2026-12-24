@@ -168,6 +168,7 @@ fn main() -> ExitCode {
         workflows: workflows.map(|dir| Arc::new(WorkflowStore::new(dir))),
         user_desktop,
         desktop_input: settings.desktop_input,
+        screenshot_after_actions: settings.screenshot_after_actions,
     };
     match runtime.block_on(serve::run(listening, stop, wiring)) {
         Ok(()) => ExitCode::SUCCESS,

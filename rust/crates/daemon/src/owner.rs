@@ -198,6 +198,8 @@ pub struct Owner {
     /// is on.
     user_desktop: Option<Arc<dyn UserDesktop>>,
     desktop_input: bool,
+    /// FORK PATCH: #5
+    screenshot_after_actions: bool,
 }
 
 impl Owner {
@@ -246,6 +248,7 @@ impl Owner {
                 workflows,
                 user_desktop: None,
                 desktop_input: false,
+                screenshot_after_actions: false,
             },
             owner,
         )
@@ -255,6 +258,13 @@ impl Owner {
     pub fn with_user_desktop(mut self, desktop: Option<Arc<dyn UserDesktop>>, input: bool) -> Self {
         self.user_desktop = desktop;
         self.desktop_input = input;
+        self
+    }
+
+    /// FORK PATCH: #5: makes every session's actions end with a screenshot
+    /// unless the call says otherwise.
+    pub fn with_screenshot_after_actions(mut self, on: bool) -> Self {
+        self.screenshot_after_actions = on;
         self
     }
 
@@ -290,6 +300,7 @@ impl Owner {
             workflows: self.workflows.clone(),
             user_desktop: self.user_desktop.clone(),
             desktop_input: self.desktop_input,
+            screenshot_after_actions: self.screenshot_after_actions,
         }
     }
 
@@ -380,6 +391,8 @@ pub struct Gate {
     /// FORK PATCH: #2
     user_desktop: Option<Arc<dyn UserDesktop>>,
     desktop_input: bool,
+    /// FORK PATCH: #5
+    screenshot_after_actions: bool,
 }
 
 impl Gate {
@@ -530,6 +543,11 @@ impl Admit for Gate {
 
     fn desktop_input(&self) -> bool {
         self.desktop_input
+    }
+
+    // FORK PATCH: #5
+    fn screenshot_after_actions(&self) -> bool {
+        self.screenshot_after_actions
     }
 }
 
