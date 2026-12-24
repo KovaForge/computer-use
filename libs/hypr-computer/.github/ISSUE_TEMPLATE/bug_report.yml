@@ -1,0 +1,73 @@
+name: Bug report
+description: Something in hypr-computer doesn't work as described.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For security problems, don't use this form; see SECURITY.md.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Ask the agent to ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of `hypr-computer check`
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: hypr-computer version
+      placeholder: "for example v1.0.2"
+    validations:
+      required: true
+  - type: input
+    id: hyprland
+    attributes:
+      label: Hyprland version
+      placeholder: "hyprctl version | head -1"
+    validations:
+      required: true
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Agent
+      options:
+        - Claude Code
+        - Codex
+        - Cursor
+        - Gemini CLI
+        - OpenCode
+        - Other (say below)
+    validations:
+      required: true
+  - type: dropdown
+    id: arch
+    attributes:
+      label: Architecture
+      options:
+        - x86-64
+        - ARM64
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: From `hypr-computer log <agent>`. Remove anything private first.
+      render: text

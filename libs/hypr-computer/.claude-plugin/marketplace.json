@@ -1,0 +1,14 @@
+{
+  "name": "hypr-computer",
+  "owner": {
+    "name": "Naeem Malik"
+  },
+  "description": "Private, lightweight computer use for Hyprland.",
+  "plugins": [
+    {
+      "name": "hypr-computer",
+      "source": "./",
+      "description": "Private, lightweight computer use for Hyprland: screenshots, clicks, typing, batching and window tools through a local MCP server. No telemetry, no root."
+    }
+  ]
+}

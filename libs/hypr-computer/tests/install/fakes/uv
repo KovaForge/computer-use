@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Fake uv for the v0.8 (Python) installer: `uv sync` succeeds; `uv run
+# --script <server.py> --check` is the self-check, passing unless
+# $HC_FAKE_STATE/uv-check-exit holds another status; `--version` prints the
+# version in the plugin.json next to the script, as server.py does.
+s=${HC_FAKE_STATE:?the install fakes need HC_FAKE_STATE}
+printf 'uv %s\n' "$*" >> "$s/calls.log"
+[ -e "$s/uv-forbidden" ] && { printf 'uv %s\n' "$*" >> "$s/forbidden.log"; exit 1; }
+[ "${1:-}" = run ] || exit 0
+script="" prev=""
+for a in "$@"; do [ "$prev" = --script ] && script=$a; prev=$a; done
+for a in "$@"; do
+  case "$a" in
+    --check)
+      echo "PASS fake self-check of $script"
+      code=$(cat "$s/uv-check-exit" 2>/dev/null || echo 0)
+      [ "$code" = 0 ] || echo "FAIL fake self-check (told to fail)"
+      exit "$code" ;;
+    --version)
+      sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$(dirname "$script")/.claude-plugin/plugin.json" | head -1
+      exit 0 ;;
+  esac
+done
+exit 0

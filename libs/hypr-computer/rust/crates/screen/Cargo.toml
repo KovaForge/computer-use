@@ -1,0 +1,33 @@
+[package]
+name = "screen"
+description = "An agent's screen: the compositor process, and the daemon's handle on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "hypr-computer-screen"
+path = "src/compositor/main.rs"
+
+[dependencies]
+command-fds = { version = "0.3.3", features = ["tokio"] }
+domain.workspace = true
+png = "0.17.16"
+ports.workspace = true
+rustix = { version = "1.1.6", features = ["event", "fs", "process"] }
+serde_json.workspace = true
+# Smithay is 0.x and changes its API between releases: pinned, upgraded on purpose.
+smithay = { version = "=0.7.0", default-features = false, features = ["wayland_frontend", "desktop", "renderer_pixman", "renderer_gl", "renderer_multi", "backend_egl", "backend_gbm", "backend_drm"] }
+tokio = { workspace = true, features = ["process"] }
+tracing.workspace = true
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client"] }
+zbus = "6.5.0"
+
+[lints]
+workspace = true

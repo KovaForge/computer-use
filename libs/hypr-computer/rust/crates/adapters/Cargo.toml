@@ -1,0 +1,22 @@
+[package]
+name = "adapters"
+description = "Real implementations of the ports traits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+domain.workspace = true
+# The notification service, on the session bus; the version the tests' fake service uses.
+futures-util = "0.3.31"
+ports.workspace = true
+# The user desktop (FORK PATCH: #2): Hyprland's answers, and grim, wtype and ydotool.
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tracing.workspace = true
+zbus = "6.5.0"
+
+[lints]
+workspace = true

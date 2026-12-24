@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# A program an installer under test must not run (sudo, package managers,
+# agent CLIs it should leave alone, ...). Installed under each such name; a
+# call is recorded and fails, and never reaches the machine.
+s=${HC_FAKE_STATE:?the install fakes need HC_FAKE_STATE}
+printf '%s %s\n' "$(basename "$0")" "$*" >> "$s/forbidden.log"
+exit 1

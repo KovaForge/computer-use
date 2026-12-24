@@ -1,0 +1,22 @@
+[package]
+name = "cli"
+description = "hypr-computer: the user's commands, answered by the daemon."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hypr-computer"
+path = "src/main.rs"
+
+[dependencies]
+adapters.workspace = true
+domain.workspace = true
+rustix = { version = "1.1.6", features = ["process"] }
+serde_json.workspace = true
+toml = "0.9"
+
+[lints]
+workspace = true

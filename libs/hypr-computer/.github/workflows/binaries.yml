@@ -1,0 +1,63 @@
+name: binaries
+# The four Rust binaries for both architectures, as workflow artifacts: what
+# scripts/dev-install.sh installs. tests/release/check_artifacts.sh checks them.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: binaries-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      # The screen links pixman and libxkbcommon.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpixman-1-dev libgbm-dev libxkbcommon-dev
+      - run: cargo build --release --locked --bin hypr-computer --bin hypr-computer-daemon --bin hypr-computer-shim --bin hypr-computer-screen
+      - id: stage
+        run: |
+          arch=$(uname -m)
+          mkdir -p "$RUNNER_TEMP/stage"
+          cp target/release/hypr-computer target/release/hypr-computer-daemon \
+            target/release/hypr-computer-shim target/release/hypr-computer-screen "$RUNNER_TEMP/stage/"
+          echo "arch=$arch" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hypr-computer-linux-${{ steps.stage.outputs.arch }}
+          path: ${{ runner.temp }}/stage/
+          if-no-files-found: error
+
+  check:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - run: bash tests/release/check_artifacts.sh --dir artifacts

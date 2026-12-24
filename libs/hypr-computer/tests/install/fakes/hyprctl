@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Fake hyprctl: says which Hyprland runs, and refuses everything else, so an
+# installer under test can't query or change the real desktop.
+s=${HC_FAKE_STATE:?the install fakes need HC_FAKE_STATE}
+printf 'hyprctl %s\n' "$*" >> "$s/calls.log"
+case "${1:-}" in
+  version) echo "Hyprland 0.56.2 built from branch main at commit 0000000 (fake)"; exit 0 ;;
+esac
+printf 'hyprctl %s\n' "$*" >> "$s/forbidden.log"
+exit 1

@@ -1,0 +1,55 @@
+# The Rust rewrite of hypr-computer. See docs/design.md for the design and
+# AGENTS.md ("Rust rewrite") for how to add a tool and run the checks.
+[workspace]
+resolver = "3"
+members = [
+    "crates/domain", "crates/ports", "crates/adapters", "crates/tools", "crates/daemon", "crates/shim", "crates/screen", "crates/cli", "tests",
+    
+    
+    
+    
+    
+    
+]
+
+[workspace.package]
+version = "1.6.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+domain = { path = "crates/domain" }
+ports = { path = "crates/ports" }
+adapters = { path = "crates/adapters" }
+tools = { path = "crates/tools" }
+screen = { path = "crates/screen" }
+
+listenfd = "1.0.2"
+rmcp = { version = "3.11.0", default-features = false, features = ["server"] }
+# preserve_order: `hypr-computer register` keeps the keys of a client's config file in their order. Asked for
+# here, not by the cli alone, so a build of any subset of crates (tests build `-p daemon -p screen`) gets the
+# same serde_json, and doesn't relink binaries a workspace build made.
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi"] }
+
+# Every crate opts in with `[lints] workspace = true`; rust/tests/tests/architecture.rs
+# fails if one doesn't, or if these are weakened.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+# Test programs link the dev profile (test inherits it), so this shrinks every test binary and the
+# dependencies they build; backtraces keep file:line, only variable-level debug info is dropped.
+[profile.dev]
+debug = "line-tables-only"

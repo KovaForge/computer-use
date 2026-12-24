@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Fake mise: `mise which <tool>` fails (a "lazy" shim whose tool isn't
+# installed) unless $HC_FAKE_STATE/mise-installed/<tool> exists. Calls are in
+# $HC_FAKE_STATE/mise.log.
+s=${HC_FAKE_STATE:?the install fakes need HC_FAKE_STATE}
+printf '%s\n' "$*" >> "$s/mise.log"
+[ "${1:-}" = which ] && [ -e "$s/mise-installed/${2:-}" ] && { echo "/opt/mise/installs/${2}/bin/${2}"; exit 0; }
+exit 1

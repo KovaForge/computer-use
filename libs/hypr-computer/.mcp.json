@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "hypr-computer": {
+      "command": "${HOME}/.local/lib/hypr-computer/hypr-computer-shim"
+    }
+  }
+}

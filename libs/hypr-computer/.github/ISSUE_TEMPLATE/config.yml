@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or idea
+    url: https://github.com/malik-na/hypr-computer/discussions
+    about: Ask a question or talk through an idea before opening an issue.
+  - name: Security vulnerability
+    url: https://github.com/malik-na/hypr-computer/security/advisories/new
+    about: Report security problems privately, not as an issue.

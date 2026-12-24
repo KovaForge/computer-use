@@ -1,0 +1,48 @@
+[package]
+name = "workspace-tests"
+description = "Black-box tests that drive the real daemon and shim, and checks on the workspace's structure."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+# The tiny Wayland app the tests put on a screen (see support/app.rs).
+[[bin]]
+name = "hc-test-app"
+path = "app/main.rs"
+
+[dependencies]
+# GPU buffers for `hc-test-app --dmabuf`; the version Smithay's GBM backend uses.
+gbm = { version = "=0.18.0", default-features = false }
+serde_json.workspace = true
+tempfile = "3.27.0"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client"] }
+xkbcommon = "0.8.0"
+
+[dev-dependencies]
+adapters.workspace = true
+base64 = "0.22.1"
+command-fds = "0.3.3"
+# The workflow names and the limits a fake session answers (spec194/).
+domain.workspace = true
+futures-util = "0.3.31"
+png = "0.17.16"
+ports.workspace = true
+tokio.workspace = true
+# The host compositor the live views open on (see view_support/host.rs).
+smithay = { version = "=0.7.0", default-features = false, features = ["wayland_frontend", "desktop", "renderer_pixman"] }
+toml = "0.9"
+tools.workspace = true
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+xkbcommon = { version = "0.8.0", default-features = false }
+# The fake notification service the notice's tests run (see spec29/notifications.rs).
+zbus = "6.5.0"
+
+[lints]
+workspace = true

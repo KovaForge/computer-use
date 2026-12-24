@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Fake `systemctl --user`, with state, for installer tests: no real systemd
+# is reached. State lives in $HC_FAKE_STATE/systemd/.
+#
+# - Every call is appended to $HC_FAKE_STATE/systemctl.log; a call without
+#   --user is also recorded in forbidden.log and fails.
+# - enable/disable [--now], start/stop/restart, is-active, is-enabled,
+#   daemon-reload, show-environment, import-environment.
+# - systemd's socket activation is played simply: while hypr-computer.socket
+#   is active, a daemon runs: the ExecStart= of the installed
+#   hypr-computer.service (%h and %t expanded), started when the socket starts,
+#   binding the socket itself (no LISTEN_FDS). Stopping the socket or the
+#   service kills it with SIGKILL, so, as under systemd (which owns the
+#   socket file), the daemon can't remove its socket file; stopping the
+#   socket then removes that file only if the socket unit says
+#   RemoveOnStop=yes, as systemd does. Stopping only the service while the
+#   socket is active starts it again, as the next connection would. Every
+#   pid it started is in $HC_FAKE_STATE/daemon.pids, for the test to kill.
+# - #170: when $HC_FAKE_STATE/systemctl-interrupt holds `VERB SIGNAL [WORD]`,
+#   the first call with that verb (made by a program whose command line has
+#   WORD, if given: `check` for the self-check) removes the file and sends
+#   SIGNAL to its own process group (as a terminal's Ctrl-C does), then dies
+#   of it.
+#   Just before, it notes the inode of each file in ~/.local/lib/hypr-computer
+#   in $HC_FAKE_STATE/interrupt-inodes ("INODE NAME" lines), so a test can
+#   tell a file put back by replacing it from one written over in place.
+s=${HC_FAKE_STATE:?the install fakes need HC_FAKE_STATE}
+printf '%s\n' "$*" >> "$s/systemctl.log"
+d="$s/systemd"; mkdir -p "$d/enabled" "$d/active"
+user=0 now=0 words=()
+for a in "$@"; do
+  case "$a" in
+    --user) user=1 ;;
+    --now) now=1 ;;
+    -*) ;;
+    *) words+=("$a") ;;
+  esac
+done
+if [ "$user" = 0 ]; then printf 'systemctl %s\n' "$*" >> "$s/forbidden.log"; exit 1; fi
+verb=${words[0]:-}; units=("${words[@]:1}")
+if [ -e "$s/systemctl-interrupt" ]; then
+  read -r iverb isig iword < "$s/systemctl-interrupt" || true
+  parent=$(tr '\0' ' ' < "/proc/$PPID/cmdline" 2>/dev/null || true)
+  if [ "$iverb" = "$verb" ] && { [ -z "${iword:-}" ] || [[ " $parent " == *" $iword "* ]]; }; then
+    rm -f "$s/systemctl-interrupt"
+    for f in "$HOME/.local/lib/hypr-computer"/* "$HOME/.local/lib/hypr-computer"/.[!.]*; do
+      [ -f "$f" ] && printf '%s %s\n' "$(stat -c %i "$f")" "${f##*/}"
+    done > "$s/interrupt-inodes"
+    printf 'interrupt %s at %s\n' "$isig" "$verb" >> "$s/interrupts.log"
+    kill -s "$isig" 0
+    # A signal bash ignores here (none by default) still ends this call.
+    for _ in $(seq 1 100); do sleep 0.05; done
+    exit 1
+  fi
+fi
+unitdir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+SOCKET=hypr-computer.socket SERVICE=hypr-computer.service
+
+daemon_pid() { local p; p=$(cat "$d/daemon.pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && echo "$p"; }
+start_daemon() {
+  daemon_pid >/dev/null && return 0
+  local unit="$unitdir/$SERVICE" exec
+  [ -f "$unit" ] || return 0
+  exec=$(sed -n 's/^ExecStart=[-@:+!]*//p' "$unit" | head -1)
+  exec=${exec//%h/$HOME}; exec=${exec//%t/$XDG_RUNTIME_DIR}
+  [ -n "$exec" ] || return 0
+  # shellcheck disable=SC2086
+  setsid $exec </dev/null >/dev/null 2>>"$s/daemon.log" &
+  local pid=$!
+  echo "$pid" > "$d/daemon.pid"; echo "$pid" >> "$s/daemon.pids"
+  local sock="$XDG_RUNTIME_DIR/hypr-computer/daemon.sock"
+  for _ in $(seq 1 200); do
+    [ -S "$sock" ] && return 0
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.05
+  done
+}
+stop_daemon() {
+  local p; p=$(daemon_pid) || { rm -f "$d/daemon.pid"; return 0; }
+  kill -9 "$p" 2>/dev/null
+  for _ in $(seq 1 100); do kill -0 "$p" 2>/dev/null || break; sleep 0.05; done
+  rm -f "$d/daemon.pid"
+}
+start() {
+  case "$1" in
+    "$SOCKET") touch "$d/active/$SOCKET"; start_daemon ;;
+    "$SERVICE") start_daemon ;;
+  esac
+}
+stop() {
+  case "$1" in
+    "$SOCKET")
+      rm -f "$d/active/$SOCKET"; stop_daemon
+      if grep -qiE '^RemoveOnStop=(yes|true|on|1)[[:space:]]*$' "$unitdir/$SOCKET" 2>/dev/null; then
+        rm -f "$XDG_RUNTIME_DIR/hypr-computer/daemon.sock"
+      fi ;;
+    "$SERVICE") stop_daemon; [ -e "$d/active/$SOCKET" ] && start_daemon ;;
+  esac
+  return 0
+}
+
+case "$verb" in
+  daemon-reload|import-environment|unset-environment|reset-failed) exit 0 ;;
+  show-environment) exit 0 ;;
+  enable) for u in "${units[@]}"; do touch "$d/enabled/$u"; [ "$now" = 1 ] && start "$u"; done; exit 0 ;;
+  disable) for u in "${units[@]}"; do rm -f "$d/enabled/$u"; [ "$now" = 1 ] && stop "$u"; done; exit 0 ;;
+  start) for u in "${units[@]}"; do start "$u"; done; exit 0 ;;
+  stop) for u in "${units[@]}"; do stop "$u"; done; exit 0 ;;
+  restart|try-restart|reload-or-restart) for u in "${units[@]}"; do stop "$u"; start "$u"; done; exit 0 ;;
+  is-enabled)
+    for u in "${units[@]}"; do [ -e "$d/enabled/$u" ] || { echo disabled; exit 1; }; done; echo enabled; exit 0 ;;
+  is-active)
+    for u in "${units[@]}"; do
+      case "$u" in
+        "$SOCKET") [ -e "$d/active/$SOCKET" ] || { echo inactive; exit 3; } ;;
+        "$SERVICE") daemon_pid >/dev/null || { echo inactive; exit 3; } ;;
+        *) echo inactive; exit 3 ;;
+      esac
+    done; echo active; exit 0 ;;
+esac
+printf 'systemctl %s\n' "$*" >> "$s/forbidden.log"
+exit 1

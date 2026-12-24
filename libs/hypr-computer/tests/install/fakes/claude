@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Fake Claude Code CLI, with state. Its user- and local-scope MCP servers live
+# in $HC_FAKE_STATE/claude/: one file per server and scope, `<name>` for the
+# first one added under that name and `<name>@<scope>` for the same name in
+# another scope; line 1 the scope, line 2 the command, then one argument per
+# line (an http or sse server: line 2 `@http` or `@sse`, line 3 its URL).
+# Project-scope servers live, as in the real one, in ./.mcp.json of the
+# directory it runs in (a project shared with a team, maybe in git).
+# Every call is in $HC_FAKE_STATE/claude.log.
+#   claude mcp add [--transport T] [--scope S] [--env K=V] NAME [--] CMD [ARGS...]
+#   claude mcp remove NAME [--scope S]
+#   claude mcp list | claude mcp get NAME
+#   claude plugin list          (no plugins)
+# Like the real one: `mcp add` refuses a name that exists in its scope (the
+# default scope is local); `remove` without --scope refuses a name in more
+# than one scope, and fails for one that doesn't exist; `get` shows the one
+# that wins, local over project over user, and has no Command for an http or
+# sse server. Removing a project server rewrites ./.mcp.json (this fake keeps
+# none of its other entries). Anything else is recorded in forbidden.log and
+# fails.
+# While $HC_FAKE_STATE/claude-add-fails exists, an `mcp add` whose arguments
+# contain its text (empty: every add) fails and changes nothing (#170).
+s=${HC_FAKE_STATE:?the install fakes need HC_FAKE_STATE}
+printf '%s\n' "$*" >> "$s/claude.log"
+d="$s/claude"; mkdir -p "$d"
+project="$PWD/.mcp.json"
+
+# The file of server `$1` in user or local scope `$2`, if any.
+entry() {
+  local f
+  for f in "$d/$1" "$d/$1@$2"; do
+    [ -f "$f" ] && [ "$(head -1 "$f")" = "$2" ] && { echo "$f"; return 0; }
+  done
+  return 1
+}
+in_project() { [ -f "$project" ] && grep -q "\"$1\"[[:space:]]*:" "$project"; }
+# The scopes server `$1` is in, local, project, user (the order `get` goes by).
+scopes() {
+  entry "$1" local >/dev/null && echo local
+  in_project "$1" && echo project
+  entry "$1" user >/dev/null && echo user
+  return 0
+}
+
+case "${1:-} ${2:-}" in
+  "mcp add")
+    if [ -e "$s/claude-add-fails" ]; then
+      want=$(cat "$s/claude-add-fails")
+      if [ -z "$want" ] || [[ "$*" == *"$want"* ]]; then
+        echo "error: failed to write the MCP config (told to fail)" >&2; exit 1
+      fi
+    fi
+    shift 2; scope=local name="" transport=stdio cmd=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; [ -n "$name" ] || { name=$1; shift; }; cmd+=("$@"); break ;;
+        -s|--scope) scope=$2; shift ;;
+        --scope=*) scope=${1#*=} ;;
+        -t|--transport) transport=$2; shift ;;
+        --transport=*) transport=${1#*=} ;;
+        -e|--env|-H|--header) shift ;;
+        --env=*|--header=*) ;;
+        -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
+        *) if [ -z "$name" ]; then name=$1; else cmd+=("$@"); break; fi ;;
+      esac
+      shift
+    done
+    [ -n "$name" ] && [ ${#cmd[@]} -gt 0 ] || { echo "error: missing name or command" >&2; exit 1; }
+    case "$scope" in user|local|project) ;; *) echo "error: invalid scope '$scope'" >&2; exit 1 ;; esac
+    if [ "$scope" = project ]; then
+      in_project "$name" && { echo "MCP server $name already exists in project config" >&2; exit 1; }
+      printf '{"mcpServers": {"%s": {"command": "%s"}}}\n' "$name" "${cmd[0]}" > "$project"
+      echo "Added stdio MCP server $name to project config"; exit 0
+    fi
+    entry "$name" "$scope" >/dev/null && { echo "MCP server $name already exists in $scope config" >&2; exit 1; }
+    f="$d/$name"; [ -e "$f" ] && f="$d/$name@$scope"
+    case "$transport" in
+      http|sse) { echo "$scope"; echo "@$transport"; echo "${cmd[0]}"; } > "$f" ;;
+      *) { echo "$scope"; printf '%s\n' "${cmd[@]}"; } > "$f" ;;
+    esac
+    echo "Added $transport MCP server $name with command: ${cmd[*]} to $scope config"; exit 0 ;;
+  "mcp remove")
+    shift 2; name="" scope=""
+    while [ $# -gt 0 ]; do
+      case "$1" in -s|--scope) scope=$2; shift ;; --scope=*) scope=${1#*=} ;; -*) ;; *) name=$1 ;; esac; shift
+    done
+    if [ -z "$scope" ]; then
+      found=$(scopes "$name")
+      [ -n "$found" ] || { echo "No MCP server found with name: $name" >&2; exit 1; }
+      [ "$(wc -l <<<"$found")" = 1 ] || { echo "MCP server $name exists in multiple scopes; use --scope" >&2; exit 1; }
+      scope=$found
+    fi
+    if [ "$scope" = project ]; then
+      in_project "$name" || { echo "No MCP server found with name: $name in project config" >&2; exit 1; }
+      printf '{"mcpServers": {}}\n' > "$project"
+      echo "Removed MCP server $name from project config"; exit 0
+    fi
+    f=$(entry "$name" "$scope") || { echo "No MCP server found with name: $name in $scope config" >&2; exit 1; }
+    rm -f "$f"; echo "Removed MCP server $name from $scope config"; exit 0 ;;
+  "mcp list")
+    for f in "$d"/*; do
+      [ -e "$f" ] || continue
+      n=$(basename "$f"); n=${n%@*}
+      echo "$n: $(tail -n +2 "$f" | paste -sd' ' -) - ✓ Connected"
+    done
+    exit 0 ;;
+  "mcp get")
+    name=${3:-}
+    scope=$(scopes "$name" | head -1)
+    [ -n "$scope" ] || { echo "No MCP server found with name: $name" >&2; exit 1; }
+    echo "$name:"; echo "  Scope: $scope"
+    if [ "$scope" = project ]; then
+      echo "  Type: stdio"
+      echo "  Command: $(sed -n "s/.*\"$name\"[[:space:]]*:[[:space:]]*{[^}]*\"command\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$project" | head -1)"
+      echo "  Args: "; exit 0
+    fi
+    f=$(entry "$name" "$scope")
+    case "$(sed -n 2p "$f")" in
+      @http|@sse) echo "  Type: $(sed -n 2p "$f" | tr -d @)"; echo "  URL: $(sed -n 3p "$f")" ;;
+      *) echo "  Type: stdio"
+         echo "  Command: $(sed -n 2p "$f")"; echo "  Args: $(tail -n +3 "$f" | paste -sd' ' -)" ;;
+    esac
+    exit 0 ;;
+  "plugin list") exit 0 ;;
+  "--version "*) echo "2.1.0 (Claude Code)"; exit 0 ;;
+esac
+printf 'claude %s\n' "$*" >> "$s/forbidden.log"
+exit 1

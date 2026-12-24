@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Fake `cp` and `install` (#170): a full disk. Passes every call through to
+# the real program of its name, except one: when $HC_FAKE_STATE/disk-full-after
+# holds N, the copy after the first N copies whose destination is under
+# $HOME/.local/lib/ writes half of the file, fails with "No space left on
+# device" and removes the trigger (one fault). Calls are in cp.log.
+s=${HC_FAKE_STATE:?the install fakes need HC_FAKE_STATE}
+me=$(basename "$0") here=$(cd "$(dirname "$0")" && pwd)
+real=""
+IFS=: read -r -a dirs <<<"$PATH"
+for d in "${dirs[@]}"; do
+  [ -n "$d" ] && [ "$(cd "$d" 2>/dev/null && pwd)" != "$here" ] && [ -x "$d/$me" ] && { real="$d/$me"; break; }
+done
+[ -n "$real" ] || { echo "$me: no real $me on PATH" >&2; exit 127; }
+printf '%s %s\n' "$me" "$*" >> "$s/cp.log"
+
+# The source and the destination file of the call.
+target="" paths=() opts=1 prev=""
+for a in "$@"; do
+  if [ "$prev" = -t ] || [ "$prev" = -m ] || [ "$prev" = -o ] || [ "$prev" = -g ] || [ "$prev" = -S ]; then
+    [ "$prev" = -t ] && target=$a; prev=""; continue
+  fi
+  case "$a" in
+    --) opts=0 ;;
+    --target-directory=*) target=${a#*=} ;;
+    -t|-m|-o|-g|-S) [ "$opts" = 1 ] && prev=$a || paths+=("$a") ;;
+    -*) [ "$opts" = 1 ] || paths+=("$a") ;;
+    *) paths+=("$a") ;;
+  esac
+done
+if [ -n "$target" ]; then src=${paths[0]:-}; dest="$target/$(basename "$src")"
+elif [ ${#paths[@]} -ge 2 ]; then src=${paths[0]}; dest=${paths[-1]}; [ -d "$dest" ] && dest="$dest/$(basename "$src")"
+else exec "$real" "$@"; fi
+
+case "$(realpath -m "$dest" 2>/dev/null || echo "$dest")" in
+  "$HOME/.local/lib/"*)
+    if [ -e "$s/disk-full-after" ] && [ -f "$src" ]; then
+      n=$(cat "$s/disk-full-after"); done_=$(cat "$s/disk-full.count" 2>/dev/null || echo 0)
+      if [ "$done_" -ge "${n:-0}" ]; then
+        rm -f "$s/disk-full-after"
+        size=$(stat -c %s "$src")
+        head -c $((size / 2)) "$src" > "$dest" 2>/dev/null
+        printf 'disk full at %s\n' "$dest" >> "$s/cp.log"
+        echo "$me: error writing '$dest': No space left on device" >&2
+        exit 1
+      fi
+      echo $((done_ + 1)) > "$s/disk-full.count"
+    fi ;;
+esac
+exec "$real" "$@"

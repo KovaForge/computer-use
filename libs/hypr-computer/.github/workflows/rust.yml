@@ -1,0 +1,107 @@
+name: rust
+on: workflow_dispatch
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  fmt:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: rustfmt
+      - run: |
+          cargo fmt --all --check || {
+            echo "::error::Formatting differs. Fix: run 'cargo fmt' in rust/ and commit the result."
+            exit 1
+          }
+
+  clippy:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings || {
+            echo "::error::clippy failed. Fix what it names above. For unwrap/expect/panic: return the error with '?' or handle it with a match; tests may unwrap. See AGENTS.md, 'Rust rewrite'."
+            exit 1
+          }
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      # The agent's screen (crates/screen) links pixman and libxkbcommon and
+      # reads xkeyboard-config's files; the tests run foot on it, and give the
+      # notice's tests a private session bus with dbus-daemon.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpixman-1-dev libgbm-dev libxkbcommon-dev xkb-data foot fonts-dejavu-core dbus-daemon
+      # The #26 tests open pages in the runner's own Chromium. Its sandbox needs
+      # unprivileged user namespaces, which Ubuntu 24.04 restricts with
+      # AppArmor ("No usable sandbox!"); allow them, rather than run it unsandboxed.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The browser tests drive a real Chromium, and on CI (CI=true) one that is
+      # missing or won't start fails them rather than skipping them (#110). The
+      # x86-64 runner has Chromium on PATH; the ARM64 one has none, so install
+      # Playwright's Chromium build there and point the tests at it with
+      # HC_BROWSER. (HC_BROWSER=none would skip them on purpose; don't.)
+      # Its first start from the runner's cold disk takes about 20 s, later
+      # ones about 1 s: start it once, so the tests' time limits measure ours,
+      # and so a browser that can't start fails here, by name.
+      - name: Chromium for the browser tests
+        run: |
+          if browser=$(command -v chromium); then
+            echo "Chromium on PATH: $browser"
+          else
+            npx -y playwright@1.65.1 install --with-deps chromium
+            browser=$(find ~/.cache/ms-playwright -path '*/chrome-linux*/chrome' -type f | head -n1)
+            test -x "$browser" || { echo "::error::Playwright installed no Chromium"; exit 1; }
+            echo "HC_BROWSER=$browser" >> "$GITHUB_ENV"
+          fi
+          "$browser" --version
+          timeout 60 "$browser" --headless=new --dump-dom about:blank > /dev/null 2> "$RUNNER_TEMP/warm-up.log" || {
+            tail -n 30 "$RUNNER_TEMP/warm-up.log"
+            echo "::error::$browser doesn't start; the browser tests would fail"
+            exit 1
+          }
+      - run: cargo test --locked --workspace --no-fail-fast

@@ -1,0 +1,28 @@
+name: tests-untouched
+# pull_request_target runs this workflow and the check script as they are on the base branch, so a PR can't
+# edit them to let itself through. It never runs code from the PR: it only reads the PR's commits with git.
+on:
+  pull_request_target:
+    # The PR body is not needed: the test files are matched by content against the tests/* heads.
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Fetch the PR's commits and the tests/* heads (data only, never run)
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head" "+refs/heads/tests/*:refs/remotes/origin/tests/*"
+      - name: Implementation PRs do not touch tests
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: scripts/check-tests-untouched.sh
