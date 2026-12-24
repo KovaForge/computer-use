@@ -4,7 +4,7 @@ Agents should configure the bundled ``cua-driver mcp`` executable directly
 through their runtime's MCP client instead of importing a language MCP facade.
 """
 
-__version__ = "0.84.1"  # x-release-please-version
+__version__ = "0.85.1"  # x-release-please-version
 
 from ._native import (
     ActionCompletion,
@@ -94,6 +94,7 @@ from ._native import (
 from ._native_contract import (
     CursorMotionEffectsOutput,
     AppInfo,
+    CheckedState,
     ClickPosition,
     ElementFrame,
     GetWindowStateInput,
@@ -260,6 +261,7 @@ CuaDriver = _NativeCuaDriver
 
 __all__ = [
     "AppInfo",
+    "CheckedState",
     "ClickPosition",
     "ElementFrame",
     "GetWindowStateInput",

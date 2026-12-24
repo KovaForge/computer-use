@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.22.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.5...cua-spacesd-v0.22.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* **relay,mesh:** eliminate mesh netmap recomputation stalls and delivery gaps ([#10240](https://github.com/trycua/cua/issues/10240)) ([af4ccfb](https://github.com/trycua/cua/commit/af4ccfb9309918c896e761d7e67f69b453fcda02)), closes [#6041](https://github.com/trycua/cua/issues/6041)
+
+## [0.22.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.4...cua-spacesd-v0.22.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-driver:** export Linux AT-SPI checked and expanded element states ([#10164](https://github.com/trycua/cua/issues/10164)) ([177cff4](https://github.com/trycua/cua/commit/177cff466d74a7f033b28fa9c7e940d345204671))
+
+## [0.22.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.3...cua-spacesd-v0.22.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** fall back when VideoToolbox rejects ConstrainedBaseline ([#10166](https://github.com/trycua/cua/issues/10166)) ([dd61822](https://github.com/trycua/cua/commit/dd6182287e479b068cb7f3ddb37cbd551db9a2d1)), closes [#7087](https://github.com/trycua/cua/issues/7087)
+
+## [0.22.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.2...cua-spacesd-v0.22.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** declare no frame reordering in the macOS H.264 SPS ([#10128](https://github.com/trycua/cua/issues/10128)) ([d4daf0c](https://github.com/trycua/cua/commit/d4daf0c8abc7c9ca33d7666fd35b908a1b8af703))
+
+## [0.22.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.1...cua-spacesd-v0.22.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** track clipboard writes in generation state ([#10087](https://github.com/trycua/cua/issues/10087)) ([2943182](https://github.com/trycua/cua/commit/29431825aa9b199f55a30d0d40b9af0f012b236d))
+
 ## [0.22.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.0...cua-spacesd-v0.22.1) (2026-12-22)
 
 

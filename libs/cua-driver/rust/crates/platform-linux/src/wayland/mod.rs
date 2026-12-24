@@ -286,10 +286,33 @@ fn remember_listed_windows(windows: &[WindowInfo]) {
             if let Some((pid, instance_id)) = window.pid.and_then(|pid| {
                 crate::proc_fs::process_instance_id(pid).map(|instance_id| (pid, instance_id))
             }) {
+                registry.retain(|&(existing_pid, existing_xid), _| {
+                    existing_xid != window.xid || existing_pid == pid
+                });
                 registry.insert((pid, window.xid), instance_id);
             }
         }
     }
+}
+
+fn listed_pid_ownership(pid: u32, window_id: u64) -> crate::wlr_foreign_toplevel::PidOwnership {
+    let entries: Vec<(u32, u64, u64)> = listed_window_registry()
+        .lock()
+        .map(|registry| {
+            registry
+                .iter()
+                .filter_map(|(&(entry_pid, entry_window), &instance)| {
+                    (entry_window == window_id).then_some((entry_pid, entry_window, instance))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::wlr_foreign_toplevel::classify_pid_ownership(
+        pid,
+        window_id,
+        &entries,
+        crate::proc_fs::process_instance_id,
+    )
 }
 
 pub fn window_was_listed_for_pid(pid: u32, window_id: u64) -> bool {
@@ -625,6 +648,17 @@ impl Dispatch<WlSeat, ()> for State {
     }
 }
 
+/// Whether a `wl_output.mode` event carries the protocol's `current` flag.
+/// Compositors such as Mir emit every connector mode in order with only the
+/// active mode flagged `current`, so accepting unflagged trailing modes would
+/// overwrite the active output dimensions with a smaller resolution.
+fn is_current_output_mode(flags: WEnum<wl_output::Mode>) -> bool {
+    match flags {
+        WEnum::Value(mode) => mode.contains(wl_output::Mode::Current),
+        WEnum::Unknown(bits) => bits & wl_output::Mode::Current.bits() != 0,
+    }
+}
+
 impl Dispatch<WlOutput, ()> for State {
     fn event(
         state: &mut Self,
@@ -647,12 +681,22 @@ impl Dispatch<WlOutput, ()> for State {
             }
             return;
         }
-        // Remember the output resolution so `click` can aim at its centre.
-        // Modes are reported in the panel's native orientation; the geometry
+        if state.output.as_ref() != Some(output) {
+            return;
+        }
+        // Track only the primary output's current mode so virtual-pointer
+        // extents and the origin-centre default match the active resolution
+        // rather than trailing non-current modes or secondary outputs. Modes
+        // are reported in the panel's native orientation; the geometry
         // transform turns them into the logical frame input coordinates use.
         match event {
-            wl_output::Event::Mode { width, height, .. } => {
-                state.output_mode = (width.max(0) as u32, height.max(0) as u32);
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } if is_current_output_mode(flags) && width > 0 && height > 0 => {
+                state.output_mode = (width as u32, height as u32);
             }
             wl_output::Event::Geometry {
                 transform: WEnum::Value(transform),
@@ -1331,7 +1375,14 @@ impl WindowRoute {
     /// Capture window `xid` on this route. Wayland crops output pixels only
     /// when compositor metadata proves that the requested surface is
     /// currently rendered; otherwise it fails closed.
-    pub(crate) fn run(self, xid: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    pub(crate) fn run_with_overlay_report(
+        self,
+        xid: u64,
+        pid: Option<u32>,
+    ) -> Outcome<(
+        CapturedImage,
+        Option<cursor_overlay::capture_exclusion::AgentOverlayCapture>,
+    )> {
         let png = match self {
             WindowRoute::KWin => {
                 if !kwin_capture::knows_window(xid) {
@@ -1378,10 +1429,14 @@ impl WindowRoute {
                 crate::routes::routes().capture_display()
             })
             .into(),
-            WindowRoute::X11 => return crate::capture::screenshot_window_image(xid).into(),
+            WindowRoute::X11 => {
+                return crate::capture::screenshot_window_image_with_overlay_report(xid)
+                    .map(|(image, report)| (image, Some(report)))
+                    .into();
+            }
         };
         match png {
-            Outcome::Done(bytes) => Outcome::Done(CapturedImage::Png(bytes)),
+            Outcome::Done(bytes) => Outcome::Done((CapturedImage::Png(bytes), None)),
             Outcome::NotApplicable => Outcome::NotApplicable,
             Outcome::Refused(error) => Outcome::Refused(error),
         }
@@ -2115,10 +2170,9 @@ pub(crate) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::
 /// caller's coordinate frame. Hyprland maps absolute motion across the
 /// bounding box of every enabled output's logical rectangle, not just the
 /// first `wl_output`; a scaled output's `wl_output` mode is physical and
-/// would land every motion at `1 / scale` of its target. A single output
-/// the Hyprland adapter cannot qualify (a rotated one) keeps its own mode
-/// until that adapter publishes a layout for it; with several outputs that
-/// fallback would misplace every motion, so it is an error instead.
+/// would land every motion at `1 / scale` of its target. Hyprland qualifies
+/// every valid `wl_output` transform (`0..=7`) and fails closed on invalid
+/// monitor geometry rather than falling back to a single `wl_output` mode.
 fn virtual_pointer_space(output_mode: (u32, u32)) -> anyhow::Result<(i32, i32, u32, u32)> {
     let layout = if hyprland::is_session() {
         hyprland::pointer_space()?
@@ -2156,16 +2210,25 @@ fn open_vptr_session_in(
     activate_window_id: Option<u64>,
     snapshot: Option<&hyprland::DesktopSnapshot>,
 ) -> anyhow::Result<VptrSession> {
+    let niri = niri::is_session();
+    let conn = wayland_connection(niri)?;
+    open_vptr_session_on(conn, niri, activate_window_id, snapshot)
+}
+
+fn open_vptr_session_on(
+    conn: Connection,
+    niri: bool,
+    activate_window_id: Option<u64>,
+    snapshot: Option<&hyprland::DesktopSnapshot>,
+) -> anyhow::Result<VptrSession> {
     // A niri window is activated by the pointer gate, once the action is
     // admitted; its id never reaches the foreign-toplevel match below.
-    let niri = niri::is_session();
     let deadline = niri.then(|| {
         crate::input::action::current().map_or_else(
             || std::time::Instant::now() + NIRI_POINTER_TIMEOUT,
             |action| action.deadline(),
         )
     });
-    let conn = wayland_connection(niri)?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
@@ -2402,6 +2465,368 @@ pub fn activate_window_for_input_target(
     }
 
     Err(no_input_activation(window_id))
+}
+
+fn wlr_roundtrip(
+    connection: &Connection,
+    queue: &mut wayland_client::EventQueue<State>,
+    state: &mut State,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    bounded_roundtrip(connection, queue, state, deadline).map_err(|error| {
+        if error.is::<RoundTripTimedOut>() {
+            anyhow::anyhow!(
+                "foreground_unavailable: Wayland compositor did not answer a round trip in time"
+            )
+        } else {
+            anyhow::anyhow!("foreground_unavailable: {error:#}")
+        }
+    })
+}
+
+fn snapshot_toplevels(state: &State) -> Vec<crate::wlr_foreign_toplevel::LiveToplevel> {
+    state
+        .toplevels
+        .iter()
+        .map(
+            |(&protocol_id, tl)| crate::wlr_foreign_toplevel::LiveToplevel {
+                protocol_id,
+                title: tl.title.clone(),
+                app_id: tl.app_id.clone(),
+                activated: tl.activated,
+                closed: tl.closed,
+            },
+        )
+        .collect()
+}
+
+fn wlr_windows_from_state(state: &State) -> Vec<WindowInfo> {
+    let mut out = Vec::new();
+    for (&id, tl) in &state.toplevels {
+        if tl.closed {
+            continue;
+        }
+        let title = if tl.app_id.is_empty() {
+            tl.title.clone()
+        } else {
+            format!("{} [{}]", tl.title, tl.app_id)
+        };
+        out.push(WindowInfo {
+            xid: u64::from(id),
+            pid: None,
+            app_name: tl.app_id.clone(),
+            title,
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        });
+    }
+    out
+}
+
+fn cached_wlr_identity(id: u64) -> Option<crate::wlr_foreign_toplevel::TargetIdentity> {
+    identity_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(&id).cloned())
+        .map(|cached| crate::wlr_foreign_toplevel::TargetIdentity {
+            title: cached.title,
+            app_id: cached.app_id,
+            app_id_exact: true,
+        })
+}
+
+fn atspi_wlr_identity(
+    pid: u32,
+    id: u64,
+    atspi_windows: &[WindowInfo],
+) -> Option<crate::wlr_foreign_toplevel::TargetIdentity> {
+    atspi_windows
+        .iter()
+        .find(|window| {
+            window.pid == Some(pid) && (window.xid == id || u64::from(window.xid as u32) == id)
+        })
+        .map(|window| crate::wlr_foreign_toplevel::TargetIdentity {
+            title: window.title.clone(),
+            app_id: window.app_name.clone(),
+            app_id_exact: false,
+        })
+}
+
+fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowInfo]) {
+    let existing_identities: HashMap<u64, ToplevelIdentity> = identity_registry()
+        .lock()
+        .map(|registry| registry.clone())
+        .unwrap_or_default();
+    let enriched =
+        enrich_native_windows(wlr_windows_from_state(state), atspi_windows.to_vec(), false);
+    let mut to_remember = Vec::new();
+    for window in enriched {
+        let live_title = undecorated_native_title(&window);
+        let conflicts = existing_identities.get(&window.xid).is_some_and(|prior| {
+            crate::wlr_foreign_toplevel::identity_conflicts(
+                &prior.title,
+                &prior.app_id,
+                live_title,
+                &window.app_name,
+            )
+        });
+        if conflicts {
+            continue;
+        }
+        if !existing_identities.contains_key(&window.xid) {
+            remember_identity(
+                window.xid,
+                &Toplevel {
+                    title: live_title.to_owned(),
+                    app_id: window.app_name.clone(),
+                    closed: false,
+                    activated: false,
+                },
+            );
+        }
+        to_remember.push(window);
+    }
+    remember_listed_windows(&to_remember);
+
+    let is_live_wlr_id = u32::try_from(window_id).is_ok_and(|id| state.toplevels.contains_key(&id));
+    if !is_live_wlr_id {
+        let ext_matched = ext_capture_listing().is_some_and(|ext_windows| {
+            let matched = ext_windows.iter().any(|window| window.xid == window_id);
+            remember_listed_windows(&ext_windows);
+            matched
+        });
+        if !ext_matched {
+            let matching: Vec<WindowInfo> = atspi_windows
+                .iter()
+                .filter(|window| window.xid == window_id)
+                .cloned()
+                .collect();
+            remember_listed_windows(&matching);
+        }
+    }
+}
+
+enum ConfirmOutcome {
+    Confirmed,
+    TimedOut,
+    Closed,
+}
+
+/// Live `zwlr_foreign_toplevel_manager_v1` connection held across one
+/// [`crate::interaction::with_target_foreground`] transaction on a generic
+/// wlroots compositor (such as `labwc`) with no dedicated IPC adapter.
+///
+/// Keeping a single connection alive keeps the server-assigned `protocol_id`s
+/// for both the target and previously active toplevels valid from save through
+/// restore without relying on cross-connection title lookups.
+pub(crate) struct ForeignToplevelSession {
+    conn: Connection,
+    queue: wayland_client::EventQueue<State>,
+    state: State,
+    seat: WlSeat,
+    target_protocol_id: u32,
+    target_pid: u32,
+    target_window_id: u64,
+}
+
+impl ForeignToplevelSession {
+    /// Open a session and resolve `(pid, window_id)` when the compositor
+    /// advertises `zwlr_foreign_toplevel_manager_v1`.
+    ///
+    /// Returns `Ok(None)` when the protocol is absent so callers keep the
+    /// standard no-adapter refusal. Returns `Err` with a
+    /// `foreground_unavailable:` prefix when the protocol is present but the
+    /// display is unreachable, no seat is exposed, PID ownership cannot be
+    /// verified, or the target is missing/ambiguous.
+    pub(crate) fn open(
+        pid: u32,
+        window_id: u64,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<Self>> {
+        use crate::wlr_foreign_toplevel::{
+            format_resolve_error, resolve_target, verify_pid_ownership, PidOwnership,
+        };
+
+        let conn = Connection::connect_to_env().map_err(|error| {
+            anyhow::anyhow!(
+                "foreground_unavailable: could not connect to Wayland display to activate window \
+                 {window_id} for pid {pid}: {error}; no input was sent"
+            )
+        })?;
+        let mut queue = conn.new_event_queue::<State>();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut state = State::default();
+        wlr_roundtrip(&conn, &mut queue, &mut state, deadline)?;
+        if state.manager.is_none() {
+            return Ok(None);
+        }
+        for _ in 0..4 {
+            wlr_roundtrip(&conn, &mut queue, &mut state, deadline)?;
+        }
+        let Some(seat) = state.seats.selected() else {
+            anyhow::bail!(
+                "foreground_unavailable: Wayland compositor exposed \
+                 zwlr_foreign_toplevel_manager_v1 but no wl_seat to activate window {window_id} \
+                 for pid {pid}; no input was sent"
+            );
+        };
+
+        let mut ownership = listed_pid_ownership(pid, window_id);
+        let mut identity = cached_wlr_identity(window_id);
+        let mut atspi_windows: Option<Vec<WindowInfo>> = None;
+        if pid != 0
+            && crate::proc_fs::process_instance_id(pid).is_some()
+            && (ownership == PidOwnership::Unknown || identity.is_none())
+        {
+            let fetched_atspi = wayland_atspi_windows(None);
+            refresh_wlr_registry(&state, window_id, &fetched_atspi);
+            ownership = listed_pid_ownership(pid, window_id);
+            identity = cached_wlr_identity(window_id);
+            atspi_windows = Some(fetched_atspi);
+        }
+        verify_pid_ownership(pid, window_id, ownership)?;
+
+        if identity.is_none() {
+            let fetched = atspi_windows.get_or_insert_with(|| wayland_atspi_windows(None));
+            identity = atspi_wlr_identity(pid, window_id, fetched);
+        }
+        let snapshot = snapshot_toplevels(&state);
+        let target_protocol_id = resolve_target(window_id, identity.as_ref(), &snapshot)
+            .map_err(|error| anyhow::Error::msg(format_resolve_error(pid, window_id, error)))?;
+
+        Ok(Some(Self {
+            conn,
+            queue,
+            state,
+            seat,
+            target_protocol_id,
+            target_pid: pid,
+            target_window_id: window_id,
+        }))
+    }
+
+    /// Refresh live toplevel state inside the foreground transaction lock and
+    /// return whether the target must be activated (and which prior toplevel
+    /// to restore afterwards).
+    pub(crate) fn save(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<crate::wlr_foreign_toplevel::SavePlan> {
+        use crate::wlr_foreign_toplevel::{format_resolve_error, plan_save};
+        wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, deadline)?;
+        let snapshot = snapshot_toplevels(&self.state);
+        plan_save(self.target_protocol_id, &snapshot).map_err(|error| {
+            anyhow::Error::msg(format_resolve_error(
+                self.target_pid,
+                self.target_window_id,
+                error,
+            ))
+        })
+    }
+
+    /// Activate the resolved target toplevel and confirm via read-back that it
+    /// became activated before `deadline`.
+    pub(crate) fn focus(&mut self, deadline: std::time::Instant) -> anyhow::Result<()> {
+        let label = format!(
+            "Wayland window {} for pid {}",
+            self.target_window_id, self.target_pid
+        );
+        match self.activate_and_confirm(
+            self.target_protocol_id,
+            deadline,
+            &label,
+            "; no input was sent",
+        )? {
+            ConfirmOutcome::Confirmed => Ok(()),
+            ConfirmOutcome::Closed => anyhow::bail!(
+                "foreground_unavailable: {label} closed before activation was confirmed; \
+                 no input was sent"
+            ),
+            ConfirmOutcome::TimedOut => {
+                let active =
+                    crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(&self.state));
+                anyhow::bail!(
+                    "foreground_unavailable: Wayland compositor did not confirm activation of \
+                     {label} (active: {active}); no input was sent"
+                );
+            }
+        }
+    }
+
+    /// Restore `prior` when it is still open, not already active, and focus
+    /// did not move to a third window during the transaction body.
+    pub(crate) fn restore(
+        &mut self,
+        prior: Option<u32>,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        use crate::wlr_foreign_toplevel::{plan_restore, RestorePlan};
+        let Some(prior_id) = prior else {
+            return Ok(());
+        };
+        wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, deadline)?;
+        let snapshot = snapshot_toplevels(&self.state);
+        let RestorePlan::Activate(id) =
+            plan_restore(self.target_protocol_id, Some(prior_id), &snapshot)
+        else {
+            return Ok(());
+        };
+        let label = format!("prior Wayland toplevel {id}");
+        match self.activate_and_confirm(id, deadline, &label, "")? {
+            ConfirmOutcome::Confirmed | ConfirmOutcome::Closed => Ok(()),
+            ConfirmOutcome::TimedOut => {
+                let active =
+                    crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(&self.state));
+                anyhow::bail!(
+                    "Wayland compositor did not confirm activation of {label} (active: {active})"
+                );
+            }
+        }
+    }
+
+    fn activate_and_confirm(
+        &mut self,
+        protocol_id: u32,
+        deadline: std::time::Instant,
+        label: &str,
+        suffix: &str,
+    ) -> anyhow::Result<ConfirmOutcome> {
+        use crate::wlr_foreign_toplevel::{check_activation, ActivationState};
+        let Some(handle) = self.state.handles.get(&protocol_id).cloned() else {
+            return Ok(ConfirmOutcome::Closed);
+        };
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "foreground_unavailable: action deadline expired before activating {label}{suffix}"
+            );
+        }
+        handle.activate(&self.seat);
+        let mut closed = false;
+        let confirmed = crate::interaction::confirm(deadline, |limit| -> anyhow::Result<bool> {
+            wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, limit)?;
+            let snapshot = snapshot_toplevels(&self.state);
+            match check_activation(protocol_id, &snapshot) {
+                ActivationState::Confirmed => Ok(true),
+                ActivationState::Pending => Ok(false),
+                ActivationState::Closed => {
+                    closed = true;
+                    Ok(true)
+                }
+            }
+        })?;
+        if closed {
+            Ok(ConfirmOutcome::Closed)
+        } else if confirmed {
+            Ok(ConfirmOutcome::Confirmed)
+        } else {
+            Ok(ConfirmOutcome::TimedOut)
+        }
+    }
 }
 
 /// Query one `wl_output`'s pixel dimensions via a short Wayland roundtrip,
@@ -2907,8 +3332,8 @@ impl CursorReadoutRoute {
             // actions use. The synthetic registry holds layout coordinates,
             // not the desktop frame, so a failed compositor query is an error.
             CursorReadoutRoute::Hyprland => {
-                let position = hyprland::cursor_position().and_then(|(x, y)| {
-                    Ok(hyprland::desktop_frame()?.from_layout(x.round() as i32, y.round() as i32))
+                let position = hyprland::cursor_position().and_then(|pos| {
+                    Ok(hyprland::cursor_in_frame(&hyprland::desktop_frame()?, pos))
                 });
                 match position {
                     Ok((x, y)) => Outcome::Done(CursorReadout::Compositor(x, y)),
@@ -3926,38 +4351,64 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    libei::type_text(text).inspect(|()| note_route(KeyboardVia::Libei))
+    let baseline = kwin_gate::passed_baseline();
+    libei::type_text_counted(text).map(|presses| {
+        kwin_gate::note_expected_key_presses(baseline, presses);
+        note_route(KeyboardVia::Libei);
+    })
 }
 
 #[cfg(feature = "portal-input")]
 fn libei_press_key(key: &str) -> anyhow::Result<()> {
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    libei::press_key(keycode).inspect(|()| note_route(KeyboardVia::Libei))
+    let baseline = kwin_gate::passed_baseline();
+    libei::press_key(keycode).inspect(|()| {
+        kwin_gate::note_expected_key_presses(baseline, 1);
+        note_route(KeyboardVia::Libei);
+    })
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
+fn libei_hotkey_transitions(
+    mods: &[String],
+    key: &str,
+) -> anyhow::Result<(Vec<libei::KeyTransition>, u64)> {
     use libei::KeyTransition::{Press, Release};
 
     let mut modifier_codes = Vec::with_capacity(mods.len());
     for modifier in mods {
-        modifier_codes.push(match modifier.as_str() {
+        let code = match modifier.as_str() {
             "ctrl" => 29,
             "shift" => 42,
             "alt" => 56,
             "logo" => 125,
             other => anyhow::bail!("no evdev keycode mapping for modifier '{other}'"),
-        });
+        };
+        if !modifier_codes.contains(&code) {
+            modifier_codes.push(code);
+        }
     }
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
+    modifier_codes.retain(|&code| code != keycode);
     let mut transitions = Vec::with_capacity(modifier_codes.len() * 2 + 2);
     transitions.extend(modifier_codes.iter().copied().map(Press));
     transitions.push(Press(keycode));
     transitions.push(Release(keycode));
     transitions.extend(modifier_codes.iter().rev().copied().map(Release));
-    libei::key_sequence(&transitions).inspect(|()| note_route(KeyboardVia::Libei))
+    let presses = (modifier_codes.len() as u64).saturating_add(1);
+    Ok((transitions, presses))
+}
+
+#[cfg(feature = "portal-input")]
+fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
+    let (transitions, presses) = libei_hotkey_transitions(mods, key)?;
+    let baseline = kwin_gate::passed_baseline();
+    libei::key_sequence(&transitions).inspect(|()| {
+        kwin_gate::note_expected_key_presses(baseline, presses);
+        note_route(KeyboardVia::Libei);
+    })
 }
 
 /// Map cua key names to Linux evdev keycodes for the libei `press_key` path
@@ -4864,6 +5315,70 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
     list_windows_checked_with_note(filter_pid).map(|(windows, _)| windows)
 }
 
+fn check_missing_wayland_display() -> Option<String> {
+    use crate::wayland_display::{
+        classify_display_env, missing_display_message, IpcSocketState, MissingDisplayContext,
+        WaylandCompositor, WaylandDisplayState,
+    };
+    use std::path::Path;
+
+    if !crate::desktop::wayland_opted_in() {
+        return None;
+    }
+    let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+    let display_state = classify_display_env(wayland_display.as_deref());
+    if display_state == WaylandDisplayState::Present {
+        return None;
+    }
+    let injected = std::env::var("CUA_INJECT_SOCKET")
+        .ok()
+        .is_some_and(|value| !value.is_empty());
+    if injected {
+        return None;
+    }
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    if session_type
+        .as_deref()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("x11"))
+    {
+        return None;
+    }
+    let non_empty = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let probe_env_socket =
+        |name| non_empty(name).map(|value| compositor_peer::probe_ipc_socket(Path::new(&value)));
+    let hyprland_state = non_empty("HYPRLAND_INSTANCE_SIGNATURE").map(|_| {
+        hyprland::ipc_path().map_or(IpcSocketState::Inconclusive, |path| {
+            compositor_peer::probe_ipc_socket(&path)
+        })
+    });
+    let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let session_desktop = std::env::var("XDG_SESSION_DESKTOP").ok();
+    let desktop_session = std::env::var("DESKTOP_SESSION").ok();
+    let ctx = MissingDisplayContext {
+        wayland_opted_in: true,
+        wayland_display: display_state,
+        wayland_socket_set: std::env::var_os("WAYLAND_SOCKET").is_some(),
+        injected: false,
+        display_set: non_empty("DISPLAY").is_some(),
+        session_type: session_type.as_deref(),
+        desktop_vars: [
+            current_desktop.as_deref(),
+            session_desktop.as_deref(),
+            desktop_session.as_deref(),
+        ],
+        ipc_sockets: [
+            (WaylandCompositor::Niri, probe_env_socket("NIRI_SOCKET")),
+            (WaylandCompositor::Hyprland, hyprland_state),
+            (WaylandCompositor::Sway, probe_env_socket("SWAYSOCK")),
+            (
+                WaylandCompositor::Umbriel,
+                probe_env_socket("UMBRIEL_SOCKET"),
+            ),
+        ],
+    };
+    missing_display_message(&ctx)
+}
+
 /// Like [`list_windows_checked`], also returning an optional plain-text note
 /// (for example when native KWin enumeration falls back to the read-only KWin
 /// helper because of a desktop-entry mismatch).
@@ -4871,6 +5386,10 @@ pub(crate) fn list_windows_checked_with_note(
     filter_pid: Option<u32>,
 ) -> anyhow::Result<(Vec<WindowInfo>, Option<String>)> {
     use anyhow::Context as _;
+
+    if let Some(message) = check_missing_wayland_display() {
+        anyhow::bail!("{message}");
+    }
 
     if is_wayland() {
         // Check niri before Hyprland (matching `Desktop::attested` and
@@ -5129,6 +5648,119 @@ pub(crate) fn list_windows_checked_with_note(
     crate::x11::list_windows_checked(filter_pid)
         .context("X11 window enumeration unavailable")
         .map(|ws| (listed_windows(ws), None))
+}
+
+/// Collect an unfiltered snapshot of generic Wayland foreign-toplevel windows
+/// (`ext_foreign_toplevel_list_v1` or `zwlr_foreign_toplevel_manager_v1`) paired
+/// with the full AT-SPI top-level window list, matching the provider priority
+/// of [`list_windows_checked_with_note`].
+///
+/// Returns `None` when native Wayland is inactive, a compositor-specific IPC or
+/// helper adapter owns enumeration, neither foreign-toplevel protocol is
+/// advertised (never falling back to AT-SPI-only enumeration), or any required
+/// query fails or returns an incomplete snapshot.
+pub(crate) fn generic_foreign_toplevel_snapshot(
+    window_id: u64,
+) -> Option<crate::wayland_browser_cardinality::GenericToplevelSnapshot> {
+    use crate::wayland_browser_cardinality::{
+        select_generic_toplevels, AtspiWindow, ForeignToplevel, GenericToplevelSnapshot,
+        RawToplevelListing, ToplevelProbe,
+    };
+
+    if !is_wayland() || check_missing_wayland_display().is_some() {
+        return None;
+    }
+    if niri::is_session()
+        || hyprland::is_session()
+        || umbriel_ipc::is_session()
+        || is_inject_mode()
+        || kwin_capture::is_confirmed_session()
+        || kwin_capture::knows_window(window_id)
+    {
+        return None;
+    }
+    if !matches!(shell_helper::list_windows_checked(None), Ok(None)) {
+        return None;
+    }
+    if kwin_capture::may_be_session()
+        && kwin_access::allowed()
+        && kwin_capture::list_windows().is_ok()
+    {
+        kwin_capture::mark_session_recognized();
+        return None;
+    }
+    if !matches!(kwin_helper::list_window_infos_checked(), Ok(None)) {
+        return None;
+    }
+    if !matches!(sway_ipc::list_windows_checked(), Ok(None)) {
+        return None;
+    }
+
+    let toplevels = select_generic_toplevels(
+        || match ext_toplevel::list_raw_toplevels(true) {
+            Ok(Some(listing)) => ToplevelProbe::Listing(listing),
+            Ok(None) => ToplevelProbe::NotApplicable,
+            Err(error) if error.is::<ProtocolUnsupported>() => ToplevelProbe::Unsupported,
+            Err(error) => {
+                tracing::debug!("ext toplevel capture cardinality listing failed: {error:#}");
+                ToplevelProbe::Failed
+            }
+        },
+        || match list_windows_with_sway(Some(&[])) {
+            Ok(windows) => {
+                let toplevels = windows
+                    .into_iter()
+                    .map(|window| {
+                        let title = undecorated_native_title(&window).to_owned();
+                        ForeignToplevel {
+                            xid: window.xid,
+                            app_id: window.app_name,
+                            title,
+                        }
+                    })
+                    .collect();
+                ToplevelProbe::Listing(RawToplevelListing {
+                    toplevels,
+                    complete: true,
+                })
+            }
+            Err(error) if error.is::<ProtocolUnsupported>() => ToplevelProbe::Unsupported,
+            Err(error) => {
+                tracing::debug!("wlroots foreign-toplevel cardinality listing failed: {error:#}");
+                ToplevelProbe::Failed
+            }
+        },
+        || match ext_toplevel::list_raw_toplevels(false) {
+            Ok(Some(listing)) => ToplevelProbe::Listing(listing),
+            Ok(None) => ToplevelProbe::NotApplicable,
+            Err(error) if error.is::<ProtocolUnsupported>() => ToplevelProbe::Unsupported,
+            Err(error) => {
+                tracing::debug!("ext toplevel cardinality listing failed: {error:#}");
+                ToplevelProbe::Failed
+            }
+        },
+    )?;
+
+    if toplevels.is_empty() {
+        return Some(GenericToplevelSnapshot {
+            toplevels,
+            atspi_windows: Vec::new(),
+        });
+    }
+
+    let atspi_windows = wayland_atspi_windows_checked(None)
+        .ok()?
+        .into_iter()
+        .map(|window| AtspiWindow {
+            pid: window.pid,
+            app_name: window.app_name,
+            title: window.title,
+        })
+        .collect();
+    Some(GenericToplevelSnapshot {
+        toplevels,
+        atspi_windows,
+    })
 }
 
 /// Window-enumeration dispatcher: native Wayland when available, else X11.
@@ -5687,6 +6319,360 @@ mod tests {
         );
     }
 
+    mod vptr_output_mode_tests {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        use super::super::*;
+
+        const MODE_CURRENT: u32 = 0x1;
+        const MODE_PREFERRED: u32 = 0x2;
+
+        #[derive(Clone, Debug)]
+        struct OutputSpec {
+            name: &'static str,
+            transform: i32,
+            modes: Vec<(u32, i32, i32)>,
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum VptrReq {
+            MotionAbsolute {
+                x: u32,
+                y: u32,
+                x_extent: u32,
+                y_extent: u32,
+            },
+            Button {
+                button: u32,
+                state: u32,
+            },
+            Frame,
+            Destroy,
+        }
+
+        fn push_string(out: &mut Vec<u8>, s: &str) {
+            let bytes = s.as_bytes();
+            let padded = (bytes.len() + 4) & !3;
+            out.extend_from_slice(&((bytes.len() + 1) as u32).to_ne_bytes());
+            out.extend_from_slice(bytes);
+            out.resize(out.len() + padded - bytes.len(), 0);
+        }
+
+        fn message(object: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
+            let size = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(size as usize);
+            out.extend_from_slice(&object.to_ne_bytes());
+            out.extend_from_slice(&((size << 16) | u32::from(opcode)).to_ne_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn global_event(registry: u32, name: u32, interface: &str, version: u32) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&name.to_ne_bytes());
+            push_string(&mut payload, interface);
+            payload.extend_from_slice(&version.to_ne_bytes());
+            message(registry, 0, &payload)
+        }
+
+        fn output_geometry_event(output: u32, transform: i32) -> Vec<u8> {
+            let mut payload = Vec::new();
+            for v in [0i32, 0, 309, 174, 0] {
+                payload.extend_from_slice(&v.to_ne_bytes());
+            }
+            push_string(&mut payload, "Test");
+            push_string(&mut payload, "Panel");
+            payload.extend_from_slice(&transform.to_ne_bytes());
+            message(output, 0, &payload)
+        }
+
+        fn output_mode_event(output: u32, flags: u32, width: i32, height: i32) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(16);
+            payload.extend_from_slice(&flags.to_ne_bytes());
+            payload.extend_from_slice(&width.to_ne_bytes());
+            payload.extend_from_slice(&height.to_ne_bytes());
+            payload.extend_from_slice(&60_000i32.to_ne_bytes());
+            message(output, 1, &payload)
+        }
+
+        fn output_name_event(output: u32, name: &str) -> Vec<u8> {
+            let mut payload = Vec::new();
+            push_string(&mut payload, name);
+            message(output, 4, &payload)
+        }
+
+        fn word(bytes: &[u8], index: usize) -> u32 {
+            let start = index * 4;
+            u32::from_ne_bytes(bytes[start..start + 4].try_into().unwrap())
+        }
+
+        fn serve(
+            mut stream: UnixStream,
+            outputs: Vec<OutputSpec>,
+            late_modes: Vec<(u32, i32, i32)>,
+        ) -> Vec<VptrReq> {
+            let mut globals: Vec<(&str, u32)> =
+                vec![("wl_seat", 7), ("zwlr_virtual_pointer_manager_v1", 2)];
+            for _ in &outputs {
+                globals.push(("wl_output", 4));
+            }
+            let mut registry = 0u32;
+            let mut vptr_mgr = 0u32;
+            let mut vptr = 0u32;
+            let mut primary_output = 0u32;
+            let mut next_output = outputs.into_iter();
+            let mut pending = Vec::new();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut recorded = Vec::new();
+            let mut syncs = 0usize;
+            loop {
+                while buffer.len() < 8 || buffer.len() < (word(&buffer, 1) >> 16) as usize {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return recorded,
+                        Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let size = (word(&buffer, 1) >> 16) as usize;
+                let req: Vec<u8> = buffer.drain(..size).collect();
+                let (object, opcode) = (word(&req, 0), word(&req, 1) & 0xffff);
+                match (object, opcode) {
+                    (1, 0) => {
+                        syncs += 1;
+                        if syncs == 6 && primary_output != 0 {
+                            for &(flags, width, height) in &late_modes {
+                                pending.extend(output_mode_event(
+                                    primary_output,
+                                    flags,
+                                    width,
+                                    height,
+                                ));
+                            }
+                            if !late_modes.is_empty() {
+                                pending.extend(message(primary_output, 2, &[]));
+                            }
+                        }
+                        let cb = word(&req, 2);
+                        pending.extend(message(cb, 0, &0u32.to_ne_bytes()));
+                        pending.extend(message(1, 1, &cb.to_ne_bytes()));
+                        if stream.write_all(&pending).is_err() {
+                            return recorded;
+                        }
+                        pending.clear();
+                    }
+                    (1, 1) => {
+                        registry = word(&req, 2);
+                        for (idx, (iface, version)) in globals.iter().enumerate() {
+                            pending.extend(global_event(registry, idx as u32 + 1, iface, *version));
+                        }
+                    }
+                    (obj, 0) if obj == registry => {
+                        let name = word(&req, 2) as usize - 1;
+                        let new_id = word(&req, req.len() / 4 - 1);
+                        match globals[name].0 {
+                            "zwlr_virtual_pointer_manager_v1" => vptr_mgr = new_id,
+                            "wl_output" => {
+                                if let Some(spec) = next_output.next() {
+                                    if primary_output == 0 {
+                                        primary_output = new_id;
+                                    }
+                                    pending.extend(output_name_event(new_id, spec.name));
+                                    pending.extend(output_geometry_event(new_id, spec.transform));
+                                    for (flags, width, height) in spec.modes {
+                                        pending.extend(output_mode_event(
+                                            new_id, flags, width, height,
+                                        ));
+                                    }
+                                    pending.extend(message(new_id, 3, &1i32.to_ne_bytes()));
+                                    pending.extend(message(new_id, 2, &[]));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (obj, 0) if obj == vptr_mgr => {
+                        vptr = word(&req, 3);
+                    }
+                    (obj, 1) if obj == vptr => {
+                        recorded.push(VptrReq::MotionAbsolute {
+                            x: word(&req, 3),
+                            y: word(&req, 4),
+                            x_extent: word(&req, 5),
+                            y_extent: word(&req, 6),
+                        });
+                    }
+                    (obj, 2) if obj == vptr => {
+                        recorded.push(VptrReq::Button {
+                            button: word(&req, 3),
+                            state: word(&req, 4),
+                        });
+                    }
+                    (obj, 4) if obj == vptr => recorded.push(VptrReq::Frame),
+                    (obj, 8) if obj == vptr => recorded.push(VptrReq::Destroy),
+                    _ => {}
+                }
+            }
+        }
+
+        fn snapshot_without_pointer() -> hyprland::DesktopSnapshot {
+            hyprland::DesktopSnapshot {
+                frame: hyprland::DesktopFrame {
+                    x: 0,
+                    y: 0,
+                    width: 1366,
+                    height: 768,
+                    scale: 1.0,
+                    outputs: Vec::new(),
+                },
+                pointer: None,
+            }
+        }
+
+        #[test]
+        fn virtual_pointer_keeps_current_mode_when_trailing_non_current_modes_arrive() {
+            // Mir emits every connector mode in order, marking only the active
+            // mode with `current` (e.g. 1366x768 followed by smaller modes down
+            // to 640x480). Ignoring the flag would shrink the extent to 640x480
+            // and clamp clicks in a right-hand window onto the screen edge.
+            let outputs = vec![OutputSpec {
+                name: "eDP-1",
+                transform: 0,
+                modes: vec![
+                    (MODE_CURRENT | MODE_PREFERRED, 1366, 768),
+                    (0, 1280, 720),
+                    (0, 1024, 768),
+                    (0, 800, 600),
+                    (0, 640, 480),
+                ],
+            }];
+            let (client, server) = UnixStream::pair().unwrap();
+            let compositor = std::thread::spawn(move || serve(server, outputs, Vec::new()));
+            let conn = Connection::from_socket(client).unwrap();
+            let snap = snapshot_without_pointer();
+            let mut sess = open_vptr_session_on(conn, false, None, Some(&snap)).unwrap();
+            assert_eq!((sess.output_w, sess.output_h), (1366, 768));
+            assert_eq!(sess.abs(1078, 252), (1078, 252));
+            assert_eq!(sess.abs(1208, 452), (1208, 452));
+            assert_eq!(sess.abs(1008, 392), (1008, 392));
+
+            let (px, py) = sess.abs(1078, 252);
+            sess.point_at(px, py).unwrap();
+            sess.press(BTN_LEFT).unwrap();
+            sess.release(BTN_LEFT).unwrap();
+            sess.finish().unwrap();
+
+            let recorded = compositor.join().unwrap();
+            assert_eq!(
+                recorded,
+                vec![
+                    VptrReq::MotionAbsolute {
+                        x: 1077,
+                        y: 252,
+                        x_extent: 1366,
+                        y_extent: 768,
+                    },
+                    VptrReq::Frame,
+                    VptrReq::MotionAbsolute {
+                        x: 1078,
+                        y: 252,
+                        x_extent: 1366,
+                        y_extent: 768,
+                    },
+                    VptrReq::Frame,
+                    VptrReq::Button {
+                        button: BTN_LEFT,
+                        state: 1,
+                    },
+                    VptrReq::Frame,
+                    VptrReq::Button {
+                        button: BTN_LEFT,
+                        state: 0,
+                    },
+                    VptrReq::Frame,
+                    VptrReq::Destroy,
+                ]
+            );
+        }
+
+        #[test]
+        fn virtual_pointer_ignores_non_current_and_empty_modes_and_applies_mode_switches() {
+            let outputs = vec![OutputSpec {
+                name: "eDP-1",
+                transform: 1,
+                modes: vec![
+                    (MODE_PREFERRED, 1920, 1080),
+                    (MODE_CURRENT, 1366, 768),
+                    (MODE_CURRENT, 0, 768),
+                    (0, 640, 480),
+                ],
+            }];
+            let late_modes = vec![(0, 800, 600), (MODE_CURRENT, 1280, 720), (0, 640, 480)];
+            let (client, server) = UnixStream::pair().unwrap();
+            let compositor = std::thread::spawn(move || serve(server, outputs, late_modes));
+            let conn = Connection::from_socket(client).unwrap();
+            let snap = snapshot_without_pointer();
+            let mut sess = open_vptr_session_on(conn, false, None, Some(&snap)).unwrap();
+            assert_eq!((sess.output_w, sess.output_h), (768, 1366));
+
+            sess.sync().unwrap();
+            assert_eq!((sess.state.output_w, sess.state.output_h), (720, 1280));
+            sess.finish().unwrap();
+            compositor.join().unwrap();
+        }
+
+        #[test]
+        fn secondary_output_mode_and_transform_do_not_clobber_primary_output() {
+            let outputs = vec![
+                OutputSpec {
+                    name: "eDP-1",
+                    transform: 0,
+                    modes: vec![(MODE_CURRENT | MODE_PREFERRED, 1366, 768)],
+                },
+                OutputSpec {
+                    name: "HDMI-1",
+                    transform: 1,
+                    modes: vec![(MODE_CURRENT, 640, 480)],
+                },
+            ];
+            let (client, server) = UnixStream::pair().unwrap();
+            let compositor = std::thread::spawn(move || serve(server, outputs, Vec::new()));
+            let conn = Connection::from_socket(client).unwrap();
+            let snap = snapshot_without_pointer();
+            let sess = open_vptr_session_on(conn, false, None, Some(&snap)).unwrap();
+            assert_eq!((sess.output_w, sess.output_h), (1366, 768));
+            assert_eq!(sess.state.output_transform, 0);
+            assert_eq!(sess.state.output_name.as_deref(), Some("eDP-1"));
+            let names: Vec<_> = sess
+                .state
+                .outputs
+                .iter()
+                .map(|(_, name)| name.as_deref())
+                .collect();
+            assert_eq!(names, vec![Some("eDP-1"), Some("HDMI-1")]);
+            sess.finish().unwrap();
+            compositor.join().unwrap();
+        }
+
+        #[test]
+        fn current_output_mode_flag_check_handles_known_and_unknown_bits() {
+            assert!(is_current_output_mode(WEnum::Value(
+                wl_output::Mode::Current
+            )));
+            assert!(is_current_output_mode(WEnum::Value(
+                wl_output::Mode::Current | wl_output::Mode::Preferred
+            )));
+            assert!(!is_current_output_mode(WEnum::Value(
+                wl_output::Mode::Preferred
+            )));
+            assert!(!is_current_output_mode(WEnum::Value(
+                wl_output::Mode::empty()
+            )));
+            assert!(is_current_output_mode(WEnum::Unknown(0b101)));
+            assert!(!is_current_output_mode(WEnum::Unknown(0b100)));
+        }
+    }
+
     use super::*;
 
     fn region(offset_x: f32) -> region_route::RegionRect {
@@ -5869,6 +6855,63 @@ mod tests {
         for shifted in ["?", ":", "+"] {
             assert_eq!(key_to_evdev(shifted), None);
         }
+    }
+
+    #[cfg(feature = "portal-input")]
+    #[test]
+    fn libei_hotkey_deduplicates_modifiers_and_excludes_final_keycode() {
+        use super::libei::KeyTransition::{Press, Release};
+
+        let keys: Vec<String> = ["ctrl", "control", "c"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (mods, key) = partition_modifiers(&keys).unwrap();
+        let (transitions, presses) = super::libei_hotkey_transitions(&mods, &key).unwrap();
+        assert_eq!(
+            transitions,
+            vec![Press(29), Press(46), Release(46), Release(29)]
+        );
+        assert_eq!(presses, 2);
+
+        let ordered_keys: Vec<String> = [
+            "ctrl", "shift", "control", "alt", "shift", "super", "meta", "c",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (mods, key) = partition_modifiers(&ordered_keys).unwrap();
+        let (transitions, presses) = super::libei_hotkey_transitions(&mods, &key).unwrap();
+        assert_eq!(
+            transitions,
+            vec![
+                Press(29),
+                Press(42),
+                Press(56),
+                Press(125),
+                Press(46),
+                Release(46),
+                Release(125),
+                Release(56),
+                Release(42),
+                Release(29),
+            ]
+        );
+        assert_eq!(presses, 5);
+
+        let dup_final_mods: Vec<String> = ["ctrl", "shift", "ctrl"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (transitions, presses) =
+            super::libei_hotkey_transitions(&dup_final_mods, "ctrl").unwrap();
+        assert_eq!(
+            transitions,
+            vec![Press(42), Press(29), Release(29), Release(42)]
+        );
+        assert_eq!(presses, 2);
+
+        assert!(super::libei_hotkey_transitions(&["unknown".into()], "c").is_err());
     }
 
     fn window(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {
@@ -6121,6 +7164,85 @@ mod tests {
         assert!(window_was_listed_for_pid(pid, window_id));
         assert!(!window_was_listed_for_pid(pid + 1, window_id));
         assert!(!window_was_listed_for_pid(pid, window_id + 1));
+    }
+
+    #[test]
+    fn remember_listed_windows_replaces_stale_owner_and_verifies_live_pid() {
+        use crate::wlr_foreign_toplevel::PidOwnership;
+        let pid = std::process::id();
+        let window_id = 0x000f_6711_0001_u64;
+        let prior_pid = u32::MAX - 1;
+        listed_window_registry()
+            .lock()
+            .unwrap()
+            .insert((prior_pid, window_id), 42);
+        remember_listed_windows(&[WindowInfo {
+            xid: window_id,
+            pid: Some(pid),
+            app_name: "chromium".into(),
+            title: "New Tab [chromium]".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }]);
+        assert!(window_was_listed_for_pid(pid, window_id));
+        assert!(!listed_window_registry()
+            .lock()
+            .unwrap()
+            .contains_key(&(prior_pid, window_id)));
+        assert_eq!(listed_pid_ownership(pid, window_id), PidOwnership::Verified);
+        assert_eq!(
+            listed_pid_ownership(u32::MAX, window_id),
+            PidOwnership::Mismatch {
+                owner_pid: Some(pid),
+            }
+        );
+    }
+
+    #[test]
+    fn refresh_wlr_registry_preserves_conflicting_cached_identity() {
+        let protocol_id = 0xff00_6711_u32;
+        let window_id = u64::from(protocol_id);
+        let pid = std::process::id();
+        remember_identity(
+            window_id,
+            &Toplevel {
+                title: "New Tab".into(),
+                app_id: "chromium".into(),
+                closed: false,
+                activated: false,
+            },
+        );
+        let mut state = State::default();
+        state.toplevels.insert(
+            protocol_id,
+            Toplevel {
+                title: "bash".into(),
+                app_id: "foot".into(),
+                closed: false,
+                activated: true,
+            },
+        );
+        let atspi = [WindowInfo {
+            xid: 0x000f_6711_0002,
+            pid: Some(pid),
+            app_name: "foot".into(),
+            title: "bash".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }];
+        refresh_wlr_registry(&state, window_id, &atspi);
+        let identity = cached_wlr_identity(window_id).expect("cached identity preserved");
+        assert_eq!(identity.title, "New Tab");
+        assert_eq!(identity.app_id, "chromium");
+        assert!(!window_was_listed_for_pid(pid, window_id));
     }
 
     #[test]

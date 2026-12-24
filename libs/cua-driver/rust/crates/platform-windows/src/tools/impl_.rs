@@ -1381,6 +1381,8 @@ pub(crate) fn physical_screen_size() -> (i32, i32) {
 
 pub fn build_registry_with_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
 ) -> ToolRegistry {
     crate::pin_mta_or_warn();
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
@@ -1391,6 +1393,17 @@ pub fn build_registry_with_provider(
     }
     r.set_window_identity_resolver(Arc::new(|pid, window_id| {
         crate::win32::hosted_app_pid(u32::try_from(pid).ok()?, window_id).map(i64::from)
+    }));
+    // Snapshot running PIDs directly from ToolHelp so `launch_app` ownership
+    // tracking does not trigger `list_apps`'s uncached Start Menu and WinRT
+    // package catalog scan on every launch (#9740). Fail closed (`None`) if
+    // the snapshot returns no processes.
+    r.set_running_pids_resolver(Arc::new(|| {
+        let pids: std::collections::BTreeSet<i64> = crate::win32::list_processes()
+            .into_iter()
+            .filter_map(|p| (p.pid != 0).then_some(i64::from(p.pid)))
+            .collect();
+        (!pids.is_empty()).then_some(pids)
     }));
     let cursor_outcome_reader = {
         let cursor_registry = state.cursor_registry.clone();
@@ -1585,7 +1598,10 @@ pub fn build_registry_with_provider(
         state: state.clone(),
     }));
     r.register(Box::new(SetAgentCursorBadgeTool));
-    r.register(Box::new(CheckPermissionsTool));
+    r.register(Box::new(CheckPermissionsTool::new(
+        host_owns_permission_ux,
+        host_bundle_id,
+    )));
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Windows skips
     // tcc_* and bundle_identity with "not applicable on Windows".
@@ -1609,9 +1625,7 @@ pub fn build_registry_with_provider(
         std::sync::Arc::new(super::page::WindowsPageBackend::new()),
     )));
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-        std::sync::Arc::new(crate::browser_platform::WindowsBrowserPlatform::new(
-            state.cursor_registry.clone(),
-        )),
+        std::sync::Arc::new(crate::browser_platform::WindowsBrowserPlatform),
         r.approval_broker(),
         r.protected_resource_ownership(),
     );

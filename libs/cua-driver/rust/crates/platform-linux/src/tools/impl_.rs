@@ -324,30 +324,36 @@ type PidWindowGuardParts = (
     cua_driver_core::window_target::TokenPidResolver,
 );
 
-fn pid_window_guarded<T: Tool + 'static>(
+fn pid_window_guarded_tool<T: Tool + 'static>(
     tool: T,
     (candidates, point_resolver, fallback_resolver, snapshot_resolver, token_pid_resolver): &PidWindowGuardParts,
-) -> Box<dyn Tool> {
-    Box::new(
-        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-            .with_point_resolver(point_resolver.clone())
-            .with_fallback_resolver(fallback_resolver.clone())
-            .with_snapshot_resolver(snapshot_resolver.clone())
-            .with_token_pid_resolver(token_pid_resolver.clone())
-            .with_not_found_note(Arc::new(|pid| {
-                crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
-            })),
-    )
+) -> PidOnlyWindowTargetGuard {
+    PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
+        .with_point_resolver(point_resolver.clone())
+        .with_fallback_resolver(fallback_resolver.clone())
+        .with_snapshot_resolver(snapshot_resolver.clone())
+        .with_token_pid_resolver(token_pid_resolver.clone())
+        .with_not_found_note(Arc::new(|pid| {
+            crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
+        }))
+}
+
+fn pid_window_guarded<T: Tool + 'static>(tool: T, parts: &PidWindowGuardParts) -> Box<dyn Tool> {
+    Box::new(pid_window_guarded_tool(tool, parts))
+}
+
+fn screen_lock_guarded<T: Tool + 'static>(tool: T) -> Box<dyn Tool> {
+    Box::new(crate::screen_lock::ScreenLockGuardTool::new(tool))
 }
 
 fn input_guarded<T: Tool + Send + Sync + 'static>(
     tool: T,
     parts: &PidWindowGuardParts,
 ) -> Box<dyn Tool> {
-    pid_window_guarded(
+    screen_lock_guarded(pid_window_guarded_tool(
         crate::security_prompt::SecurityPromptGuardTool::new(tool),
         parts,
-    )
+    ))
 }
 
 fn input_guarded_validated<T: Tool + Send + Sync + 'static>(
@@ -355,10 +361,10 @@ fn input_guarded_validated<T: Tool + Send + Sync + 'static>(
     validate: crate::security_prompt::ArgValidator<T>,
     parts: &PidWindowGuardParts,
 ) -> Box<dyn Tool> {
-    pid_window_guarded(
+    screen_lock_guarded(pid_window_guarded_tool(
         crate::security_prompt::SecurityPromptGuardTool::new(tool).with_arg_validator(validate),
         parts,
-    )
+    ))
 }
 
 /// The pid an `element_token` was minted for, so a token-only action (no
@@ -420,6 +426,7 @@ pub struct ToolState {
     pub cursor_registry: Arc<CursorRegistry>,
     pub capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
     pub mouse_hold: std::sync::Mutex<std::collections::HashMap<String, MouseHoldState>>,
+    pub(crate) cold_start: std::sync::Mutex<crate::walk_timeout::ColdStartTracker>,
     pub config: Arc<RwLock<DriverConfig>>,
 }
 
@@ -453,6 +460,7 @@ impl ToolState {
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_service,
             mouse_hold: std::sync::Mutex::new(Default::default()),
+            cold_start: std::sync::Mutex::new(crate::walk_timeout::ColdStartTracker::new()),
             config: Arc::new(RwLock::new(load_driver_config())),
         })
     }
@@ -918,9 +926,9 @@ pub(crate) fn element_screen_center_and_rect(
     token: &crate::atspi::TokenElement,
     xid: Option<u64>,
 ) -> anyhow::Result<((f64, f64), [f64; 4])> {
-    let (bx, by, bw, bh) = crate::atspi::token_bounds(pid, xid, token)?;
-    let rect = [bx as f64, by as f64, bw as f64, bh as f64];
-    Ok(((rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0), rect))
+    let bounds = crate::atspi::token_bounds(pid, xid, token)?;
+    crate::atspi_bounds::bounds_center_and_rect(bounds)
+        .ok_or_else(|| anyhow::anyhow!("element [{}] reports empty screen bounds", token.index))
 }
 
 /// Shared schema for the optional `coordinate_frame` of pointer tools.
@@ -1339,10 +1347,16 @@ pub(crate) fn typing_budget(chars: usize, niri: bool) -> std::time::Duration {
 }
 
 /// The budget of a `type_text` call that types `text`, whichever input route it
-/// takes. libei text with line breaks takes time between its parts.
+/// takes. libei text with line breaks takes time between its parts, and X11
+/// text with non-ASCII characters settles around remaps and ASCII/non-ASCII
+/// boundaries.
 pub(crate) fn text_typing_budget(text: &str) -> std::time::Duration {
-    typing_budget(text.chars().count(), crate::wayland::niri::is_session())
-        + crate::wayland::text_pacing(text)
+    let extra = if crate::wayland::is_wayland() {
+        crate::wayland::text_pacing(text)
+    } else {
+        crate::x11_text_plan::x11_text_pacing(text)
+    };
+    typing_budget(text.chars().count(), crate::wayland::niri::is_session()) + extra
 }
 
 #[cfg(test)]
@@ -1492,6 +1506,9 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
             structured["cause"] = json!(crate::input::UINPUT_UNAVAILABLE_CODE);
             structured["detail"] = json!(text);
         }
+        return refusal;
+    }
+    if let Some(refusal) = crate::screen_lock::refusal_from_message(&text) {
         return refusal;
     }
     match crate::input::foreground::error_code(&e) {
@@ -1879,7 +1896,7 @@ pub(crate) fn non_ax_escalation() -> Value {
 /// any Electron/CEF app. On these surfaces an AT-SPI `EditableText.insertText`
 /// can succeed at the bridge while the Chromium *renderer* never observes it,
 /// so the AT-SPI "ax" rung must not be trusted as a confirmed insert (see
-/// [`type_text_ax_result`]).
+/// [`crate::type_text_readback::type_text_verdict_result`]).
 ///
 /// This is the Linux analogue of macOS `ElectronJs::is_electron` (which checks
 /// for a bundled Electron Framework). Linux has no bundle, so the signal is
@@ -3280,6 +3297,9 @@ pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
         return ToolResult::error(error.to_string()).with_structured(json!({
             "code": crate::input::UINPUT_UNAVAILABLE_CODE,
         }));
+    }
+    if let Some(refusal) = crate::screen_lock::refusal_from_error(&error) {
+        return refusal;
     }
     if let Some(occluded) = error.downcast_ref::<crate::input::TargetOccluded>() {
         let hint = format!(
@@ -5273,17 +5293,7 @@ pub(crate) fn is_modifier(k: &str) -> bool {
 }
 
 /// Numeric-aware equality for the `set_value` read-back ("40" == "40.0").
-pub(crate) fn values_agree(wanted: &str, observed: &str) -> bool {
-    let wanted = wanted.trim();
-    let observed = observed.trim();
-    if wanted == observed {
-        return true;
-    }
-    match (wanted.parse::<f64>(), observed.parse::<f64>()) {
-        (Ok(a), Ok(b)) => (a - b).abs() <= 1e-6 * a.abs().max(1.0),
-        _ => false,
-    }
-}
+pub(crate) use crate::type_text_readback::values_agree;
 
 /// Read the true X11 root-window size in pixels: (width, height).
 /// Shared by `get_screen_size` and `get_desktop_state`.
@@ -5521,7 +5531,7 @@ pub fn build_registry_with_provider(
     );
     r.register(pid_window_guarded(BringToFrontTool, &pid_window_candidates));
     r.register(Box::new(SetWindowFrameTool));
-    r.register(Box::new(
+    r.register(screen_lock_guarded(
         crate::security_prompt::SecurityPromptGuardTool::new(InvokeMenuTool)
             .with_arg_validator(InvokeMenuTool::validate_args),
     ));
@@ -5573,7 +5583,7 @@ pub fn build_registry_with_provider(
         },
         &pid_window_candidates,
     ));
-    r.register(Box::new(
+    r.register(screen_lock_guarded(
         crate::security_prompt::SecurityPromptGuardTool::new(ParallelMouseDragTool {
             state: state.clone(),
         }),
@@ -5624,7 +5634,7 @@ pub fn build_registry_with_provider(
         state: state.clone(),
     }));
     r.register(Box::new(GetCursorPositionTool));
-    r.register(Box::new(MoveCursorTool {
+    r.register(screen_lock_guarded(MoveCursorTool {
         state: state.clone(),
     }));
     r.register(Box::new(SetAgentCursorEnabledV2Tool {
@@ -5662,9 +5672,7 @@ pub fn build_registry_with_provider(
         super::page::LinuxPageBackend::new(),
     ))));
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-        Arc::new(crate::browser_platform::LinuxBrowserPlatform::new(
-            state.cursor_registry.clone(),
-        )),
+        Arc::new(crate::browser_platform::LinuxBrowserPlatform),
         r.approval_broker(),
         r.protected_resource_ownership(),
     );

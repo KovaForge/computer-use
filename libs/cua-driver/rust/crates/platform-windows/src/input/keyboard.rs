@@ -20,6 +20,7 @@
 
 use anyhow::{bail, Result};
 use cua_driver_core::desktop_state::{desktop, Dispatch};
+use std::collections::HashSet;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
@@ -37,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::typing_turn::{restores_previous, ForegroundNotRestored, TypingTurn};
+use crate::unfocused_text::UnfocusedTextProbe;
 use crate::win32::edit::{is_edit_class, ES_READONLY};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
 use cua_driver_core::type_pacing;
@@ -226,22 +228,43 @@ const KEY_DELAY_MS: u64 = 4;
 
 pub(crate) const POST_TARGET_ANSWER_MS: u32 = 2000;
 
-/// Every window below `parent`, at any depth.
-fn descendant_windows(parent: HWND) -> Vec<HWND> {
+/// Maximum descendant HWNDs collected before failing closed (`None`).
+const MAX_DESCENDANT_WINDOWS: usize = 4096;
+
+/// Maximum distinct UI threads collected per window before failing closed (`None`).
+const MAX_WINDOW_UI_THREADS: usize = 256;
+
+/// Every window below `parent`, at any depth, up to [`MAX_DESCENDANT_WINDOWS`].
+/// Returns `None` if the tree exceeds the cap so callers can fail closed
+/// instead of walking an unbounded window hierarchy.
+fn descendant_windows(parent: HWND) -> Option<Vec<HWND>> {
+    struct Collect {
+        windows: Vec<HWND>,
+        overflowed: bool,
+    }
+
     unsafe extern "system" fn collect(child: HWND, lparam: LPARAM) -> BOOL {
-        (*(lparam.0 as *mut Vec<HWND>)).push(child);
+        let state = &mut *(lparam.0 as *mut Collect);
+        if state.windows.len() >= MAX_DESCENDANT_WINDOWS {
+            state.overflowed = true;
+            return FALSE;
+        }
+        state.windows.push(child);
         TRUE
     }
 
-    let mut windows = Vec::new();
+    let mut state = Collect {
+        windows: Vec::new(),
+        overflowed: false,
+    };
     unsafe {
         let _ = EnumChildWindows(
             Some(parent),
             Some(collect),
-            LPARAM(&mut windows as *mut Vec<HWND> as isize),
+            LPARAM(&mut state as *mut Collect as isize),
         );
     }
-    windows
+    (!state.overflowed).then_some(state.windows)
 }
 
 /// If any UI thread under the target has a focused child window that's a
@@ -267,10 +290,15 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
         return None;
     }
 
+    let descendants = descendant_windows(parent)?;
+    let mut seen_threads = HashSet::from([parent_thread]);
     let mut target_threads = vec![parent_thread];
-    for child in descendant_windows(parent) {
+    for child in descendants {
         let thread = unsafe { GetWindowThreadProcessId(child, None) };
-        if thread != 0 && !target_threads.contains(&thread) {
+        if thread != 0 && seen_threads.insert(thread) {
+            if target_threads.len() >= MAX_WINDOW_UI_THREADS {
+                return None;
+            }
             target_threads.push(thread);
         }
     }
@@ -336,6 +364,150 @@ fn is_text_control_class(class: &str) -> bool {
             .any(|known| class.eq_ignore_ascii_case(known))
 }
 
+/// Inspect a window's UI-thread focus state and usable native text controls for
+/// untargeted background `type_text`.
+///
+/// A window shown without activation has no focus HWND, so there is no focused
+/// descendant to retarget to and the top-level frame drops the text. Any focus
+/// on the frame or a descendant is respected, and an unreadable thread focus
+/// returns [`UnfocusedTextProbe::Unknown`] so it is not overridden or refused.
+/// When no thread holds focus inside the window, a sole usable descendant text
+/// control is returned as [`UnfocusedTextProbe::SoleControl`]; zero or multiple
+/// usable controls are distinguished so callers can refuse instead of posting
+/// to the frame and dropping the text.
+pub(crate) fn probe_unfocused_text_target(hwnd: u64, pid: u32) -> UnfocusedTextProbe {
+    let frame = HWND(hwnd as *mut _);
+    // A null parent would enumerate the whole desktop.
+    if frame.0.is_null() {
+        return UnfocusedTextProbe::Unknown;
+    }
+    let Some(descendants) = descendant_windows(frame) else {
+        return UnfocusedTextProbe::Unknown;
+    };
+    let Some(threads) = window_ui_threads(frame, &descendants) else {
+        return UnfocusedTextProbe::Unknown;
+    };
+    let mut focused_elsewhere = false;
+    for thread in threads {
+        let Some(focus) = thread_focus_hwnd(thread) else {
+            return UnfocusedTextProbe::Unknown;
+        };
+        if !focus.0.is_null() {
+            if focus == frame || unsafe { IsChild(frame, focus) }.as_bool() {
+                return UnfocusedTextProbe::FocusedInWindow;
+            }
+            focused_elsewhere = true;
+        }
+    }
+    if focused_elsewhere {
+        return UnfocusedTextProbe::FocusedElsewhereOnThread;
+    }
+    if is_usable_text_control(frame, frame, pid) {
+        return UnfocusedTextProbe::FrameIsTextControl;
+    }
+    let mut first: Option<u64> = None;
+    let mut count = 0usize;
+    for &control in &descendants {
+        if is_usable_text_control(control, frame, pid) {
+            if first.is_none() {
+                first = Some(control.0 as u64);
+            }
+            count += 1;
+        }
+    }
+    match (count, first) {
+        (0, _) => UnfocusedTextProbe::NoControl,
+        (1, Some(control)) => UnfocusedTextProbe::SoleControl(control),
+        (n, _) => UnfocusedTextProbe::MultipleControls(n),
+    }
+}
+
+fn thread_focus_hwnd(thread: u32) -> Option<HWND> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+    Some(info.hwndFocus)
+}
+
+fn window_ui_threads(frame: HWND, descendants: &[HWND]) -> Option<Vec<u32>> {
+    let mut seen = HashSet::new();
+    let mut threads = Vec::new();
+    for window in std::iter::once(frame).chain(descendants.iter().copied()) {
+        let thread = unsafe { GetWindowThreadProcessId(window, None) };
+        if thread == 0 {
+            return None;
+        }
+        if seen.insert(thread) {
+            if threads.len() >= MAX_WINDOW_UI_THREADS {
+                return None;
+            }
+            threads.push(thread);
+        }
+    }
+    Some(threads)
+}
+
+/// Return `Some(true)` if `target` is a Chromium-family window or sits beneath
+/// one before reaching `owner`, `Some(false)` if its ancestry reaches `owner`
+/// without hitting a Chromium-family class, and `None` (fail-closed) if any
+/// class name or parent link cannot be read or the walk fails to reach `owner`.
+pub(crate) fn hwnd_in_chromium_ancestry(target: u64, owner: u64) -> Option<bool> {
+    crate::hybrid_chromium::hwnd_in_chromium_subtree(
+        target,
+        owner,
+        |hwnd| class_name(HWND(hwnd as *mut _)),
+        |hwnd| unsafe { GetAncestor(HWND(hwnd as *mut _), GA_PARENT) }.0 as usize as u64,
+    )
+}
+
+/// Classify where keyboard focus sits for a hybrid native/Chromium window by
+/// inspecting every UI thread owning `hwnd` or a descendant.
+///
+/// Inspects both focused HWNDs inside `hwnd` and non-null focused HWNDs outside
+/// `hwnd` on those same UI threads (such as owned Chromium/CEF/WebView2 popups,
+/// which are not `IsChild` descendants of `hwnd`). Fails closed
+/// (`HybridFocus::Unknown`) if any handle, enumeration cap
+/// ([`MAX_DESCENDANT_WINDOWS`] / [`MAX_WINDOW_UI_THREADS`]), thread ID,
+/// `GetGUIThreadInfo` call, class name, or parent link cannot be read cleanly.
+pub(crate) fn probe_hybrid_focus(hwnd: u64) -> crate::hybrid_chromium::HybridFocus {
+    let frame = HWND(hwnd as *mut _);
+    // A null parent would enumerate the whole desktop.
+    if frame.0.is_null() {
+        return crate::hybrid_chromium::HybridFocus::Unknown;
+    }
+    let Some(descendants) = descendant_windows(frame) else {
+        return crate::hybrid_chromium::HybridFocus::Unknown;
+    };
+    let Some(threads) = window_ui_threads(frame, &descendants) else {
+        return crate::hybrid_chromium::HybridFocus::Unknown;
+    };
+    let mut focused_in_owner = Vec::new();
+    let mut focused_external = Vec::new();
+    for thread in threads {
+        let Some(focus) = thread_focus_hwnd(thread) else {
+            return crate::hybrid_chromium::HybridFocus::Unknown;
+        };
+        if focus.0.is_null() {
+            continue;
+        }
+        let raw = focus.0 as usize as u64;
+        if focus == frame || unsafe { IsChild(frame, focus) }.as_bool() {
+            focused_in_owner.push(raw);
+        } else {
+            focused_external.push(raw);
+        }
+    }
+    crate::hybrid_chromium::classify_focused_hwnds(
+        &focused_in_owner,
+        &focused_external,
+        hwnd,
+        |window| class_name(HWND(window as *mut _)),
+        |window| unsafe { GetAncestor(HWND(window as *mut _), GA_PARENT) }.0 as usize as u64,
+    )
+}
+
 /// The one text control untargeted text can only be meant for, in a window
 /// where nothing has keyboard focus.
 ///
@@ -346,35 +518,22 @@ fn is_text_control_class(class: &str) -> bool {
 /// overridden. With several usable controls the choice would be a guess, so
 /// there is none.
 pub fn unfocused_text_control(hwnd: u64, pid: u32) -> Option<u64> {
-    let frame = HWND(hwnd as *mut _);
-    // A null parent would enumerate the whole desktop.
-    if frame.0.is_null() {
-        return None;
+    match probe_unfocused_text_target(hwnd, pid) {
+        UnfocusedTextProbe::SoleControl(control) => Some(control),
+        _ => None,
     }
-    let descendants = descendant_windows(frame);
-    let mut usable = descendants
-        .iter()
-        .filter(|&&control| is_usable_text_control(control, frame, pid));
-    let control = *usable.next()?;
-    if usable.next().is_some() {
-        return None;
-    }
-    std::iter::once(frame)
-        .chain(descendants.iter().copied())
-        .all(|window| {
-            gui_thread_active_and_focus(window).is_some_and(|(_, focus)| focus.0.is_null())
-        })
-        .then_some(control.0 as u64)
 }
 
-/// Whether the user could type into `control`, a descendant of `frame`.
+/// Whether the user could type into `control`, a descendant of `frame` (or
+/// `frame` itself).
 fn is_usable_text_control(control: HWND, frame: HWND, pid: u32) -> bool {
     if !class_name(control).is_some_and(|class| is_text_control_class(&class)) {
         return false;
     }
     let mut owner = 0;
     unsafe { GetWindowThreadProcessId(control, Some(&mut owner)) };
-    owner == pid
+    owner != 0
+        && owner == pid
         && unsafe { IsWindowVisible(control) }.as_bool()
         && unsafe { GetWindowLongW(control, GWL_STYLE) } & ES_READONLY == 0
         && enabled_up_to(control, frame)
@@ -2889,6 +3048,10 @@ mod unfocused_text_control_tests {
         fn inferred(&self) -> Option<u64> {
             unfocused_text_control(self.hwnd, std::process::id())
         }
+
+        fn probe(&self) -> UnfocusedTextProbe {
+            probe_unfocused_text_target(self.hwnd, std::process::id())
+        }
     }
 
     impl Drop for Frame {
@@ -3002,5 +3165,145 @@ mod unfocused_text_control_tests {
         for class in ["NotepadTextBox", "Scintilla", "Static", "ComboBox", ""] {
             assert!(!is_text_control_class(class), "{class}");
         }
+    }
+
+    #[test]
+    fn probe_distinguishes_zero_sole_and_multiple_usable_controls() {
+        let empty = Frame::show(|_| Vec::new());
+        assert_eq!(empty.probe(), UnfocusedTextProbe::NoControl);
+
+        let mixed = Frame::show(|f| {
+            vec![
+                child(f, w!("EDIT"), USABLE),
+                child(f, w!("EDIT"), USABLE | ES_READONLY as u32),
+                child(f, w!("EDIT"), USABLE | WS_DISABLED.0),
+                child(f, w!("EDIT"), 0),
+                child(f, w!("STATIC"), USABLE),
+            ]
+        });
+        assert_eq!(
+            mixed.probe(),
+            UnfocusedTextProbe::SoleControl(mixed.controls[0])
+        );
+
+        let two = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE), child(f, w!("EDIT"), USABLE)]);
+        assert_eq!(two.probe(), UnfocusedTextProbe::MultipleControls(2));
+        assert_eq!(
+            probe_unfocused_text_target(two.hwnd, std::process::id().wrapping_add(1)),
+            UnfocusedTextProbe::NoControl
+        );
+        assert_eq!(
+            probe_unfocused_text_target(two.hwnd, 0),
+            UnfocusedTextProbe::NoControl
+        );
+        assert_eq!(
+            probe_unfocused_text_target(0, std::process::id()),
+            UnfocusedTextProbe::Unknown
+        );
+    }
+
+    #[test]
+    fn probe_recognizes_a_standalone_edit_frame() {
+        let host = Frame::show(|_| Vec::new());
+        let create_top_edit = |style: u32| {
+            host.on_ui_thread(move || unsafe {
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("EDIT"),
+                    w!(""),
+                    WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | style),
+                    0,
+                    0,
+                    200,
+                    80,
+                    None,
+                    None,
+                    Some(GetModuleHandleW(None).expect("module handle").into()),
+                    None,
+                )
+                .expect("create top-level edit");
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                )
+                .expect("show top-level edit");
+                hwnd.0 as u64
+            })
+        };
+        let writable = create_top_edit(0);
+        let read_only = create_top_edit(ES_READONLY as u32);
+        let pid = std::process::id();
+        assert_eq!(
+            probe_unfocused_text_target(writable, pid),
+            UnfocusedTextProbe::FrameIsTextControl
+        );
+        assert_eq!(unfocused_text_control(writable, pid), None);
+        assert_eq!(
+            probe_unfocused_text_target(read_only, pid),
+            UnfocusedTextProbe::NoControl
+        );
+        host.on_ui_thread(move || unsafe {
+            let _ = DestroyWindow(HWND(writable as *mut _));
+            let _ = DestroyWindow(HWND(read_only as *mut _));
+        });
+    }
+
+    #[test]
+    fn probe_distinguishes_in_window_focus_from_sibling_focus() {
+        let frame = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE)]);
+        let edit = frame.controls[0];
+        let hwnd = frame.hwnd;
+
+        frame.on_ui_thread(move || unsafe {
+            let _ = SetFocus(Some(HWND(hwnd as *mut _)));
+        });
+        assert_eq!(frame.probe(), UnfocusedTextProbe::FocusedInWindow);
+
+        frame.on_ui_thread(move || unsafe {
+            let _ = SetFocus(Some(HWND(edit as *mut _)));
+        });
+        assert_eq!(frame.probe(), UnfocusedTextProbe::FocusedInWindow);
+
+        let sibling = frame.on_ui_thread(move || unsafe {
+            let other = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("CuaUnfocusedTextFrame"),
+                w!("sibling"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                200,
+                100,
+                None,
+                None,
+                Some(GetModuleHandleW(None).expect("module handle").into()),
+                None,
+            )
+            .expect("create sibling frame");
+            SetWindowPos(
+                other,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+            .expect("show sibling frame");
+            let _ = SetFocus(Some(other));
+            other.0 as u64
+        });
+        assert_eq!(frame.focus().0 as u64, sibling, "the sibling took focus");
+        assert_eq!(frame.probe(), UnfocusedTextProbe::FocusedElsewhereOnThread);
+        assert_eq!(frame.inferred(), None);
+
+        frame.on_ui_thread(move || unsafe {
+            let _ = DestroyWindow(HWND(sibling as *mut _));
+        });
     }
 }
