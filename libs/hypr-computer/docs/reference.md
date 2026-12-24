@@ -126,7 +126,7 @@ These are the tools your agent gets. All work on its own screen, except the thre
 | Tool | Arguments | What it does |
 | --- | --- | --- |
 | `screenshot` | none | Returns the screen as a 1280x800 PNG |
-| `launch_app` | `app`, `args`, `env` | Starts a program on the screen, by name on `PATH` or by path, with its arguments as a list. `env` adds environment variables; `HOME` and the `XDG_*_HOME` directories (absolute paths) give it a throwaway home. Sandbox, loader, `PATH` and proxy variables are refused. Returns once its window is there |
+| `launch_app` | `app`, `args`, `env` | Starts a program on the screen, by name on `PATH` or by path, with its arguments as a list. `env` adds environment variables; `HOME` (an absolute path) gives it a throwaway home: the `XDG_*_HOME` directories you don't set then follow it instead of pointing at your real ones. Sandbox, loader, `PATH` and proxy variables are refused. Returns once its window is there |
 | `click` | `x`, `y`, `button`, `count` | Clicks. `button` is `left` (default), `right` or `middle`. `count` is 1 (default), 2 or 3 |
 | `move` | `x`, `y` | Moves the pointer without clicking, for example to hover |
 | `type` | `text` | Types text as key presses, in order. `\n` presses Enter and `\t` Tab. Other control characters are refused. Characters a US keyboard lacks work too |

@@ -114,7 +114,7 @@ impl Tool for LaunchApp {
                 "env": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": "Optional extra environment variables (KEY: VALUE) for the app. Sandbox, loader (LD_*), PATH, proxy, and HYPR_COMPUTER_* variables are refused. To try an app on a throwaway home, set HOME (and XDG_DATA_HOME etc. if needed) to absolute paths here.",
+                    "description": "Optional extra environment variables (KEY: VALUE) for the app. Sandbox, loader (LD_*), PATH, proxy, and HYPR_COMPUTER_* variables are refused. To try an app on a throwaway home, set HOME to an absolute path: the XDG_*_HOME directories then follow it, unless you set them here too. Setting only an XDG_*_HOME leaves the rest on the user's real home.",
                 },
             },
             "required": ["app"],

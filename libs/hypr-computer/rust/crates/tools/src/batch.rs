@@ -169,7 +169,12 @@ fn logged_step(step: &Value) -> Value {
 /// Whether a `key` step may submit a form, switch focus, or trigger navigation
 /// (so the next step in a `batch` should wait for it to settle first).
 fn may_navigate_key(args: &Map<String, Value>) -> bool {
-    let Some(keys) = args.get("keys").and_then(Value::as_str) else {
+    // FORK PATCH: #7: `key` is taken as `keys`, as the tool does.
+    let Some(keys) = args
+        .get("keys")
+        .or_else(|| args.get("key"))
+        .and_then(Value::as_str)
+    else {
         return true;
     };
     keys.contains('+')
@@ -261,5 +266,25 @@ impl Screen for Nothing {
 
     fn launch(&self, _app: AppCommand) -> BoxFuture<'_, Result<Launched, ScreenError>> {
         Box::pin(async { Err(ScreenError("nothing runs here".to_owned())) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn navigates(args: Value) -> bool {
+        may_navigate_key(args.as_object().expect("an object"))
+    }
+
+    #[test]
+    fn a_key_step_waits_the_same_however_it_is_spelt() {
+        for name in ["keys", "key"] {
+            assert!(!navigates(json!({name: "a"})), "{name}");
+            assert!(navigates(json!({name: "Return"})), "{name}");
+            assert!(navigates(json!({name: "ctrl+l"})), "{name}");
+        }
+        assert!(navigates(json!({"keys": "Tab", "key": "a"})));
+        assert!(navigates(json!({})));
     }
 }

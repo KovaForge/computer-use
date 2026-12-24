@@ -22,6 +22,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::apps::name_of;
+use crate::browser::USERS_DIRS;
 use crate::process::ScreenChild;
 
 /// How long an app may take to open its window before `launch` stops waiting.
@@ -109,6 +110,13 @@ impl ScreenChild {
             _ => {}
         }
         let mut command = Command::new(program);
+        // FORK PATCH: #6: apps prefer these to HOME, so a throwaway HOME must
+        // not come with the user's real ones. The caller's own are set below.
+        if env.iter().any(|(name, _)| name == "HOME") {
+            for name in USERS_DIRS {
+                command.env_remove(name);
+            }
+        }
         for (name, value) in env {
             command.env(name, value);
         }

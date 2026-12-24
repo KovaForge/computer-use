@@ -39,7 +39,7 @@ use crate::process::{Open, ScreenChild};
 
 /// Where the user's own files and settings are, which the browser's home
 /// stands in for.
-const USERS_DIRS: &[&str] = &[
+pub(crate) const USERS_DIRS: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
     "XDG_DATA_HOME",

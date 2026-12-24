@@ -156,6 +156,61 @@ fn launch_app_gives_an_app_a_throwaway_home() {
     assert!(relative.text().contains("absolute"), "{}", relative.text());
 }
 
+/// The daemon has the user's real XDG directories, as systemd's user
+/// environment often does, and apps prefer them to HOME.
+#[test]
+fn a_throwaway_home_does_not_keep_the_users_xdg_directories() {
+    const DIRS: [&str; 4] = [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ];
+    let env = Env::new();
+    let real = env.path("home");
+    let mut cmd = env.command(&spec25::bin("hypr-computer-daemon"));
+    for name in DIRS {
+        cmd.env(name, real.join(name));
+    }
+    let _daemon = Daemon::spawn(&env, cmd);
+    let mut shim = Shim::ready(&env);
+    let throwaway = env.path("throwaway").display().to_string();
+    let data = env.path("data").display().to_string();
+    let mut dump = |file: &str, vars: serde_json::Value| {
+        let out = env.path(file);
+        let script = env.script(
+            &format!("{file}.sh"),
+            &format!("env > '{}'\nexit 0\n", out.display()),
+        );
+        shim.ok("launch_app", json!({"app": script, "env": vars}));
+        fs::read_to_string(&out).expect("dumped env")
+    };
+    let has = |text: &str, line: String| text.lines().any(|l| l == line);
+
+    let only_home = dump("only_home", json!({"HOME": throwaway}));
+    assert!(has(&only_home, format!("HOME={throwaway}")), "{only_home}");
+    for name in DIRS {
+        assert!(!only_home.contains(&format!("{name}=")), "{only_home}");
+    }
+
+    let with_data = dump(
+        "with_data",
+        json!({"HOME": throwaway, "XDG_DATA_HOME": data}),
+    );
+    assert!(
+        has(&with_data, format!("XDG_DATA_HOME={data}")),
+        "{with_data}"
+    );
+    assert!(!with_data.contains("XDG_CONFIG_HOME="), "{with_data}");
+
+    // Without a throwaway HOME, an app keeps the user's directories.
+    let usual = dump("usual", json!({"RUST_LOG": "debug"}));
+    for name in DIRS {
+        let line = format!("{name}={}", real.join(name).display());
+        assert!(has(&usual, line), "{usual}");
+    }
+}
+
 #[test]
 fn scroll_negative_amount_returns_direction_hint() {
     let mut a = Agent::with_probe();
