@@ -9,7 +9,7 @@ use crate::registry::{CallError, Effect, Tool, ToolOutput, ToolSpec};
 pub struct LaunchApp;
 
 /// FORK PATCH: #4: variables that would weaken the sandbox, hijack the dynamic
-/// loader, redirect home/config/path, or alter proxy routing.
+/// loader, redirect the path, or alter proxy routing.
 const RESERVED_ENV: &[&str] = &[
     "WAYLAND_DISPLAY",
     "WAYLAND_SOCKET",
@@ -18,11 +18,6 @@ const RESERVED_ENV: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
     "DISPLAY",
     "PATH",
-    "HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
     "http_proxy",
     "https_proxy",
     "HTTP_PROXY",
@@ -31,6 +26,16 @@ const RESERVED_ENV: &[&str] = &[
     "ALL_PROXY",
     "no_proxy",
     "NO_PROXY",
+];
+
+/// FORK PATCH: #6: where an app keeps its files. Settable, so an agent can
+/// test an app on a throwaway home instead of wrapping it in `env`.
+const HOME_ENV: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
 ];
 
 fn parse_env(args: &Map<String, Value>) -> Result<Vec<(String, String)>, CallError> {
@@ -64,6 +69,10 @@ fn parse_env(args: &Map<String, Value>) -> Result<Vec<(String, String)>, CallErr
             return Err(invalid(format!(
                 "`env.{name}` must not contain a NUL character"
             )));
+        }
+        // Apps ignore a relative XDG directory and use the user's real one.
+        if HOME_ENV.contains(&name.as_str()) && !text.starts_with('/') {
+            return Err(invalid(format!("`env.{name}` must be an absolute path")));
         }
         env.push((name.clone(), text.to_owned()));
     }
@@ -105,7 +114,7 @@ impl Tool for LaunchApp {
                 "env": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": "Optional extra environment variables (KEY: VALUE) for the app. Sandbox, loader (LD_*), PATH, HOME, XDG_*_HOME, proxy, and HYPR_COMPUTER_* variables are refused.",
+                    "description": "Optional extra environment variables (KEY: VALUE) for the app. Sandbox, loader (LD_*), PATH, proxy, and HYPR_COMPUTER_* variables are refused. To try an app on a throwaway home, set HOME (and XDG_DATA_HOME etc. if needed) to absolute paths here.",
                 },
             },
             "required": ["app"],
