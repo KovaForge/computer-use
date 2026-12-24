@@ -126,11 +126,11 @@ These are the tools your agent gets. All work on its own screen, except the thre
 | Tool | Arguments | What it does |
 | --- | --- | --- |
 | `screenshot` | none | Returns the screen as a 1280x800 PNG |
-| `launch_app` | `app`, `args` | Starts a program on the screen, by name on `PATH` or by path, with its arguments as a list. Returns once its window is there |
+| `launch_app` | `app`, `args`, `env` | Starts a program on the screen, by name on `PATH` or by path, with its arguments as a list. `env` adds environment variables; `HOME` and the `XDG_*_HOME` directories (absolute paths) give it a throwaway home. Sandbox, loader, `PATH` and proxy variables are refused. Returns once its window is there |
 | `click` | `x`, `y`, `button`, `count` | Clicks. `button` is `left` (default), `right` or `middle`. `count` is 1 (default), 2 or 3 |
 | `move` | `x`, `y` | Moves the pointer without clicking, for example to hover |
 | `type` | `text` | Types text as key presses, in order. `\n` presses Enter and `\t` Tab. Other control characters are refused. Characters a US keyboard lacks work too |
-| `key` | `keys` | Presses a key or a combination joined with `+`, held in order and released together: `Return`, `Escape`, `Tab`, `ctrl+l`, `ctrl+shift+t`, `alt+Left`, `super+Return` |
+| `key` | `keys` (or `key`) | Presses a key or a combination joined with `+`, held in order and released together: `Return`, `Escape`, `Tab`, `ctrl+l`, `ctrl+shift+t`, `alt+Left`, `super+Return` |
 | `scroll` | `x`, `y`, `direction`, `amount` | Turns the wheel at a point. `direction` is `down` (default), `up`, `left` or `right`. `amount` is 1 to 50 notches, default 3 |
 | `drag` | `x1`, `y1`, `x2`, `y2` | Presses the left button at one point, moves to the other and releases |
 | `open_url` | `url`, `private`, `profile` | Opens an `http://` or `https://` page in the screen's browser. Returns once it has loaded and painted, or says it was still loading. See below |
@@ -313,9 +313,19 @@ The default for `$XDG_STATE_HOME` is `~/.local/state`. Only you can open the fol
 - **Screenshots** are not kept unless you turn them on. Then each picture an agent gets is saved as a PNG in a folder beside its session's log, and `log` shows where.
 - **Kept 3 days by default.** A session's log is removed once the session has ended and its file was last written longer ago than that. A running session's log is never removed. The check runs when the daemon starts and each time an agent connects.
 
+### Screenshots after actions
+
+By default an action returns a picture only when the agent passes `screenshot: true`. To return one after every action, so agents don't spend a second call on it, put this at the top of the config file below, above any `[log]` table:
+
+```toml
+screenshot_after_actions = true
+```
+
+`screenshot: false` still skips it, and the steps inside `batch` and `run_workflow` are not affected.
+
 ### Log settings
 
-The same file holds `desktop_input`, described in [Your desktop](#your-desktop).
+The same file holds `desktop_input`, described in [Your desktop](#your-desktop), and `screenshot_after_actions`.
 
 The daemon reads `$XDG_CONFIG_HOME/hypr-computer/config.toml` (default `~/.config/hypr-computer/config.toml`) when it starts. Everything works without it.
 

@@ -3,6 +3,7 @@
 //!
 //! ```toml
 //! desktop_input = true # FORK PATCH: #2: agents may use the user's real mouse and keyboard
+//! screenshot_after_actions = true # FORK PATCH: #5: actions end with a screenshot
 //!
 //! [log]
 //! days = 3             # how long the action log is kept
@@ -32,6 +33,9 @@ pub struct Settings {
     /// FORK PATCH: #2: whether the `desktop_input` tool, which moves the
     /// user's real mouse and keyboard, is on. Off unless they set it.
     pub desktop_input: bool,
+    /// FORK PATCH: #5: whether an input call that doesn't say `screenshot`
+    /// ends with one.
+    pub screenshot_after_actions: bool,
 }
 
 impl Default for Settings {
@@ -40,6 +44,7 @@ impl Default for Settings {
             days: 3,
             screenshots: false,
             desktop_input: false,
+            screenshot_after_actions: false,
         }
     }
 }
@@ -66,6 +71,16 @@ impl Settings {
                 Some(input) => settings.desktop_input = input,
                 None => warn!(
                     "{}: desktop_input must be true or false, not {input}; it stays off",
+                    file.display()
+                ),
+            }
+        }
+        // FORK PATCH: #5
+        if let Some(shot) = table.get("screenshot_after_actions") {
+            match shot.as_bool() {
+                Some(shot) => settings.screenshot_after_actions = shot,
+                None => warn!(
+                    "{}: screenshot_after_actions must be true or false, not {shot}; it stays off",
                     file.display()
                 ),
             }

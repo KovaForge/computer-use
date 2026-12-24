@@ -24,6 +24,9 @@ pub(crate) fn invalid(why: impl Into<String>) -> CallError {
 /// Shared concise suffix for input tool descriptions (mentions `screenshot` and `batch`).
 pub(crate) const INPUT_HINT: &str = "Pass `screenshot: true` to include a screenshot after. Use `batch` for several actions in a row.";
 
+/// FORK PATCH: #5: [`INPUT_HINT`] when screenshots after actions are on.
+pub(crate) const INPUT_HINT_SHOT_ON: &str = "It ends with a screenshot (`screenshot: false` leaves it out). Use `batch` for several actions in a row.";
+
 pub fn string(args: &Map<String, Value>, name: &str) -> Result<String, CallError> {
     match args.get(name) {
         Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),

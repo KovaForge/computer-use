@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde_json::json;
-use spec25::{Agent, Daemon, Env, Shim};
+use spec25::{Agent, Daemon, Env, Shim, wait_for_file};
 
 fn dump_env_script(env: &Env, out: &std::path::Path) -> PathBuf {
     env.script(
@@ -95,11 +95,6 @@ fn launch_app_rejects_reserved_and_invalid_env_entries() {
         "LD_DEBUG",
         "LD_ORIGIN_PATH",
         "PATH",
-        "HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
         "HYPR_COMPUTER_SCREEN",
         "HYPR_COMPUTER_CUSTOM",
         "http_proxy",
@@ -133,6 +128,32 @@ fn launch_app_rejects_reserved_and_invalid_env_entries() {
 
     let non_object = shim.call("launch_app", json!({"app": script, "env": ["FOO=bar"]}));
     assert!(non_object.is_error(), "{:?}", non_object.raw);
+}
+
+#[test]
+fn launch_app_gives_an_app_a_throwaway_home() {
+    let env = Env::new();
+    let _daemon = Daemon::start(&env);
+    let mut shim = Shim::ready(&env);
+    let out = env.path("home.txt");
+    let script = env.script(
+        "home.sh",
+        &format!("printf %s \"$HOME\" > '{}'\nexit 0\n", out.display()),
+    );
+    let throwaway = env.path("throwaway").display().to_string();
+
+    shim.ok(
+        "launch_app",
+        json!({"app": script, "env": {"HOME": throwaway}}),
+    );
+    assert_eq!(wait_for_file(&out, &throwaway), throwaway);
+
+    let relative = shim.call(
+        "launch_app",
+        json!({"app": script, "env": {"XDG_DATA_HOME": "data"}}),
+    );
+    assert!(relative.is_error(), "{:?}", relative.raw);
+    assert!(relative.text().contains("absolute"), "{}", relative.text());
 }
 
 #[test]

@@ -23,7 +23,8 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 2. **Web page?** Call `open_url` (loads, settles, and returns a screenshot by
    default). Pass `profile` on your **first** `open_url` if the user named a
    saved browser profile; pass `private: true` for a private window.
-3. **Native desktop app?** Call `launch_app` (`app`, optional `args`). It
+3. **Native desktop app?** Call `launch_app` (`app`, optional `args` and `env`;
+   for a throwaway profile set `HOME` in `env` to an absolute path). It
    returns once the window opens; follow with `controls`, `read_screen`, or
    `screenshot`.
 4. **Forms, buttons, links, menus?** Call `controls` (filter with `find` or
@@ -38,7 +39,8 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 ## Tool Cheat-Sheet (All 17 Tools)
 
 `shot` column = whether `screenshot` defaults to `true`, `false`, `always`, or
-`n/a` (not accepted).
+`n/a` (not accepted). A host with `screenshot_after_actions = true` turns the
+`false` defaults below into `true`; the tool list says which applies.
 
 | Tool | Key parameters (types, defaults, limits) | shot |
 | --- | --- | --- |

@@ -126,6 +126,28 @@ pub(crate) trait Tool: Send + Sync {
     }
 }
 
+/// FORK PATCH: #5: what `tools/list` says about `tool` to `session`: with
+/// screenshots after actions on, its `screenshot` argument is on by default.
+fn listed(tool: &dyn Tool, session: &dyn Admit) -> ToolSpec {
+    let mut spec = tool.spec_for(session);
+    if !session.screenshot_after_actions()
+        || !tool.takes_screenshot()
+        || tool.screenshot_by_default()
+    {
+        return spec;
+    }
+    if let Some(Value::Object(properties)) = spec.input_schema.get_mut("properties") {
+        properties.insert("screenshot".to_owned(), args::screenshot_on_schema());
+    }
+    if spec.description.contains(args::INPUT_HINT) {
+        spec.description = spec
+            .description
+            .replace(args::INPUT_HINT, args::INPUT_HINT_SHOT_ON)
+            .into();
+    }
+    spec
+}
+
 /// What a tool does, as the user's limits see it (`domain::limits::Action`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
@@ -228,6 +250,11 @@ pub trait Admit: Send + Sync {
     /// FORK PATCH: #2: whether the user's configuration turns `desktop_input`
     /// on. Off unless it says so.
     fn desktop_input(&self) -> bool {
+        false
+    }
+    /// FORK PATCH: #5: whether the user's configuration makes an input call
+    /// that doesn't say `screenshot` end with one. Off unless it says so.
+    fn screenshot_after_actions(&self) -> bool {
         false
     }
 }
@@ -365,7 +392,7 @@ impl Registry {
 
     /// The tools, in registry order, for `session`'s `tools/list`.
     pub fn list_for(&self, session: &dyn Admit) -> Vec<ToolSpec> {
-        self.tools.iter().map(|t| t.spec_for(session)).collect()
+        self.tools.iter().map(|t| listed(*t, session)).collect()
     }
 
     /// The tools whose [`Registry::list_for`] entry can differ from their
@@ -375,8 +402,10 @@ impl Registry {
         self.tools
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.varies())
-            .map(|(i, t)| (i, t.spec_for(session)))
+            .filter(|(_, t)| {
+                t.varies() || (session.screenshot_after_actions() && t.takes_screenshot())
+            })
+            .map(|(i, t)| (i, listed(*t, session)))
             .collect()
     }
 
@@ -405,7 +434,12 @@ impl Registry {
         name: &str,
         args: Map<String, Value>,
     ) -> Result<ToolOutput, CallError> {
-        self.call_logged(session, name, args).await.0
+        // FORK PATCH: #5: only the agent's own call takes the default: the
+        // calls `batch` and `run_workflow` make go through [`Guard`].
+        let shot_default = session.screenshot_after_actions();
+        self.call_logged_mode(session, name, args, true, shot_default)
+            .await
+            .0
     }
 
     /// The tool called `name`.
@@ -420,7 +454,8 @@ impl Registry {
         name: &str,
         args: Map<String, Value>,
     ) -> (Result<ToolOutput, CallError>, Outcome) {
-        self.call_logged_mode(session, name, args, true).await
+        self.call_logged_mode(session, name, args, true, false)
+            .await
     }
 
     async fn call_logged_mode(
@@ -429,13 +464,14 @@ impl Registry {
         name: &str,
         args: Map<String, Value>,
         settle: bool,
+        shot_default: bool,
     ) -> (Result<ToolOutput, CallError>, Outcome) {
         let tool = self.tool(name);
         // A screenshot after the call, which the tool checks it may take.
         let shot = tool.is_some_and(|t| {
             t.takes_screenshot()
                 && match args.get("screenshot") {
-                    None | Some(Value::Null) => t.screenshot_by_default(),
+                    None | Some(Value::Null) => t.screenshot_by_default() || shot_default,
                     Some(shot) => shot == &Value::Bool(true),
                 }
         });
@@ -537,7 +573,7 @@ impl<'a> Guard<'a> {
         Box::pin(async move {
             let (answer, result) = self
                 .registry
-                .call_logged_mode(self.session, name, args, settle)
+                .call_logged_mode(self.session, name, args, settle, false)
                 .await;
             if result == Outcome::Stopped {
                 self.stopped.store(true, Ordering::SeqCst);
