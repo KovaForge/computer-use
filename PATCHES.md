@@ -1,8 +1,27 @@
 # Fork patches (`KovaForge/computer-use`)
 
-Base upstream: [`trycua/cua`](https://github.com/trycua/cua) `upstream/main` at `392046cd418f0422dc2369f93c23a18289de05f0` (`cua-driver-rs 0.84.1`).
+Our one computer-use fork (Mike, 24 Dec 2026). It holds two tools from two upstreams:
 
-Merge commit: `d1a83d6b89` (`chore(upstream): merge TryCUA through driver 0.84.1`), lockfile alignment: `9afaf423f9` (`build(realtime): align lockfile with workspace version 0.84.1`).
+| Folder | What it is | Upstream | Base | Patch list |
+| --- | --- | --- | --- | --- |
+| everything except the row below | `cua-driver`: controls real desktops on Linux, macOS and Windows | [`trycua/cua`](https://github.com/trycua/cua), remote `upstream` | tag `cua-driver-rs-v0.85.1` | this file |
+| `libs/hypr-computer/` | `hypr-computer`: the agents' own private screen on Hyprland (MIT, see its `LICENSE`) | [`malik-na/hypr-computer`](https://github.com/malik-na/hypr-computer), remote `hypr-upstream` | `v1.6.0` | [`libs/hypr-computer/PATCHES.md`](libs/hypr-computer/PATCHES.md) |
+
+They stay two programs and two MCP servers: the private screen has none of the capture and input hooks `cua-driver` needs. `libs/hypr-computer/` came from `KovaForge/hypr-computer-use` with its full history; do no new work in that repo.
+
+## Taking upstream updates
+
+- **trycua:** `git fetch upstream --tags`, then merge a `cua-driver-rs-v*` release tag, not `main`. Never push those tags to this fork: they start upstream's release workflows.
+- **hypr-computer:** `git fetch hypr-upstream`, then `git subtree pull --prefix=libs/hypr-computer hypr-upstream main` (no `--squash`: the history is shared).
+
+## Building and installing hypr-computer
+
+```bash
+cd libs/hypr-computer/rust && cargo build --release --locked
+cd .. && scripts/dev-install.sh --from=rust/target/release
+```
+
+A running daemon keeps the old binaries. When `hypr-computer status` shows no agent working, run `systemctl --user stop hypr-computer.service`; the next agent starts the new one. Its tests need `CARGO_FORK_DISABLE=1` and `umask 022` on our hosts.
 
 ## Fork-only crate (`cua-realtime`)
 
@@ -21,6 +40,6 @@ Added under `libs/cua-driver/rust/crates/cua-realtime/` and wired into `libs/cua
 
 | Patch | Commit | Files | What it fixes | Upstream status |
 | --- | --- | --- | --- | --- |
-| `#1` | `0e920fcb43` | `crates/platform-linux/src/desktop.rs`, `crates/platform-linux/src/wayland/hyprland.rs`, `crates/cua-driver-core/src/cursor_sampler.rs` | When `HYPRLAND_INSTANCE_SIGNATURE` is unset/empty or its `.socket.sock` returns `NotFound` / `ConnectionRefused` (os error 111) after a Hyprland restart, scan `$XDG_RUNTIME_DIR/hypr/*/.socket.sock` (strict alphanumeric/`_` names, real dirs and Unix sockets only, no symlinks). `desktop.rs` falls back to `Compositor::Hyprland` when `XDG_CURRENT_DESKTOP` or `XDG_SESSION_DESKTOP` contains `Hyprland` (case-insensitive) so unset/empty signatures reach the fallback while `is_session()` still enforces peer-PID attestation. Prefer instances whose `hyprland.lock` names the active `WAYLAND_DISPLAY` and an alive PID, otherwise try newest connectable socket. Preserves `verify_capture_peer` peer-PID attestation, absolute `XDG_RUNTIME_DIR`, and rejection of invalid signatures. | Proposed upstream in [trycua/cua#10132](https://github.com/trycua/cua/pull/10132) (`hyprland.rs` and `desktop.rs` only; `cursor_sampler.rs` left out to keep the PR focused). Drop this patch once it ships in a release. **Merged upstream** as [trycua/cua#10135](https://github.com/trycua/cua/pull/10135) (stricter instance choice); #10132 is closed. **Shipped in OpenBot:** ported to 0.78.0 on branch `fork/cua-driver-0.78.0`, release `kf-cua-driver-0.78.0-1` (Linux x64). |
+| `#1` | `0e920fcb43`, dropped in `1c678e6461` | `platform-linux`, `cua-driver-core` | Hyprland session discovery after a restart. | **Dropped:** upstream has it since 0.85.0 ([trycua/cua#10135](https://github.com/trycua/cua/pull/10135)). OpenBot still ships it on 0.78.0: branch `fork/cua-driver-0.78.0`, release `kf-cua-driver-0.78.0-1` (Linux x64). |
 | `#2` | `147d4d075f` | `crates/cua-realtime/src/mcp.rs`, `crates/cua-realtime/src/symbiote.rs` | Adds the `a11y_snapshot` MCP tool (backed by `cua-driver call list_windows` + `get_window_state` with `CUA_DRIVER_RS_ENABLE_WAYLAND=1`, live `HYPRLAND_INSTANCE_SIGNATURE`, `kill_on_drop(true)`, and a 15s subprocess timeout; optional `window_id`, `pid`, `app`, `query`, `max_depth`). Extracts shared `discover_hyprland_signature` / `discover_hyprland_signature_in` (validating names, skipping symlinks, preferring matching `hyprland.lock` + alive PID) and wires it into `symbiote.rs` (`probe_display_server` and `hyprctl monitors -j`) as well as `mcp.rs`. | Fork-only |
 | `#3` | `1b90c2ba8b` | `libs/cua-driver/scripts/README.md` | Remote (SSH) macOS installs failed to sign with `no identity found` until the signing keychain was in the user's search list. Documents the one-time step. | Docs only, not offered yet |
