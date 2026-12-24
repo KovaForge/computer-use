@@ -1,7 +1,7 @@
 # Our patches on hypr-computer
 
-Base: upstream `v1.6.0` (`337f6c304345100d5ff0cda2d5fa212e760dc2ab`) of [malik-na/hypr-computer](https://github.com/malik-na/hypr-computer), merged at `8752140`. This host installs branch `kovaforge/hypr-computer`, built from source (`cd rust && cargo build --release --locked`, then `scripts/dev-install.sh --from=rust/target/release`), not upstream's release binaries.
-Check this list against the branch: `git log --no-merges 337f6c3..kovaforge/hypr-computer`.
+Base: upstream `v1.6.0` (`337f6c304345100d5ff0cda2d5fa212e760dc2ab`) of [malik-na/hypr-computer](https://github.com/malik-na/hypr-computer), merged at `8752140`. This folder, `libs/hypr-computer` on `main` of [KovaForge/computer-use](https://github.com/KovaForge/computer-use), is the only home of our copy since 24 Dec 2026; `KovaForge/hypr-computer-use` is retired. This host installs it built from source (`cd rust && CARGO_FORK_DISABLE=1 cargo build --release --locked`, then `scripts/dev-install.sh --from=rust/target/release`), not upstream's release binaries.
+The commits below keep their old hashes here, because the folder was imported with its history.
 
 We follow the [grow-together](https://github.com/BriarForge/skills/tree/main/grow-together) skill: a limitation whose cause is in hypr-computer is fixed here, one commit per fix with tests, recorded below, and offered upstream once tested. When this list is empty and stays empty across an upgrade, install upstream directly.
 
@@ -15,6 +15,13 @@ We follow the [grow-together](https://github.com/BriarForge/skills/tree/main/gro
 | 6 | `rust/crates/tools/src/launch_app.rs`; tests in `launch_env_and_scroll_spec.rs` | Patch #4 refused `HOME` and `XDG_*_HOME`, so agents testing apps on a throwaway profile wrapped them in `/usr/bin/env`, which hid the real app name. Now allowed, absolute paths only. | ShareX Blood visual checks | c899c7c | With #4's `env` request (#267). |
 | 7 | `rust/crates/tools/src/key.rs`; tests in `key_alias_spec.rs` | `batch` steps sent with `key` instead of `keys` failed (3 sessions in the action logs). `key` is accepted and redacted the same way. | Same | cbd7a6d | Not proposed yet. |
 
+## Tests on this host
+
+Run with `umask 022` and `CARGO_FORK_DISABLE=1`. Known on 24 Dec 2026, both the same code as the old repo:
+
+- `recording_disk_spec` fails every time: the only extra files are the graphics driver's own cache (`.cache/mesa_shader_cache`), which the test does not exempt.
+- `browser_lockdown_spec` failed once when four test runs shared the machine, and passed 3 of 3 alone.
+
 ## Upgrading
 
-Start a new branch from the new upstream tag, replay the rows above in order, rebuild and reinstall. Never push upstream's `main` or tags to this fork: `binaries.yml` and `tla.yml` run on pushes to `main`.
+Pull the new upstream tag into this folder with `git subtree pull` (commands in the root `PATCHES.md`), keep the rows above, run the tests, rebuild and reinstall. A running daemon keeps its old binaries: when `hypr-computer status` shows no agent working, stop it with `systemctl --user stop hypr-computer.service`; the next call starts the new one. Never push upstream's tags to this fork.
