@@ -62,7 +62,13 @@ impl Tool for Key {
         args: Map<String, Value>,
     ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
         Box::pin(async move {
-            let keys = args::string(&args, "keys")?;
+            // FORK PATCH: #7: agents often send `key`; take it as `keys`.
+            let name = if args.contains_key("keys") || !args.contains_key("key") {
+                "keys"
+            } else {
+                "key"
+            };
+            let keys = args::string(&args, name)?;
             let repeat = args::count(&args, "repeat", 1, (1, 50))?;
             let hold_ms = args::count(&args, "hold_ms", 0, (0, 10_000))?;
             let action = || {
@@ -102,7 +108,7 @@ impl Tool for Key {
         let mut logged = Map::new();
         for (key, value) in args {
             let safe = match key.as_str() {
-                "keys" => match value.as_str() {
+                "keys" | "key" => match value.as_str() {
                     Some(combo) if is_safe_combo_token(combo) => value.clone(),
                     Some(combo) if may_type_a_character(combo) => json!({"characters": 1}),
                     _ => args::characters(value),
