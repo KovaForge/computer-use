@@ -484,7 +484,7 @@ impl Gate {
             return Ok(opened);
         }
         let stopping = || refused("hypr-computer's daemon is stopping.");
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst) || self.connection.is_cancelled() {
             return Err(stopping());
         }
         let ticket = self
