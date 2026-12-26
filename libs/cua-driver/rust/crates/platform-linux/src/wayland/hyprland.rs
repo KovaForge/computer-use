@@ -2535,6 +2535,7 @@ mod tests {
         );
     }
 
+    // FORK PATCH: #1 - unit tests for stale/missing HYPRLAND_INSTANCE_SIGNATURE fallback.
     #[test]
     fn fallback_recovers_from_stale_or_missing_signature_and_prefers_lock_match() {
         use std::os::unix::net::UnixListener;
