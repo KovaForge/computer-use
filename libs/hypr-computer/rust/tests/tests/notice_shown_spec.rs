@@ -32,7 +32,7 @@ fn an_agent_that_connects_is_shown_one_notice_naming_it_and_saying_where_to_watc
     // and desktop input is off by default.
     assert_eq!(
         notice.body,
-        "Private screen by default. Watch with Super+0."
+        "Watch with Super+0. Your mouse and keyboard are not used."
     );
     assert!(
         says_where_to_watch(&text),

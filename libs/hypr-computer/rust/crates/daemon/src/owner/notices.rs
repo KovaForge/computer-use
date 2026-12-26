@@ -239,11 +239,13 @@ fn body(vouched: Vouched) -> String {
     if vouched.known {
         said.push("OpenBot agent.");
     }
-    said.push("Private screen by default.");
-    if vouched.desktop_input {
-        said.push("Desktop tools can use your mouse and keyboard.");
-    }
+    // The desktop cuts a body off after about 80 characters, so the key to watch comes first.
     said.push("Watch with Super+0.");
+    said.push(if vouched.desktop_input {
+        "May also use your mouse and keyboard."
+    } else {
+        "Your mouse and keyboard are not used."
+    });
     said.join(" ")
 }
 

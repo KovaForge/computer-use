@@ -350,7 +350,7 @@ With this table, an agent is named by the folder its `hypr-computer-shim` runs i
 
 ## The notice
 
-At an agent's first tool call, a desktop notification titled "name is testing project (session N)" says "Private screen by default. Watch with Super+0." It starts with "OpenBot agent." only for an agent named by `[agent_names]`, and adds "Desktop tools can use your mouse and keyboard." only while `desktop_input` is on. It stays until you press **OK**, which only dismisses it, or **Stop agent**, which stops that agent as `hypr-computer stop <session>` does. When the agent's session ends, it is replaced by "AI agent done", which goes away after a few seconds.
+At an agent's first tool call, a desktop notification titled "name is testing project (session N)" says "Watch with Super+0. Your mouse and keyboard are not used.", or "Watch with Super+0. May also use your mouse and keyboard." while `desktop_input` is on. It starts with "OpenBot agent." only for an agent named by `[agent_names]`. It stays until you press **OK**, which only dismisses it, or **Stop agent**, which stops that agent as `hypr-computer stop <session>` does. When the agent's session ends, it is replaced by "AI agent done", which goes away after a few seconds.
 
 The project is the optional `project` argument of the agent's first tool call: one line, at most 40 characters. Without it, a `launch_app` whose absolute paths are all in one git repository names that repository, in the same notice. Steps inside `batch` and `run_workflow` are not looked at. Otherwise the project is left out.
 

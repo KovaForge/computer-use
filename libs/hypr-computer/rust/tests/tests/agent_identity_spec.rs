@@ -18,10 +18,10 @@ use spec29::{Agent, Notify, Service, World, is_notice};
 use support::{Env, Shim};
 
 /// A known agent's notice, with desktop input off, as it is by default.
-const BODY: &str = "OpenBot agent. Private screen by default. Watch with Super+0.";
+const BODY: &str = "OpenBot agent. Watch with Super+0. Your mouse and keyboard are not used.";
 
 /// Anyone else's: nothing vouches that it is an OpenBot agent.
-const UNKNOWN_BODY: &str = "Private screen by default. Watch with Super+0.";
+const UNKNOWN_BODY: &str = "Watch with Super+0. Your mouse and keyboard are not used.";
 
 /// A daemon that knows the folder `work/one` as "Ada", by way of a link to it.
 fn world() -> World {
@@ -274,14 +274,12 @@ fn the_notice_mentions_the_mouse_and_keyboard_only_with_desktop_input_on() {
     call(&mut ada, "screenshot", json!({}));
     assert_eq!(
         titled(&world, "Ada is testing (session 1)").body,
-        "OpenBot agent. Private screen by default. Desktop tools can use your mouse and \
-         keyboard. Watch with Super+0."
+        "OpenBot agent. Watch with Super+0. May also use your mouse and keyboard."
     );
     let mut unknown = agent(&world, "work/other", "tool");
     call(&mut unknown, "screenshot", json!({}));
     assert_eq!(
         titled(&world, "Unknown program (tool) is testing (session 2)").body,
-        "Private screen by default. Desktop tools can use your mouse and keyboard. Watch with \
-         Super+0."
+        "Watch with Super+0. May also use your mouse and keyboard."
     );
 }
