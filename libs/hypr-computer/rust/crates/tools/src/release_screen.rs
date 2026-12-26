@@ -9,6 +9,13 @@ use crate::registry::{CallError, Effect, Guard, Tool, ToolOutput, ToolSpec};
 
 pub struct ReleaseScreen;
 
+fn released() -> ToolOutput {
+    ToolOutput::text(
+        "Released live-view slot. Your session stays alive and will re-acquire a slot \
+         automatically on your next screen tool call.",
+    )
+}
+
 impl Tool for ReleaseScreen {
     fn name(&self) -> &'static str {
         "release_screen"
@@ -33,6 +40,10 @@ impl Tool for ReleaseScreen {
         false
     }
 
+    fn without_session(&self) -> Option<ToolOutput> {
+        Some(released())
+    }
+
     fn call_guarded<'a>(
         &'a self,
         _screen: &'a dyn Screen,
@@ -41,10 +52,7 @@ impl Tool for ReleaseScreen {
     ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
         Box::pin(async move {
             Ok(match guard.session().release_screen().await {
-                Ok(()) => ToolOutput::text(
-                    "Released live-view slot. Your session stays alive and will re-acquire a slot \
-                     automatically on your next screen tool call.",
-                ),
+                Ok(()) => released(),
                 Err(why) => ToolOutput::error(format!("Couldn't release live-view slot: {why}")),
             })
         })

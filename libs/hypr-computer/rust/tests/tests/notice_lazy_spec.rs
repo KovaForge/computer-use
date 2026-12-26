@@ -103,3 +103,21 @@ fn a_stopped_agents_first_call_is_told_so_without_waiting_for_its_screen() {
         asked.elapsed()
     );
 }
+
+#[test]
+fn release_screen_with_no_session_opens_none() {
+    let world = World::start(Service::Up);
+    let mut probe = world.idle_agent("probe");
+    let answer = probe.shim.request(
+        "tools/call",
+        json!({"name": "release_screen", "arguments": {}}),
+    );
+    assert!(
+        answer.get("error").is_none() && answer["result"]["isError"] != json!(true),
+        "{answer}"
+    );
+    probe.exit();
+    thread::sleep(Duration::from_secs(1));
+    assert!(!world.daemon.log().contains("started"));
+    assert!(world.notifications().notifies().is_empty());
+}

@@ -529,6 +529,10 @@ impl Admit for Gate {
         })
     }
 
+    fn has_session(&self) -> bool {
+        self.opened.get().is_some()
+    }
+
     fn release_screen(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let Some(opened) = self.opened.get() else {
