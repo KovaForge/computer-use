@@ -378,14 +378,6 @@ struct Opened {
     log: SessionLog,
 }
 
-/// What `admit_call` tells a call that arrives while the screen starts. FORK
-/// PATCH: #1: a constant, so that the call that opens a session can wait on it.
-const STARTING: &str = "Your screen is still starting. Call the tool again in a moment.";
-
-/// How long the call that opens a session waits for its screen to start
-/// before it is told to call again. A screen is ready in about 100 ms.
-const START_WAIT: Duration = Duration::from_secs(5);
-
 /// Lets one session's tool calls through, as its lifecycle and the user's
 /// limits allow, and logs them. FORK PATCH: #1: the session behind it starts
 /// with the first call that needs a screen, not with the connection.
@@ -482,14 +474,14 @@ impl Gate {
         }
     }
 
-    /// The session, opened by this call if it isn't yet (then `true`).
-    async fn session(&self) -> Result<(&Opened, bool), Refusal> {
+    /// The session, opened by this call if it isn't yet.
+    async fn session(&self) -> Result<&Opened, Refusal> {
         if let Some(opened) = self.opened.get() {
-            return Ok((opened, false));
+            return Ok(opened);
         }
         let _opening = self.opening.lock().await;
         if let Some(opened) = self.opened.get() {
-            return Ok((opened, false));
+            return Ok(opened);
         }
         let stopping = || refused("hypr-computer's daemon is stopping.");
         if self.closed.load(Ordering::SeqCst) {
@@ -509,7 +501,7 @@ impl Gate {
         let mut naming = self.naming.lock().unwrap_or_else(PoisonError::into_inner);
         let opened = self.opened.get_or_init(|| opened);
         self.tell(&mut naming);
-        Ok((opened, true))
+        Ok(opened)
     }
 }
 
@@ -518,7 +510,8 @@ impl Admit for Gate {
         Box::pin(async move { self.admit_call().await.map_err(|refused| refused.why) })
     }
 
-    // FORK PATCH: #1: opens the session on the first call, and waits for its screen.
+    // FORK PATCH: #1: opens the session on the first call; its screen's start is
+    // waited for in `State::tool_call`.
     fn admit_call(&self) -> BoxFuture<'_, Admission> {
         self.admit_call_for(true)
     }
@@ -526,27 +519,13 @@ impl Admit for Gate {
     fn admit_call_for(&self, needs_view: bool) -> BoxFuture<'_, Admission> {
         Box::pin(async move {
             let stopping = || refused("hypr-computer's daemon is stopping.");
-            let (opened, first) = self.session().await?;
-            let deadline = tokio::time::Instant::now() + START_WAIT;
-            loop {
-                let (reply, answer) = oneshot::channel();
-                opened
-                    .tx
-                    .send(Msg::ToolCall(opened.id, needs_view, reply))
-                    .map_err(|_| stopping())?;
-                match answer.await.map_err(|_| stopping())? {
-                    // The session opened with this call: its screen takes a
-                    // moment, and the call waits for it.
-                    Err(refusal)
-                        if first
-                            && refusal.why == STARTING
-                            && tokio::time::Instant::now() < deadline =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    admission => return admission,
-                }
-            }
+            let opened = self.session().await?;
+            let (reply, answer) = oneshot::channel();
+            opened
+                .tx
+                .send(Msg::ToolCall(opened.id, needs_view, reply))
+                .map_err(|_| stopping())?;
+            answer.await.map_err(|_| stopping())?
         })
     }
 
@@ -1017,7 +996,9 @@ impl State {
 /// Why a tool call isn't served, for the agent.
 fn refusal(state: Option<SessionState>) -> Refusal {
     refused(match state {
-        Some(SessionState::Starting | SessionState::Verifying) => STARTING,
+        Some(SessionState::Starting | SessionState::Verifying) => {
+            "Your screen is still starting. Call the tool again in a moment."
+        }
         _ => {
             "Your session is ending and its screen is gone. Restart the hypr-computer MCP \
              server to get a new one."
