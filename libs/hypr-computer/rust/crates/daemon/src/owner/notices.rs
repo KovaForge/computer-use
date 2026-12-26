@@ -12,11 +12,11 @@ use std::time::Duration;
 use domain::SessionId;
 use domain::notice::{Answer, Effect, Event, Notice};
 use domain::stop;
-use domain::view::title;
+use domain::view::{agent_name, title};
 use ports::{Heard, Notification};
 use tracing::{info, warn};
 
-use super::{Msg, State};
+use super::{Msg, State, Vouched};
 
 /// How long the notification service has to show a notice before the host
 /// desktop shows its own. The service may still answer after.
@@ -27,7 +27,41 @@ const DONE_MS: u32 = 4000;
 
 /// The agents of the sessions `Notices` still knows, as their notices name
 /// them: a session's name is still needed once it has gone.
-pub(super) type Labels = BTreeMap<SessionId, String>;
+pub(super) type Labels = BTreeMap<SessionId, Label>;
+
+/// A session as its notices name it.
+#[derive(Default)]
+pub(super) struct Label {
+    /// "alpha (session 1)", as everywhere else.
+    identity: String,
+    /// FORK PATCH: #8: "alpha is testing openbot (session 1)".
+    summary: String,
+    /// FORK PATCH: #8
+    project: Option<String>,
+    /// FORK PATCH: #8
+    vouched: Vouched,
+    /// FORK PATCH: #8: the notice asked for doesn't name the project yet.
+    stale: bool,
+}
+
+impl Label {
+    fn new(name: &str, id: SessionId, project: Option<String>, vouched: Vouched) -> Self {
+        let testing = project
+            .as_deref()
+            .map_or_else(String::new, |p| format!(" {p}"));
+        Self {
+            identity: title(name, id),
+            summary: format!(
+                "{} is testing{testing} (session {})",
+                agent_name(name),
+                id.get()
+            ),
+            project,
+            vouched,
+            stale: false,
+        }
+    }
+}
 
 impl State {
     /// Session `id`'s agent has said its name: its notice is asked for.
@@ -39,8 +73,48 @@ impl State {
         else {
             return;
         };
-        self.labels.entry(id).or_insert_with(|| title(&name, id));
+        let (project, vouched) = self
+            .sessions
+            .data_mut(id)
+            .map(|live| (live.project.clone(), live.vouched))
+            .unwrap_or_default();
+        self.labels
+            .entry(id)
+            .or_insert_with(|| Label::new(&name, id, project, vouched));
         self.notice_step(Event::Connect(id));
+    }
+
+    /// FORK PATCH: #8: what session `id`'s agent is testing is now known: its
+    /// notice says so, in place. One the user has answered stays gone.
+    pub(super) fn notice_project(&mut self, id: SessionId) {
+        let Some((name, Some(project), vouched)) = self
+            .sessions
+            .data_mut(id)
+            .and_then(|live| Some((live.name.clone()?, live.project.clone(), live.vouched)))
+        else {
+            return;
+        };
+        let Some(label) = self.labels.get_mut(&id) else {
+            return;
+        };
+        *label = Label::new(&name, id, Some(project), vouched);
+        label.stale = true;
+        self.refresh_notice(id);
+    }
+
+    /// FORK PATCH: #8: replaces a notice on screen that is out of date.
+    fn refresh_notice(&mut self, id: SessionId) {
+        let Some(Notice::Shown(note)) = self.notices.get(id) else {
+            return;
+        };
+        if let Some(label) = self.labels.get_mut(&id)
+            && label.stale
+        {
+            label.stale = false;
+            let mut update = notice(label);
+            update.replaces = Some(note);
+            self.notifications.send(update);
+        }
     }
 
     /// Session `id` is gone: its notice gives way to "done".
@@ -83,7 +157,14 @@ impl State {
                 return;
             }
         };
+        let shown = match event {
+            Event::Shown(id, _) => Some(id),
+            _ => None,
+        };
         self.notice_step(event);
+        if let Some(id) = shown {
+            self.refresh_notice(id);
+        }
     }
 
     /// The notification service didn't answer session `id`'s notice in time.
@@ -113,11 +194,12 @@ impl State {
                 }
                 Effect::Done(id, note) => {
                     info!("{id}: notice replaced by \"done\"");
-                    self.notifications.send(done(self.label(id), note));
+                    let done = done(self.label(id), note);
+                    self.notifications.send(done);
                 }
                 Effect::Stop(id) => {
                     // As `hypr-computer stop <agent>` does.
-                    info!("Stopped {} from its notice.", self.label(id));
+                    info!("Stopped {} from its notice.", self.identity(id));
                     self.stops.step(stop::Event::Stop(id));
                     self.release_stopped_buttons(&[id]);
                     self.after_stop_step();
@@ -141,17 +223,35 @@ impl State {
         self.labels.retain(|&id, _| notices.get(id).is_some());
     }
 
-    fn label(&self, id: SessionId) -> &str {
-        self.labels.get(&id).map_or("", String::as_str)
+    fn label(&mut self, id: SessionId) -> &Label {
+        self.labels.entry(id).or_default()
+    }
+
+    fn identity(&mut self, id: SessionId) -> &str {
+        &self.label(id).identity
     }
 }
 
+/// What a notice says under its title: only what the daemon knows to be so.
+/// FORK PATCH: #8.
+fn body(vouched: Vouched) -> String {
+    let mut said = Vec::new();
+    if vouched.known {
+        said.push("OpenBot agent.");
+    }
+    said.push("Private screen by default.");
+    if vouched.desktop_input {
+        said.push("Desktop tools can use your mouse and keyboard.");
+    }
+    said.push("Watch with Super+0.");
+    said.join(" ")
+}
+
 /// The notice: it stays until the user presses OK or Stop.
-fn notice(label: &str) -> Notification {
+fn notice(label: &Label) -> Notification {
     Notification {
-        summary: format!("AI agent at work: {label}"),
-        body: "It's working on its own screen. Watch it with Super+0 or `hypr-computer watch`."
-            .to_owned(),
+        summary: label.summary.clone(),
+        body: body(label.vouched),
         actions: vec![
             ("ok".to_owned(), "OK".to_owned()),
             ("stop".to_owned(), "Stop agent".to_owned()),
@@ -163,19 +263,23 @@ fn notice(label: &str) -> Notification {
 
 /// The host desktop's notice, for when the service can't show one: it has no
 /// buttons, so it says how to stop the agent.
-fn host_notice(label: &str, id: SessionId) -> String {
+fn host_notice(label: &Label, id: SessionId) -> String {
     format!(
-        "AI agent at work: {label}. Watch it with Super+0 or hypr-computer watch. \
-         To stop it: hypr-computer stop {}",
+        "{}. {} To stop it: hypr-computer stop {}",
+        label.summary,
+        body(label.vouched),
         id.get()
     )
 }
 
 /// "Done", in place of notice `note`: it goes away by itself.
-fn done(label: &str, note: u32) -> Notification {
+fn done(label: &Label, note: u32) -> Notification {
     Notification {
-        summary: format!("AI agent done: {label}"),
-        body: "It's no longer working.".to_owned(),
+        summary: format!("AI agent done: {}", label.identity),
+        body: label.project.as_deref().map_or_else(
+            || "It's no longer working.".to_owned(),
+            |project| format!("It's no longer testing {project}."),
+        ),
         actions: Vec::new(),
         expires_ms: Some(DONE_MS),
         replaces: Some(note),

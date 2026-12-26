@@ -20,10 +20,10 @@
 //! - **The notice.** Once an agent has said its name (its first MCP request),
 //!   the daemon calls `Notify` once for its session: app name `hypr-computer`,
 //!   `replaces_id` 0, `expire_timeout` 0 (it never expires), and the actions
-//!   `ok` (labelled "OK") and `stop` (a label with "Stop"). Its summary and
-//!   body name the agent as its live view does, `<name> (session <n>)`, and
-//!   say where to watch it: "Super+0" or `hypr-computer watch`. It isn't sent
-//!   again while the session lasts.
+//!   `ok` (labelled "OK") and `stop` (a label with "Stop"). Its summary reads
+//!   `<name> is testing <project> (session <n>)` (FORK PATCH: #8), and its
+//!   body says where to watch it: "Super+0". It is sent again, in place, only
+//!   if the project is learnt later.
 //! - **"Done".** When the session ends (the agent exits, is killed, or the
 //!   daemon is stopped with SIGTERM), a notice still on screen is replaced:
 //!   `Notify` with `replaces_id` its id, no actions, `expire_timeout` from 1 to
@@ -103,16 +103,22 @@ pub struct World {
 impl World {
     /// A daemon with no desktop.
     pub fn start(service: Service) -> World {
-        Self::build(service, false)
+        Self::build(service, false, &|_| {})
     }
 
     /// A daemon of a Hyprland session, on `support::Desktop`.
     pub fn on_desktop(service: Service) -> World {
-        Self::build(service, true)
+        Self::build(service, true, &|_| {})
     }
 
-    fn build(kind: Service, on_desktop: bool) -> World {
+    /// FORK PATCH: #8: a daemon that finds what `prepare` wrote in its home.
+    pub fn prepared(service: Service, prepare: &dyn Fn(&Env)) -> World {
+        Self::build(service, false, prepare)
+    }
+
+    fn build(kind: Service, on_desktop: bool, prepare: &dyn Fn(&Env)) -> World {
         let env = Env::new();
+        prepare(&env);
         let desktop = on_desktop.then(|| Desktop::start(&env));
         let bus = match kind {
             Service::NoBus => None,
@@ -213,7 +219,7 @@ impl World {
     /// The `Notify` calls that are `agent`'s notice (with a Stop button, not
     /// replacing anything), shown or not.
     pub fn notices_of(&self, agent: &Agent) -> Vec<Notify> {
-        let label = agent.label();
+        let label = agent.notice_label();
         self.notifications()
             .notifies()
             .into_iter()
@@ -224,7 +230,7 @@ impl World {
     /// Waits until the service has shown `agent`'s notice, and returns its id
     /// and the call.
     pub fn notice_of(&self, agent: &Agent) -> (u32, Notify) {
-        let label = agent.label();
+        let label = agent.notice_label();
         let shown = |n: &Notify| is_notice(n) && n.text().contains(&label) && n.id.is_some();
         let notifies = self.notifications().wait_for(
             &format!("a notice naming {label:?}, and showed it"),
@@ -237,7 +243,7 @@ impl World {
     /// Waits until the service has been asked for `agent`'s notice, shown or
     /// not (a hung service holds it).
     pub fn asked_for_notice_of(&self, agent: &Agent) -> Notify {
-        let label = agent.label();
+        let label = agent.notice_label();
         let asked = |n: &Notify| is_notice(n) && n.text().contains(&label);
         let notifies = self
             .notifications()
@@ -282,7 +288,7 @@ impl World {
     /// Waits up to [`TOLD`] until the host desktop has been asked to show a
     /// notice naming `agent`, and returns the ones naming it.
     pub fn wait_for_host_notice_of(&self, agent: &Agent) -> Vec<HostNotice> {
-        let label = agent.label();
+        let label = agent.notice_label();
         let end = Instant::now() + TOLD;
         loop {
             let notices: Vec<HostNotice> = self
@@ -350,9 +356,14 @@ impl Agent {
         self.name = name.to_owned();
     }
 
-    /// How its live view, and its notice, name it.
+    /// How its live view, and its "done", name it.
     pub fn label(&self) -> String {
         format!("{} (session {})", self.name, self.session)
+    }
+
+    /// FORK PATCH: #8: its notice's title, while its project isn't known.
+    pub fn notice_label(&self) -> String {
+        format!("{} is testing (session {})", self.name, self.session)
     }
 
     /// A screenshot call's result, once its screen is no longer starting.

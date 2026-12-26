@@ -8,6 +8,9 @@
 //! [log]
 //! days = 3             # how long the action log is kept
 //! screenshots = false  # whether the pictures agents get are kept with it
+//!
+//! [agent_names]        # FORK PATCH: #8: the agent that runs in each folder
+//! "/absolute/folder" = "Agent name"
 //! ```
 //!
 //! A setting that is missing, or wrong, keeps its default; a wrong one is
@@ -15,7 +18,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 use tracing::warn;
@@ -36,6 +39,9 @@ pub struct Settings {
     /// FORK PATCH: #5: whether an input call that doesn't say `screenshot`
     /// ends with one.
     pub screenshot_after_actions: bool,
+    /// FORK PATCH: #8: the folders and agent names of `[agent_names]`;
+    /// `None` without that table, and agents are then named as they say.
+    pub agent_names: Option<Vec<(PathBuf, String)>>,
 }
 
 impl Default for Settings {
@@ -45,6 +51,7 @@ impl Default for Settings {
             screenshots: false,
             desktop_input: false,
             screenshot_after_actions: false,
+            agent_names: None,
         }
     }
 }
@@ -84,6 +91,10 @@ impl Settings {
                     file.display()
                 ),
             }
+        }
+        // FORK PATCH: #8
+        if let Some(names) = table.get("agent_names") {
+            settings.agent_names = Some(agent_names(file, names));
         }
         let log = table.get("log").and_then(Value::as_table);
         if table.get("log").is_some() && log.is_none() {
@@ -126,4 +137,31 @@ impl Settings {
         warn!("can't read {}, so the defaults hold: {why}", file.display());
         Self::default()
     }
+}
+
+/// FORK PATCH: #8: the usable entries of `[agent_names]`.
+fn agent_names(file: &Path, names: &Value) -> Vec<(PathBuf, String)> {
+    let Some(names) = names.as_table() else {
+        warn!(
+            "{}: `agent_names` must be an [agent_names] table",
+            file.display()
+        );
+        return Vec::new();
+    };
+    names
+        .iter()
+        .filter_map(|(folder, name)| {
+            let name = name.as_str().and_then(domain::view::label);
+            match name {
+                Some(name) if Path::new(folder).is_absolute() => Some((PathBuf::from(folder), name)),
+                _ => {
+                    warn!(
+                        "{}: [agent_names] needs an absolute folder and a name; skipping {folder:?}",
+                        file.display()
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
 }

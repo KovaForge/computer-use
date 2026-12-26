@@ -27,7 +27,7 @@ fn assert_host_notice(notice: &HostNotice, agent: &Agent) {
         "the host's notice must go away by itself: {notice:?}"
     );
     let text = &notice.message;
-    assert!(text.contains(&agent.label()), "{text:?}");
+    assert!(text.contains(&agent.notice_label()), "{text:?}");
     assert!(
         says_where_to_watch(text),
         "the host's notice must say where to watch the agent: {text:?}"
@@ -126,7 +126,7 @@ fn the_host_desktop_shows_each_agents_notice_once() {
     let notices: Vec<HostNotice> = world
         .host_notices()
         .into_iter()
-        .filter(|n| n.message.contains(&alpha.label()))
+        .filter(|n| n.message.contains(&alpha.notice_label()))
         .collect();
     assert_eq!(notices.len(), 1, "{notices:?}");
 }

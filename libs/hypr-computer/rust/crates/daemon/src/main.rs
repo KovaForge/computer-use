@@ -4,6 +4,7 @@
 
 mod config;
 mod control;
+mod identity;
 mod limits;
 mod listen;
 mod log;
@@ -169,6 +170,13 @@ fn main() -> ExitCode {
         user_desktop,
         desktop_input: settings.desktop_input,
         screenshot_after_actions: settings.screenshot_after_actions,
+        // FORK PATCH: #8
+        agent_names: settings.agent_names.clone().map(|folders| {
+            let shim = std::env::current_exe()
+                .unwrap_or_default()
+                .with_file_name("hypr-computer-shim");
+            Arc::new(identity::AgentNames::new(folders, shim))
+        }),
     };
     match runtime.block_on(serve::run(listening, stop, wiring)) {
         Ok(()) => ExitCode::SUCCESS,

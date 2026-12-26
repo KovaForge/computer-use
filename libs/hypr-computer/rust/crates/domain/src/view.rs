@@ -15,6 +15,32 @@ pub const LIMIT: usize = 4;
 /// The longest agent name a view's title shows.
 const MAX_NAME: usize = 64;
 
+/// FORK PATCH: #8: the longest project or client name a notice shows.
+pub const MAX_LABEL: usize = 40;
+
+/// FORK PATCH: #8: text an agent gave, made safe to show the user: one line,
+/// no control, invisible or markup characters, at most [`MAX_LABEL`] of
+/// them. `None` if that leaves nothing.
+pub fn label(text: &str) -> Option<String> {
+    let shown = |c: char| {
+        !(c.is_control()
+            || matches!(c, '<' | '>' | '&')
+            || matches!(c,
+                '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'))
+    };
+    let spaced: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|&c| shown(c))
+        .collect();
+    let words: Vec<&str> = spaced.split(' ').filter(|w| !w.is_empty()).collect();
+    let short: String = words.join(" ").chars().take(MAX_LABEL).collect();
+    let short = short.trim_end();
+    (!short.is_empty()).then(|| short.to_owned())
+}
+
 /// A view's title: the agent's name, as its MCP client gave it, and the
 /// session's number, so two agents of the same kind can be told apart.
 pub fn title(agent: &str, session: SessionId) -> String {

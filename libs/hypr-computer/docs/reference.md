@@ -337,9 +337,22 @@ screenshots = false  # whether the pictures agents get are kept with the log
 
 A missing setting keeps its default. A wrong one keeps its default too, and the daemon says so in its output (`journalctl --user -u hypr-computer`). To apply a change, stop the daemon with `systemctl --user stop hypr-computer.service`: it starts again with the next agent, and its agents' sessions end.
 
+### Agent names
+
+To name agents yourself, map the folder each one runs in to its name:
+
+```toml
+[agent_names]
+"/absolute/path/to/agent-folder" = "Ada"
+```
+
+With this table, an agent is named by the folder its `hypr-computer-shim` runs in, and nothing it says about itself counts. The folder has to match exactly (links are followed, subfolders don't count). Anything else shows as "Unknown program (client name)". Without the table, agents are named as their client says. It is a label to tell agents apart, not a security check: any program of yours can start the shim in any folder.
+
 ## The notice
 
-When an agent has said its name, a desktop notification says "AI agent at work: name (session N)" with where to watch. It stays until you press **OK**, which only dismisses it, or **Stop agent**, which stops that agent as `hypr-computer stop <agent>` does. When the agent's session ends, it is replaced by "AI agent done", which goes away after a few seconds.
+At an agent's first tool call, a desktop notification titled "name is testing project (session N)" says "Private screen by default. Watch with Super+0." It starts with "OpenBot agent." only for an agent named by `[agent_names]`, and adds "Desktop tools can use your mouse and keyboard." only while `desktop_input` is on. It stays until you press **OK**, which only dismisses it, or **Stop agent**, which stops that agent as `hypr-computer stop <session>` does. When the agent's session ends, it is replaced by "AI agent done", which goes away after a few seconds.
+
+The project is the optional `project` argument of the agent's first tool call: one line, at most 40 characters. Without it, a `launch_app` whose absolute paths are all in one git repository names that repository, in the same notice. Steps inside `batch` and `run_workflow` are not looked at. Otherwise the project is left out.
 
 If the notification service doesn't answer within 3 seconds, or there is none, Hyprland shows the notice itself for 8 seconds. It has no buttons, so it says how to stop the agent. The notification service is reached on `$DBUS_SESSION_BUS_ADDRESS`, or else `$XDG_RUNTIME_DIR/bus`, and only on a `unix:` socket.
 

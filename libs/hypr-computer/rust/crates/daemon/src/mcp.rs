@@ -1,11 +1,13 @@
 //! One agent session's MCP server, built on the official Rust SDK (rmcp).
 //! Translates between MCP and the `tools` registry; nothing else.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use domain::view::label;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
@@ -13,9 +15,11 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tools::{Admit, Content, Registry, ToolOutput, ToolSpec};
 
+use crate::identity::project_of;
 use crate::owner::Gate;
 
 /// How to use the server, for the agent: the MCP `instructions`, given in
@@ -80,6 +84,8 @@ pub struct SessionServer {
     ended: CancellationToken,
     /// The owner has been told who the agent is.
     met: AtomicBool,
+    /// FORK PATCH: #8: a tool has been called.
+    called: AtomicBool,
 }
 
 impl SessionServer {
@@ -89,6 +95,7 @@ impl SessionServer {
             catalog,
             ended,
             met: AtomicBool::new(false),
+            called: AtomicBool::new(false),
         }
     }
 
@@ -164,7 +171,15 @@ impl ServerHandler for SessionServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         self.meet(&context);
-        let args = request.arguments.unwrap_or_default();
+        let mut args = request.arguments.unwrap_or_default();
+        // FORK PATCH: #8: the daemon's own argument, which no tool sees.
+        let project = args.remove("project");
+        if !self.called.swap(true, Ordering::Relaxed)
+            && let Some(project) = project.as_ref().and_then(|p| p.as_str()).and_then(label)
+        {
+            self.session.testing(project);
+        }
+        let launched = (request.name == "launch_app").then(|| args.clone());
         self.unless_ended(async {
             match self
                 .catalog
@@ -172,7 +187,17 @@ impl ServerHandler for SessionServer {
                 .call(self.session.as_ref(), &request.name, args)
                 .await
             {
-                Ok(output) => Ok(to_mcp_result(output).into()),
+                Ok(output) => {
+                    // FORK PATCH: #8: the app it started may say what it tests.
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    if !output.is_error
+                        && let Some(project) =
+                            launched.and_then(|args| project_of(&args, home.as_deref()))
+                    {
+                        self.session.testing(project);
+                    }
+                    Ok(to_mcp_result(output).into())
+                }
                 // MCP: unknown tools and bad arguments are invalid-params errors.
                 Err(e) => Err(ErrorData::invalid_params(e.to_string(), None)),
             }
@@ -185,7 +210,15 @@ impl ServerHandler for SessionServer {
 /// reads the screen: in read-only mode (`hypr-computer allow --read-only`)
 /// every other tool is refused.
 fn to_mcp_tool(spec: ToolSpec, only_reads: bool) -> Tool {
-    Tool::new(spec.name, spec.description, spec.input_schema)
+    let mut schema = spec.input_schema;
+    // FORK PATCH: #8: any tool may be the first one called.
+    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+        properties.insert(
+            "project".to_owned(),
+            json!({"type": "string", "description": "What you are testing; first call only."}),
+        );
+    }
+    Tool::new(spec.name, spec.description, schema)
         .annotate(ToolAnnotations::new().read_only(only_reads))
 }
 

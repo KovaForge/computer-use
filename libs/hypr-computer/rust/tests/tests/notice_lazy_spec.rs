@@ -74,7 +74,10 @@ fn the_first_tool_call_starts_the_session_and_its_notice_and_the_end_shows_done(
     );
     alpha.session = 1;
     let (id, notice) = world.notice_of(&alpha);
-    assert!(notice.text().contains("alpha (session 1)"), "{notice:?}");
+    assert!(
+        notice.text().contains("alpha is testing (session 1)"),
+        "{notice:?}"
+    );
 
     alpha.exit();
     let done = world.wait_for_replacement_of(id);

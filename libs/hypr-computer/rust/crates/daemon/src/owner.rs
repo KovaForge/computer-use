@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use tools::{Admit, Call, Recording, Refusal};
 use tracing::info;
 
+use crate::identity::Caller;
 use crate::limits::LimitsFile;
 use crate::log::{ActionLog, SessionLog};
 
@@ -48,8 +49,11 @@ mod views;
 
 enum Msg {
     Connect(CancellationToken, oneshot::Sender<SessionId>),
-    /// The agent made its first request.
-    Introduce(SessionId, String),
+    /// The agent made its first request: its name, and the project it is
+    /// testing if it has said one (FORK PATCH: #8).
+    Introduce(SessionId, String, Option<String>, Vouched),
+    /// FORK PATCH: #8: what the agent is testing, learnt later.
+    Project(SessionId, String),
     Disconnect(SessionId, EndReason),
     ToolCall(SessionId, bool, oneshot::Sender<Admission>),
     /// Explicitly release session `id`'s Workspace 10 live-view slot.
@@ -105,6 +109,16 @@ pub const NOTICES_GRACE: Duration = NOTICE_GRACE.saturating_add(FLUSH_GRACE);
 /// startup before falling back to the "still starting" refusal (#259).
 const STARTUP_GRACE: Duration = Duration::from_millis(1500);
 
+/// FORK PATCH: #8: what the daemon itself knows about a session, for what its
+/// notice may say.
+#[derive(Clone, Copy, Debug, Default)]
+struct Vouched {
+    /// The agent runs in a folder the user named in `[agent_names]`.
+    known: bool,
+    /// The desktop tools may give the user's desktop input.
+    desktop_input: bool,
+}
+
 /// Default idle duration before a shown session automatically hands its
 /// Workspace 10 live-view slot over to a waiting agent (#254).
 const DEFAULT_IDLE_RELEASE: Duration = Duration::from_secs(120);
@@ -155,6 +169,10 @@ struct Live {
     /// The agent's name, once it has made its first request ("" if it gave
     /// none then).
     name: Option<String>,
+    /// FORK PATCH: #8: what it is testing, if known.
+    project: Option<String>,
+    /// FORK PATCH: #8
+    vouched: Vouched,
     /// Why its live view failed to open, if it did.
     view_failed: Option<String>,
     /// The live view was closed by the user or disconnected by the desktop;
@@ -295,6 +313,7 @@ impl Owner {
             ticket: Mutex::new(None),
             opened: OnceLock::new(),
             naming: Mutex::new(Naming::default()),
+            caller: Caller::AsItSays,
             limits: self.limits.clone(),
             recording: Recording::new(),
             workflows: self.workflows.clone(),
@@ -347,6 +366,8 @@ impl Drop for Ticket {
 #[derive(Default)]
 struct Naming {
     name: Option<String>,
+    /// FORK PATCH: #8
+    project: Option<String>,
     told: bool,
 }
 
@@ -383,6 +404,8 @@ pub struct Gate {
     /// for both, so that the name reaches the session whichever of the two
     /// comes second.
     naming: Mutex<Naming>,
+    /// FORK PATCH: #8: who the connection is.
+    caller: Caller,
     limits: Arc<LimitsFile>,
     /// The session's steps, in memory only: they go with the gate.
     recording: Recording,
@@ -400,8 +423,28 @@ impl Gate {
     /// none. It is told to the session when the session opens.
     pub fn introduce(&self, name: String) {
         let mut naming = self.naming.lock().unwrap_or_else(PoisonError::into_inner);
-        naming.name = Some(name);
+        naming.name = Some(self.caller.name(&name));
         self.tell(&mut naming);
+    }
+
+    /// FORK PATCH: #8: names the connection's session after `caller`.
+    pub fn called_by(mut self, caller: Caller) -> Self {
+        self.caller = caller;
+        self
+    }
+
+    /// FORK PATCH: #8: what the agent is testing. The first one known stays.
+    pub fn testing(&self, project: String) {
+        let mut naming = self.naming.lock().unwrap_or_else(PoisonError::into_inner);
+        if naming.project.is_some() {
+            return;
+        }
+        naming.project = Some(project.clone());
+        if naming.told
+            && let Some(opened) = self.opened.get()
+        {
+            let _ = opened.tx.send(Msg::Project(opened.id, project));
+        }
     }
 
     /// Tells the session the agent's name, once there are both, and only once.
@@ -412,7 +455,15 @@ impl Gate {
         if !naming.told {
             naming.told = true;
             opened.log.named(name);
-            let _ = opened.tx.send(Msg::Introduce(opened.id, name.clone()));
+            let _ = opened.tx.send(Msg::Introduce(
+                opened.id,
+                name.clone(),
+                naming.project.clone(),
+                Vouched {
+                    known: matches!(self.caller, Caller::Known(_)),
+                    desktop_input: self.desktop_input,
+                },
+            ));
         }
     }
 
@@ -611,9 +662,19 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Msg>, mut state: State) {
         let Some(msg) = msg else { break };
         match msg {
             Msg::Connect(connection, reply) => state.connect(connection, reply),
-            Msg::Introduce(id, name) => {
+            Msg::Introduce(id, name, project, vouched) => {
+                if let Some(live) = state.sessions.data_mut(id) {
+                    live.project = project;
+                    live.vouched = vouched;
+                }
                 state.introduce(id, name);
                 state.notice_connect(id);
+            }
+            Msg::Project(id, project) => {
+                if let Some(live) = state.sessions.data_mut(id) {
+                    live.project = Some(project);
+                }
+                state.notice_project(id);
             }
             Msg::Disconnect(id, reason) => state.event(id, Event::Disconnect, Some(reason)),
             Msg::ToolCall(id, needs_view, reply) => state.tool_call(id, needs_view, reply),
@@ -670,6 +731,8 @@ impl State {
             screen: None,
             ending: None,
             name: None,
+            project: None,
+            vouched: Vouched::default(),
             view_failed: None,
             view_closed: false,
             starting_waiters: VecDeque::new(),

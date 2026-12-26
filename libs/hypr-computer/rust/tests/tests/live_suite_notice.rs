@@ -19,6 +19,8 @@ use live::claude::steps;
 use live::{Call, Live, Notify, wait_until};
 
 const AGENT: &str = "claude-code (session 1)";
+/// FORK PATCH: #8
+const NOTICE: &str = "claude-code is testing (session 1)";
 
 const KEEP_LOOKING: &str = "You are checking a tool server, hypr-computer, that drives a \
     screen of your own (never the user's). Use only its tools. Call its screenshot tool, \
@@ -34,12 +36,12 @@ fn notice(live: &Live) -> (u32, Notify) {
             .notifications
             .notifies()
             .into_iter()
-            .find(|n| n.replaces_id == 0 && n.text().contains(AGENT));
+            .find(|n| n.replaces_id == 0 && n.text().contains(NOTICE));
         found.is_some()
     });
     assert!(
         shown,
-        "the notification service never got a notice naming {AGENT:?}: {:#?}\n{}",
+        "the notification service never got a notice naming {NOTICE:?}: {:#?}\n{}",
         live.notifications.calls(),
         live.report()
     );

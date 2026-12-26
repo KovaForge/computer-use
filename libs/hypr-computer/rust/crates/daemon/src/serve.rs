@@ -25,6 +25,7 @@ use tools::Registry;
 use tracing::{info, warn};
 
 use crate::control;
+use crate::identity::{AgentNames, Caller};
 use crate::limits::LimitsFile;
 use crate::listen::Listening;
 use crate::log::ActionLog;
@@ -61,6 +62,8 @@ pub struct Wiring {
     pub desktop_input: bool,
     /// FORK PATCH: #5: whether actions end with a screenshot unless told not to.
     pub screenshot_after_actions: bool,
+    /// FORK PATCH: #8: the user's names for their agents, if they gave any.
+    pub agent_names: Option<Arc<AgentNames>>,
 }
 
 /// Runs until `stop` is cancelled, which `watch_signals` does on SIGTERM or
@@ -83,6 +86,7 @@ pub async fn run(
         user_desktop,
         desktop_input,
         screenshot_after_actions,
+        agent_names,
     } = wiring;
     let Listening {
         listener,
@@ -128,8 +132,13 @@ pub async fn run(
                     let sweeping = log.clone();
                     tokio::task::spawn_blocking(move || sweeping.sweep());
                     let exe_guard = exe_watch.as_ref().map(ExeWatch::enter);
+                    // FORK PATCH: #8: looked up while the peer is surely there.
+                    let caller = agent_names.as_ref().map_or(Caller::AsItSays, |names| {
+                        names.caller(stream.peer_cred().ok().and_then(|peer| peer.pid()))
+                    });
                     sessions.spawn(session(
                         stream,
+                        caller,
                         owner.clone(),
                         catalog.clone(),
                         log.clone(),
@@ -215,6 +224,7 @@ pub fn watch_signals() -> Result<CancellationToken, String> {
 /// closes it when it ends first.
 async fn session(
     stream: UnixStream,
+    caller: Caller,
     owner: Owner,
     catalog: Arc<Catalog>,
     log: Arc<ActionLog>,
@@ -223,7 +233,7 @@ async fn session(
 ) {
     let connection = stop.child_token();
     // FORK PATCH: #1: the session opens with the first tool call, not here.
-    let gate = Arc::new(owner.gate(connection.clone(), &log));
+    let gate = Arc::new(owner.gate(connection.clone(), &log).called_by(caller));
     let ended = CancellationToken::new();
     let server = SessionServer::new(gate.clone(), catalog, ended.clone());
     let hung_up = CancellationToken::new();

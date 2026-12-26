@@ -25,8 +25,14 @@ fn an_agent_that_connects_is_shown_one_notice_naming_it_and_saying_where_to_watc
     assert_eq!(notice.replaces_id, 0, "{notice:?}");
     let text = notice.text();
     assert!(
-        text.contains("alpha (session 1)"),
-        "the notice must name the agent as its live view does: {text:?}"
+        text.contains("alpha is testing (session 1)"),
+        "the notice must name the agent and its session: {text:?}"
+    );
+    // FORK PATCH: #8: with no `[agent_names]` nothing vouches for the agent,
+    // and desktop input is off by default.
+    assert_eq!(
+        notice.body,
+        "Private screen by default. Watch with Super+0."
     );
     assert!(
         says_where_to_watch(&text),
@@ -117,8 +123,16 @@ fn two_agents_of_the_same_name_have_notices_the_user_can_tell_apart() {
     let (second_id, second_notice) = world.notice_of(&second);
 
     assert_ne!(first_id, second_id);
-    assert!(first_notice.text().contains("claude-code (session 1)"));
-    assert!(second_notice.text().contains("claude-code (session 2)"));
+    assert!(
+        first_notice
+            .text()
+            .contains("claude-code is testing (session 1)")
+    );
+    assert!(
+        second_notice
+            .text()
+            .contains("claude-code is testing (session 2)")
+    );
     assert!(
         !first_notice.text().contains("(session 2)"),
         "{first_notice:?}"
@@ -141,7 +155,10 @@ fn the_notice_names_the_agent_so_it_waits_for_the_agent_to_say_its_name() {
     // FORK PATCH: #1: the session, and its notice, start with its first tool call.
     let _ = agent.screenshot_result();
     let (_, notice) = world.notice_of(&agent);
-    assert!(notice.text().contains("gamma (session 1)"), "{notice:?}");
+    assert!(
+        notice.text().contains("gamma is testing (session 1)"),
+        "{notice:?}"
+    );
 }
 
 /// A daemon started by systemd may have no `$DBUS_SESSION_BUS_ADDRESS`: the
@@ -152,5 +169,8 @@ fn without_a_bus_address_the_notice_goes_to_the_session_bus_in_the_runtime_dir()
     let alpha = world.agent("alpha");
 
     let (_, notice) = world.notice_of(&alpha);
-    assert!(notice.text().contains("alpha (session 1)"), "{notice:?}");
+    assert!(
+        notice.text().contains("alpha is testing (session 1)"),
+        "{notice:?}"
+    );
 }

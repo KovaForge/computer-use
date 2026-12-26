@@ -23,6 +23,10 @@ cd .. && scripts/dev-install.sh --from=rust/target/release
 
 A running daemon keeps the old binaries. When `hypr-computer status` shows no agent working, run `systemctl --user stop hypr-computer.service`; the next agent starts the new one. Its tests need `CARGO_FORK_DISABLE=1` and `umask 022` on our hosts.
 
+## hypr-computer patches
+
+Listed in [`libs/hypr-computer/PATCHES.md`](libs/hypr-computer/PATCHES.md). Latest: **#8**, notices that name the agent and the project it is testing (`[agent_names]` in its `config.toml`). Not proposed upstream.
+
 ## Fork-only crate (`cua-realtime`)
 
 Added under `libs/cua-driver/rust/crates/cua-realtime/` and wired into `libs/cua-driver/rust/Cargo.toml`:
