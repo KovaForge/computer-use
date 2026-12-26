@@ -53,4 +53,4 @@ For each ticket, tests are written first from the spec and pushed to a `tests/<t
 - Update the docs when behaviour a user can see changes.
 - Releases are cut by the maintainer with `scripts/release.sh`. Don't tag by hand.
 
-By contributing you agree that your work is released under the project's [MIT license](LICENSE), and to follow the [code of conduct](CODE_OF_CONDUCT.md).
+By contributing you agree that your work is released under the project's [MIT license](LICENSE).

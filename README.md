@@ -107,8 +107,6 @@ Add `~/.local/bin` to your `PATH`.
 - Security problems: report them privately, as the [security policy](SECURITY.md) explains
 - Accessibility barriers: see [accessibility](ACCESSIBILITY.md)
 
-Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
-
 ## License
 
 hypr-computer is released under the [MIT license](LICENSE).
