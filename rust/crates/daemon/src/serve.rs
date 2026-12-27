@@ -208,11 +208,10 @@ async fn session(
     _exe_guard: Option<ExeGuard>,
 ) {
     let connection = stop.child_token();
-    let Some(ticket) = owner.open(connection.clone()).await else {
-        return;
-    };
+    // The session opens with the first tool call, not here.
+    let gate = Arc::new(owner.gate(connection.clone(), &log));
     let ended = CancellationToken::new();
-    let server = SessionServer::new(Arc::new(ticket.gate(&log)), catalog, ended.clone());
+    let server = SessionServer::new(gate.clone(), catalog, ended.clone());
     let hung_up = CancellationToken::new();
     let stream = Hangup {
         stream,
@@ -249,7 +248,7 @@ async fn session(
     };
     // Its requests still queued or running stop with it.
     ended.cancel();
-    ticket.end(reason);
+    gate.end(reason).await;
 }
 
 /// Identity of the daemon binary as it was when started.

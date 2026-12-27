@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
+// For the `Gate`, which opens its session lazily.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use adapters::profiles::{ProfileLock, ProfileStore};
@@ -253,9 +255,27 @@ impl Owner {
             id,
             reason: EndReason::Disconnected,
             tx: self.tx.clone(),
-            limits: self.limits.clone(),
-            workflows: self.workflows.clone(),
         })
+    }
+
+    /// The gate of a new connection's tool calls. The session
+    /// isn't opened here but by the connection's first tool call, so an agent
+    /// that only connects, initialises and lists tools gets no screen, notice
+    /// or live view.
+    pub fn gate(&self, connection: CancellationToken, log: &Arc<ActionLog>) -> Gate {
+        Gate {
+            owner: self.clone(),
+            connection,
+            action_log: log.clone(),
+            opening: tokio::sync::Mutex::new(()),
+            closed: AtomicBool::new(false),
+            ticket: Mutex::new(None),
+            opened: OnceLock::new(),
+            naming: Mutex::new(Naming::default()),
+            limits: self.limits.clone(),
+            recording: Recording::new(),
+            workflows: self.workflows.clone(),
+        }
     }
 
     /// Runs a `hypr-computer` control command on the owner; `None` if stopped.
@@ -271,30 +291,17 @@ impl Owner {
     }
 }
 
-/// One open session. Dropping it ends the session.
+/// One open session. Dropping it ends the session. The
+/// `Gate` opens it, with the first tool call, and keeps the limits and
+/// workflows itself.
 #[derive(Debug)]
 pub struct Ticket {
     id: SessionId,
     reason: EndReason,
     tx: mpsc::UnboundedSender<Msg>,
-    limits: Arc<LimitsFile>,
-    workflows: Option<Arc<WorkflowStore>>,
 }
 
 impl Ticket {
-    /// What the session's tool calls ask before they run, and where they
-    /// are logged.
-    pub fn gate(&self, log: &Arc<ActionLog>) -> Gate {
-        Gate {
-            id: self.id,
-            tx: self.tx.clone(),
-            limits: self.limits.clone(),
-            log: log.session(self.id),
-            recording: Recording::new(),
-            workflows: self.workflows.clone(),
-        }
-    }
-
     /// Ends the session, saying why.
     pub fn end(mut self, reason: EndReason) {
         self.reason = reason;
@@ -309,13 +316,40 @@ impl Drop for Ticket {
     }
 }
 
-/// Lets one session's tool calls through, as its lifecycle and the user's
-/// limits allow, and logs them.
-pub struct Gate {
+/// The agent's name, from its first request, and whether the session it
+/// opens has been told.
+#[derive(Default)]
+struct Naming {
+    name: Option<String>,
+    told: bool,
+}
+
+/// What a session has once its connection's first tool call has opened it.
+struct Opened {
     id: SessionId,
     tx: mpsc::UnboundedSender<Msg>,
-    limits: Arc<LimitsFile>,
     log: SessionLog,
+}
+
+/// Lets one session's tool calls through, as its lifecycle and the user's
+/// limits allow, and logs them. The session behind it starts
+/// with the first call that needs a screen, not with the connection.
+pub struct Gate {
+    owner: Owner,
+    connection: CancellationToken,
+    action_log: Arc<ActionLog>,
+    /// Held while the session opens, so that two first calls open one.
+    opening: tokio::sync::Mutex<()>,
+    /// The connection has ended: no session opens any more.
+    closed: AtomicBool,
+    /// Ends the session, once there is one.
+    ticket: Mutex<Option<Ticket>>,
+    opened: OnceLock<Opened>,
+    /// The agent's name and whether its session has been told it; one lock
+    /// for both, so that the name reaches the session whichever of the two
+    /// comes second.
+    naming: Mutex<Naming>,
+    limits: Arc<LimitsFile>,
     /// The session's steps, in memory only: they go with the gate.
     recording: Recording,
     /// The daemon's saved workflows.
@@ -324,10 +358,68 @@ pub struct Gate {
 
 impl Gate {
     /// The agent made its first request, saying its name, or "" if it gave
-    /// none.
+    /// none. It is told to the session when the session opens.
     pub fn introduce(&self, name: String) {
-        self.log.named(&name);
-        let _ = self.tx.send(Msg::Introduce(self.id, name));
+        let mut naming = self.naming.lock().unwrap_or_else(PoisonError::into_inner);
+        naming.name = Some(name);
+        self.tell(&mut naming);
+    }
+
+    /// Tells the session the agent's name, once there are both, and only once.
+    fn tell(&self, naming: &mut Naming) {
+        let (Some(opened), Some(name)) = (self.opened.get(), naming.name.as_ref()) else {
+            return;
+        };
+        if !naming.told {
+            naming.told = true;
+            opened.log.named(name);
+            let _ = opened.tx.send(Msg::Introduce(opened.id, name.clone()));
+        }
+    }
+
+    /// The connection ends, for `reason`: its session, if it ever opened,
+    /// ends with it.
+    pub async fn end(&self, reason: EndReason) {
+        let _opening = self.opening.lock().await;
+        self.closed.store(true, Ordering::SeqCst);
+        let ticket = self
+            .ticket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(ticket) = ticket {
+            ticket.end(reason);
+        }
+    }
+
+    /// The session, opened by this call if it isn't yet.
+    async fn session(&self) -> Result<&Opened, Refusal> {
+        if let Some(opened) = self.opened.get() {
+            return Ok(opened);
+        }
+        let _opening = self.opening.lock().await;
+        if let Some(opened) = self.opened.get() {
+            return Ok(opened);
+        }
+        let stopping = || refused("hypr-computer's daemon is stopping.");
+        if self.closed.load(Ordering::SeqCst) || self.connection.is_cancelled() {
+            return Err(stopping());
+        }
+        let ticket = self
+            .owner
+            .open(self.connection.clone())
+            .await
+            .ok_or_else(stopping)?;
+        let opened = Opened {
+            id: ticket.id,
+            tx: ticket.tx.clone(),
+            log: self.action_log.session(ticket.id),
+        };
+        *self.ticket.lock().unwrap_or_else(PoisonError::into_inner) = Some(ticket);
+        let mut naming = self.naming.lock().unwrap_or_else(PoisonError::into_inner);
+        let opened = self.opened.get_or_init(|| opened);
+        self.tell(&mut naming);
+        Ok(opened)
     }
 }
 
@@ -336,34 +428,49 @@ impl Admit for Gate {
         Box::pin(async move { self.admit_call().await.map_err(|refused| refused.why) })
     }
 
+    // Opens the session on the first call; its screen's start is waited for in `State::tool_call`.
     fn admit_call(&self) -> BoxFuture<'_, Admission> {
         self.admit_call_for(true)
     }
 
     fn admit_call_for(&self, needs_view: bool) -> BoxFuture<'_, Admission> {
         Box::pin(async move {
-            let (reply, answer) = oneshot::channel();
             let stopping = || refused("hypr-computer's daemon is stopping.");
-            self.tx
-                .send(Msg::ToolCall(self.id, needs_view, reply))
+            let opened = self.session().await?;
+            let (reply, answer) = oneshot::channel();
+            opened
+                .tx
+                .send(Msg::ToolCall(opened.id, needs_view, reply))
                 .map_err(|_| stopping())?;
             answer.await.map_err(|_| stopping())?
         })
+    }
+
+    fn has_session(&self) -> bool {
+        self.opened.get().is_some()
     }
 
     fn release_screen(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            let Some(opened) = self.opened.get() else {
+                return Ok(());
+            };
             let (reply, answer) = oneshot::channel();
             let stopping = || "hypr-computer's daemon is stopping.".to_owned();
-            self.tx
-                .send(Msg::ReleaseScreen(self.id, reply))
+            opened
+                .tx
+                .send(Msg::ReleaseScreen(opened.id, reply))
                 .map_err(|_| stopping())?;
             answer.await.map_err(|_| stopping())?
         })
     }
 
+    // A call that never reached a session isn't logged.
     fn log(&self, call: &Call<'_>) {
-        self.log.record(call);
+        // A call that never reached a session did nothing on a screen.
+        if let Some(opened) = self.opened.get() {
+            opened.log.record(call);
+        }
     }
 
     fn allows(&self, action: Action<'_>) -> Result<(), LimitRefusal> {

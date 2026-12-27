@@ -87,4 +87,5 @@ The Rust state machine is one pure function, `domain::lifecycle::step(state, eve
 - **What a tool call does.** Every call is the worst case for a screen that isn't ready: it launches an app.
 - **Restarting a screen.** A screen that fails or crashes ends its session. The agent connects again and gets a new one.
 - **Shared names.** Display names, runtime folders and browser profiles are assumed to be unique per session.
+- **A connection that makes no tool call.** The daemon opens a session, and so a `Connect`, at the connection's first tool call, not when the connection is accepted. An agent that connects, initialises and lists tools, as a health probe does, is not a session: it has no screen, notice or live view, and its end shows no "done". The models start at `Connect` and are unchanged; the properties hold from there.
 - **A limit on sessions.** `Sessions` is the number of slots in the model, not a limit of the daemon.

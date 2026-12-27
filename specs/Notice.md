@@ -52,6 +52,7 @@ Events the spec doesn't allow in a state, and events for a session that is unkno
 ### Left out
 
 - **What the notice says, and the host desktop's notice.** The texts, and how the host desktop shows its notice, are the daemon's; the black-box tests in `rust/tests/spec29/` pin them down.
+- **A connection that makes no tool call.** The daemon opens a session, and so a `Connect`, at the connection's first tool call, not when the connection is accepted. An agent that connects, initialises and lists tools, as a health probe does, is not a session: it has no screen, notice or live view, and its end shows no "done". The models start at `Connect` and are unchanged; the properties hold from there.
 - **A daemon that dies.** A daemon killed with SIGKILL can't replace its notices. One stopped with SIGTERM ends its sessions first, so their notices are replaced.
 - **OK and closing.** They only take the notice away; the model doesn't tell them apart. After either, and after Stop, the session's end shows no "done": there is no notice left to replace.
 - **Resume.** A session stopped from its notice is resumed with `hypr-computer resume`, which is `Stop`'s; the notice isn't shown again.

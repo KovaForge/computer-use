@@ -57,15 +57,19 @@ impl State {
         let state = self.sessions.state(id);
         let running = self.stops.get(id).is_none_or(|s| s.run == Run::Running);
         let now = self.clock.now();
+        let starting = matches!(
+            state,
+            Some(SessionState::Starting | SessionState::Verifying)
+        );
+        // A stopped agent is told so at once, not that its screen is starting.
+        if starting && !running {
+            let _ = reply.send(Err(stopped()));
+            return;
+        }
         match self.sessions.data_mut(id) {
             Some(live) => {
                 let call = PendingCall { needs_view, reply };
-                if matches!(
-                    state,
-                    Some(SessionState::Starting | SessionState::Verifying)
-                ) && running
-                    && now < live.connected_at + STARTUP_GRACE
-                {
+                if starting && now < live.connected_at + STARTUP_GRACE {
                     live.starting_waiters.push_back(call);
                     return;
                 }

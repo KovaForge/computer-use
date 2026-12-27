@@ -63,6 +63,11 @@ pub(crate) trait Tool: Send + Sync {
     fn effect(&self) -> Effect {
         Effect::Input
     }
+    /// The answer while there is no session, for a tool that then has nothing
+    /// to do: such a call opens none.
+    fn without_session(&self) -> Option<ToolOutput> {
+        None
+    }
     /// Whether calling this tool needs the session's live view (silently
     /// re-acquiring a slot if previously released). `release_screen` returns
     /// `false`.
@@ -191,6 +196,11 @@ pub trait Admit: Send + Sync {
     /// waiting session can use it, keeping this session alive. Idempotent.
     fn release_screen(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+    /// Whether there is a session yet: it opens with the first call that is
+    /// admitted.
+    fn has_session(&self) -> bool {
+        true
     }
     /// A call is over: it goes in the session's action log.
     fn log(&self, call: &Call<'_>) {
@@ -662,6 +672,11 @@ async fn run(
     args: Map<String, Value>,
     settle: bool,
 ) -> (Result<ToolOutput, CallError>, Outcome) {
+    if !session.has_session()
+        && let Some(output) = tool.without_session()
+    {
+        return (Ok(output), Outcome::Ok);
+    }
     let screen = match session.admit_call_for(tool.needs_view()).await {
         Ok(screen) => screen,
         Err(refused) => {
