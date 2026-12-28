@@ -391,6 +391,19 @@ impl ScreenChild {
         }
     }
 
+    /// Runs a sequence of input `actions` through `gate` and waits only for the
+    /// app to read them (skipping `settle` and navigation watch), used for
+    /// intermediate non-submitting `press_control` fills in a `batch`.
+    pub(crate) async fn act_batch_fast(
+        &self,
+        actions: Vec<Action>,
+        gate: &dyn InputGate,
+    ) -> Result<(), ScreenError> {
+        let mut pipe = self.pipe.lock().await;
+        self.send_parts(&mut pipe, actions, false, gate).await?;
+        self.wait_read(&mut pipe, gate).await
+    }
+
     /// Does `actions`, asking `gate` before each input part (except release),
     /// waiting for the app to read between parts, and settling once at the end.
     async fn act_batch_then_settle(
@@ -616,7 +629,16 @@ impl Screen for ScreenChild {
         find: Option<String>,
         role: Option<String>,
     ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
-        Box::pin(self.list_controls(find, role))
+        Box::pin(self.list_controls(find, role, usize::MAX))
+    }
+
+    fn controls_limited(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        Box::pin(self.list_controls(find, role, limit))
     }
 
     fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
@@ -636,7 +658,16 @@ impl Screen for ScreenChild {
         text: Option<String>,
         enter: bool,
     ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
-        Box::pin(self.press_a11y_control(target, text, enter, &Open))
+        Box::pin(self.press_a11y_control(target, text, enter, true, &Open))
+    }
+
+    fn press_control_fast(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(self.press_a11y_control(target, text, enter, false, &Open))
     }
 }
 
@@ -745,7 +776,17 @@ impl ScreenProcess for ScreenChild {
         enter: bool,
         gate: &'a dyn InputGate,
     ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
-        Box::pin(self.press_a11y_control(target, text, enter, gate))
+        Box::pin(self.press_a11y_control(target, text, enter, true, gate))
+    }
+
+    fn press_control_fast_gated<'a>(
+        &'a self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
+        Box::pin(self.press_a11y_control(target, text, enter, false, gate))
     }
 
     fn user_input(&self) -> BoxFuture<'_, Option<UserInput>> {

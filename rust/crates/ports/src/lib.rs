@@ -402,6 +402,17 @@ pub trait Screen: Send + Sync {
         let _ = (find, role);
         Box::pin(async { Ok(None) })
     }
+    /// Like [`Screen::controls`], hinting that the caller will display at most
+    /// `limit` matched controls (so coordinate resolution need not exceed it).
+    fn controls_limited(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        let _ = limit;
+        self.controls(find, role)
+    }
     /// Reads visible text of the front window via accessibility; `Ok(None)`
     /// when the front app exposes no accessibility tree.
     fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
@@ -433,6 +444,17 @@ pub trait Screen: Send + Sync {
                 "this screen has no accessibility tree".to_owned(),
             ))
         })
+    }
+    /// Like [`Screen::press_control`], skipping post-action settle and
+    /// navigation watches for intermediate non-submitting text fills in a
+    /// `batch`.
+    fn press_control_fast(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        self.press_control(target, text, enter)
     }
     /// The guard is done with this screen for the tool call it was given
     /// for: `Some(why)` if the call was stopped on the way, and the agent
@@ -553,6 +575,17 @@ pub trait ScreenProcess: Screen {
     ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
         let _ = gate;
         self.press_control(target, text, enter)
+    }
+    /// `Screen::press_control_fast`, asking `gate` before any injected input so
+    /// a stop interrupts mid-flight fills or clicks.
+    fn press_control_fast_gated<'a>(
+        &'a self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
+        self.press_control_gated(target, text, enter, gate)
     }
     /// `Effect::Teardown`: kills the screen and everything it started, waits
     /// until they are gone, and removes the files they leave. Needs nothing

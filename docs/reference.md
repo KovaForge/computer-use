@@ -126,7 +126,7 @@ These are the tools your agent gets. All work on its own screen. Coordinates are
 | Tool | Arguments | What it does |
 | --- | --- | --- |
 | `screenshot` | none | Returns the screen as a 1280x800 PNG |
-| `launch_app` | `app`, `args` | Starts a program on the screen, by name on `PATH` or by path, with its arguments as a list. Returns once its window is there |
+| `launch_app` | `app`, `args`, `screenshot` | Starts a program on the screen, by name on `PATH` or by path, with its arguments as a list. Returns once its window is there. Pass `screenshot: true` (default `false`) to include a screenshot after it opens |
 | `click` | `x`, `y`, `button`, `count` | Clicks. `button` is `left` (default), `right` or `middle`. `count` is 1 (default), 2 or 3 |
 | `move` | `x`, `y` | Moves the pointer without clicking, for example to hover |
 | `type` | `text` | Types text as key presses, in order. `\n` presses Enter and `\t` Tab. Other control characters are refused. Characters a US keyboard lacks work too |
@@ -143,7 +143,7 @@ Only `screenshot` is marked `readOnlyHint` in `tools/list`. `click` returns once
 
 When the browser is in front and an input (`click`, `type`, `key`, `scroll`, `drag` or `move`, alone, as a `batch` step or as a replayed `run_workflow` step) sends its page to a new one, such as a link, a form sent with Return, or the page's own script, the input returns once the new page has loaded and painted, without an error: it waits up to `open_url`'s 20 seconds for the load, then up to 2 seconds for the page to paint. So its screenshot, and the next `batch` step, see the new page. A stop ends the wait, and so does a tab that closes or crashes. A move within the page, like a `#` link, and input that loads nothing aren't waited for, nor is input sent while another app is in front, even if it brings the browser to the front.
 
-**`launch_app`** returns a failed result when the program exits at once before opening a window, with what it printed. If it opens no window within 10 seconds, it says so and the agent can take a screenshot to see whether one has since. A program that ran and exited is reported as that. It refuses web browsers, which `open_url` starts so that they go through the proxy, and password managers. See [Limits](#limits).
+**`launch_app`** returns a failed result when the program exits at once before opening a window, with what it printed. If it opens no window within 10 seconds, it says so and the agent can take a screenshot to see whether one has since. A program that ran and exited is reported as that. Pass `screenshot: true` (default `false`) to end a successful launch with a screenshot of the screen without a second call. It refuses web browsers, which `open_url` starts so that they go through the proxy, and password managers. See [Limits](#limits).
 
 Apps are told to use Wayland: `XDG_SESSION_TYPE`, `GDK_BACKEND`, `QT_QPA_PLATFORM`, `SDL_VIDEODRIVER`, `CLUTTER_BACKEND` and `ELECTRON_OZONE_PLATFORM_HINT` are `wayland` and `MOZ_ENABLE_WAYLAND` is `1`, whatever the daemon's session says. The screen has no X server, so an app that only runs on X11 won't start. To give an app another value, launch it through `env`, with the arguments `NAME=value` and the app.
 
@@ -157,11 +157,12 @@ Apps are told to use Wayland: `XDG_SESSION_TYPE`, `GDK_BACKEND`, `QT_QPA_PLATFOR
 - `find` filters case-insensitively by substring over lines and returns matching lines with `context` surrounding lines (0 to 10, default 2), merging overlapping ranges and separating disjoint blocks with `---` (or `No lines matching "..."` when nothing matches).
 - `offset` (default 0) and `max_chars` (500 to 32000, default 16000) slice output on UTF-8 character boundaries. When clipped, a `[showing chars X..Y of Z; pass find or offset to read more]` footer is appended; short screens returned with `{}` include no footer.
 
-**`batch`.** Each step is an object whose `action` is `click`, `move`, `type`, `key`, `scroll` or `drag`, with that tool's own arguments, for example `{"action": "type", "text": "Ada"}`.
+**`batch`.** Each step is an object whose `action` is `click`, `move`, `type`, `key`, `scroll`, `drag` or `press_control`, with that tool's own arguments, for example `{"action": "type", "text": "Ada"}` or `{"action": "press_control", "id": 3, "text": "Ada"}`.
 - All steps are checked before any runs. A bad step is an error that names it.
 - Steps run in order and stop at the first that fails. The result says which failed and how many steps weren't run.
+- Intermediate non-submitting `press_control` text fills (`text` given and `enter` not `true`) run on the fast path, skipping full post-step settle and navigation watches until the final or submitting step, while preserving all password, limit, stop and recording checks.
 - Each step is checked by your limits and the stop switch, and logged, as a call of its own. A limit set or a stop made during a batch takes effect at the next step.
-- With `screenshot` true (default false), the result ends with a screenshot of the screen after the last step, if every step worked.
+- Ends with a screenshot of the screen after the last step by default (`screenshot: false` leaves it out), if every step worked.
 - `batch` is refused in read-only mode, as every input is.
 
 **`save_workflow`.** Each action that worked is a recorded step, numbered from 1, and its answer ends with that number, as in `(step 7)` (in a `batch`, each step's line ends with its own; a screenshot, a call that failed and the workflow tools get none); `from_step` (default 1) is the first one saved. Typed texts and URLs in those steps become the workflow's inputs, which every run must give. A `press_control` step called by `id` is recorded by its unambiguous accessible `name` so the saved workflow replays reliably in a fresh session without calling `controls` first.

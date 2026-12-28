@@ -26,6 +26,7 @@ impl Tool for LaunchApp {
                     "items": {"type": "string"},
                     "description": "Its arguments, one string each.",
                 },
+                "screenshot": args::screenshot_schema(),
             },
             "required": ["app"],
         });
@@ -33,13 +34,18 @@ impl Tool for LaunchApp {
             "launch_app",
             "Start an installed app on your screen. Returns once its window is \
              there: it fills the screen, in front of any other. The app, and \
-             everything it starts, ends with your session.",
+             everything it starts, ends with your session. Pass `screenshot: true` \
+             to include a screenshot after it opens.",
             schema,
         )
     }
 
     fn effect(&self) -> Effect {
         Effect::Launch
+    }
+
+    fn takes_screenshot(&self) -> bool {
+        true
     }
 
     fn call<'a>(

@@ -24,8 +24,8 @@ accessibility controls over pixel guessing, and replaying saved workflows.
    default). Pass `profile` on your **first** `open_url` if the user named a
    saved browser profile; pass `private: true` for a private window.
 3. **Native desktop app?** Call `launch_app` (`app`, optional `args`). It
-   returns once the window opens; follow with `controls`, `read_screen`, or
-   `screenshot`.
+   returns once the window opens; pass `screenshot: true` to inspect it in the
+   same call, or follow with `controls` or `read_screen`.
 4. **Forms, buttons, links, menus?** Call `controls` (filter with `find` or
    `role`), then fill/click the whole form in one `batch` of `press_control`
    steps.
@@ -46,7 +46,7 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 | --- | --- | --- |
 | `screenshot` | `{}` — returns 1280×800 PNG (read-only) | always |
 | `open_url` | `url`* (`http://` or `https://`), `private` (bool, `false`), `profile` (string, first page only), `screenshot` | `true` |
-| `launch_app` | `app`* (name on PATH or path), `args` (`string[]`) | n/a |
+| `launch_app` | `app`* (name on PATH or path), `args` (`string[]`), `screenshot` | `false` |
 | `controls` | `find` (case-insensitive substring), `role` (substring e.g. `button`, `text`, `link`), `limit` (`1..500`, default `150`) | n/a |
 | `read_screen` | `find` (case-insensitive substring), `context` (`0..10`, default `2`), `offset` (int `>=0`, default `0`), `max_chars` (`500..32000`, default `16000`) — visible accessibility text; skips passwords & filters to active modal (read-only) | n/a |
 | `press_control` | `id` (int `>=1` from `controls`) or `name` (case-insensitive string), `text` (string, `""` clears; refused on passwords), `enter` (bool, `false`), `screenshot` | `false` |
@@ -69,10 +69,13 @@ accessibility controls over pixel guessing, and replaying saved workflows.
   Workspace 10 slot for other agents; your session stays alive and re-acquires
   a slot automatically on your next tool call.
 
-- **Forms in 2 calls:** Call `controls`, then send one `batch` of
-  `press_control` steps (fill inputs, select `<select>` options by visible label
-  or value, edit `contenteditable` fields, or interact inside same-origin
-  `<iframe>`s, then click Submit or pass `enter: true`). Do not click-and-type
+- **Forms in 2 calls:** Call `controls` (resolves `@x,y` coordinates
+  concurrently for all displayed matches up to `limit`, up to 500), then send
+  one `batch` of `press_control` steps (fill inputs, select `<select>` options
+  by visible label or value, edit `contenteditable` fields, or interact inside
+  same-origin `<iframe>`s, then click Submit or pass `enter: true`). Intermediate
+  non-submitting `press_control(text=...)` fills in a `batch` run on the fast
+  path without waiting for full settle between fields. Do not click-and-type
   field by field.
 - **Search long pages & tables in 1 call:** Use `read_screen(find=...,
   context=...)` to jump straight to matching rows past the 16 KB default
@@ -87,8 +90,9 @@ accessibility controls over pixel guessing, and replaying saved workflows.
   `ctrl+Tab` to switch tabs and `ctrl+w` to close the current tab.
 - **Skip redundant screenshots:** Pass `screenshot: false` on `open_url` if you
   immediately call `controls` or `read_screen`, and on `batch` when chaining
-  another `batch` before inspecting. Never call `screenshot` right after an
-  action that accepts `screenshot: true`.
+  another `batch` before inspecting. Pass `screenshot: true` on `launch_app`
+  when you need to see the opened app immediately. Never call `screenshot`
+  right after an action that accepts `screenshot: true`.
 - **Fast drawing & multi-stroke art:** Use `drag` with `points` (`2..200`
   waypoints) for smooth continuous curves/polygons without lifting the button.
   Put multiple consecutive `drag`/`move` strokes in one `batch`: intermediate

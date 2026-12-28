@@ -660,7 +660,8 @@ impl Drop for Record<'_> {
     }
 }
 
-/// Routes [`Screen::act`] to [`Screen::act_fast`] for intermediate `batch` steps.
+/// Routes [`Screen::act`] to [`Screen::act_fast`] and [`Screen::press_control`]
+/// to [`Screen::press_control_fast`] for intermediate `batch` steps.
 struct FastScreen<'a>(&'a dyn Screen);
 
 impl Screen for FastScreen<'_> {
@@ -677,6 +678,15 @@ impl Screen for FastScreen<'_> {
         app: ports::AppCommand,
     ) -> BoxFuture<'_, Result<ports::Launched, ports::ScreenError>> {
         self.0.launch(app)
+    }
+
+    fn press_control(
+        &self,
+        target: ports::ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<ports::PressedControl, ports::ScreenError>> {
+        self.0.press_control_fast(target, text, enter)
     }
 }
 

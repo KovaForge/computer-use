@@ -266,6 +266,20 @@ impl Screen for Pass {
         })
     }
 
+    fn controls_limited(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.controls_limited(find, role, limit).await
+        })
+    }
+
     fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
         Box::pin(async move {
             if self.is_stopped() {
@@ -301,6 +315,26 @@ impl Screen for Pass {
             let pressed = self
                 .screen
                 .press_control_gated(target, text, enter, self)
+                .await;
+            self.abort().await;
+            pressed
+        })
+    }
+
+    fn press_control_fast(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let pressed = self
+                .screen
+                .press_control_fast_gated(target, text, enter, self)
                 .await;
             self.abort().await;
             pressed

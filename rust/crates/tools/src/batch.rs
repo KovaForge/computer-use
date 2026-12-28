@@ -96,6 +96,11 @@ impl Tool for Batch {
                 let fast = match iter.peek().map(|(_, next)| next.action) {
                     Some(next) if matches!(step.action, "drag" | "move") => next != "press_control",
                     Some("key") if step.action == "key" && !may_navigate_key(&step.args) => true,
+                    Some(_)
+                        if step.action == "press_control" && is_fast_press_control(&step.args) =>
+                    {
+                        true
+                    }
                     _ => false,
                 };
                 let output = match if fast {
@@ -164,6 +169,14 @@ fn logged_step(step: &Value) -> Value {
         logged.extend(tool.logged(&step.args));
     }
     Value::Object(logged)
+}
+
+/// Whether a `press_control` step is a non-submitting text fill (`text` is a
+/// string and `enter` is not `true`), so an intermediate step in a `batch` can
+/// skip post-step settle and navigation watches.
+fn is_fast_press_control(args: &Map<String, Value>) -> bool {
+    args.get("text").is_some_and(Value::is_string)
+        && args.get("enter").and_then(Value::as_bool) != Some(true)
 }
 
 /// Whether a `key` step may submit a form, switch focus, or trigger navigation

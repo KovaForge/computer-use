@@ -119,13 +119,11 @@ fn the_schemas_have_a_boolean_screenshot_defaulting_to_false_but_open_url_and_ba
             "{name}: `screenshot` is optional: {schema}"
         );
     }
-    for name in ["screenshot", "launch_app"] {
-        let schema = &tool_named(&tools, name)["inputSchema"];
-        assert!(
-            schema["properties"].get("screenshot").is_none(),
-            "{name} doesn't take `screenshot`: {schema}"
-        );
-    }
+    let schema = &tool_named(&tools, "screenshot")["inputSchema"];
+    assert!(
+        schema["properties"].get("screenshot").is_none(),
+        "screenshot doesn't take `screenshot`: {schema}"
+    );
     let batch = &tool_named(&tools, "batch")["inputSchema"];
     assert_eq!(batch["properties"]["screenshot"]["type"], "boolean");
     let mut actions: Vec<&str> =
