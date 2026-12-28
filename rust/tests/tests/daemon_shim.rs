@@ -45,6 +45,8 @@ fn handshake_then_the_tool_list() {
             "read_clipboard",
             "tabs",
             "tab",
+            "windows",
+            "focus_window",
             "batch"
         ]
     );

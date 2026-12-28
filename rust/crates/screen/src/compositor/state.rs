@@ -67,6 +67,8 @@ pub struct State {
     /// counts as new. Only `shown` is on the screen.
     pub windows: Vec<Window>,
     pub shown: Option<Window>,
+    /// Next monotonic id assigned to newly mapped app windows (starts at 1).
+    pub next_window_id: u64,
     /// New windows that haven't made their first commit: not on the screen
     /// until they are vetted (`vaults.rs`).
     pub pending: Vec<ToplevelSurface>,
@@ -174,6 +176,7 @@ impl State {
             output,
             windows: Vec::new(),
             shown: None,
+            next_window_id: 1,
             pending: Vec::new(),
             refused: 0,
             popups: PopupManager::default(),

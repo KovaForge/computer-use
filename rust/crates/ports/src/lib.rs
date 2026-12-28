@@ -479,6 +479,22 @@ pub struct DownloadInfo {
     pub url: Option<String>,
 }
 
+/// One open top-level window on the agent's screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Stable monotonic window id assigned by the compositor (starts at 1).
+    pub id: u64,
+    /// The Wayland `xdg_toplevel` `app_id`, if the app set one.
+    pub app_id: String,
+    /// The program name used for app-limit checks (e.g. `"browser"` or `"foot"`),
+    /// matching [`Screen::front_app`].
+    pub app: Option<String>,
+    /// The Wayland `xdg_toplevel` title, if the app set one.
+    pub title: String,
+    /// Whether this window is currently in front on the screen.
+    pub front: bool,
+}
+
 /// A square 8-bit RGBA crop read directly from a screen's framebuffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CropPatch {
@@ -601,6 +617,20 @@ pub trait Screen: Send + Sync {
     /// whose process is gone.
     fn front_app(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
+    }
+    /// Lists open top-level windows on this screen, oldest first (with the
+    /// front window marked `front: true`).
+    fn windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, ScreenError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Brings the open window with `id` to the front and gives it focus.
+    fn focus_window(&self, id: u64) -> BoxFuture<'_, Result<(), ScreenError>> {
+        let _ = id;
+        Box::pin(async {
+            Err(ScreenError(
+                "this screen does not support switching windows".to_owned(),
+            ))
+        })
     }
     /// Lists interactive accessibility controls of the front window on this
     /// screen; `Ok(None)` when the front app exposes no accessibility tree.
@@ -884,6 +914,16 @@ pub trait ScreenProcess: Screen {
     ) -> BoxFuture<'a, Result<WaitOutcome, ScreenError>> {
         let _ = gate;
         self.wait_for(condition)
+    }
+    /// `Screen::focus_window`, stopping promptly if `gate` says the call was
+    /// stopped while waiting for the newly focused app to process focus.
+    fn focus_window_gated<'a>(
+        &'a self,
+        id: u64,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<(), ScreenError>> {
+        let _ = gate;
+        self.focus_window(id)
     }
     /// `Effect::Teardown`: kills the screen and everything it started, waits
     /// until they are gone, and removes the files they leave. Needs nothing

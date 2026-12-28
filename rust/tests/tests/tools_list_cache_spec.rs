@@ -228,6 +228,8 @@ fn the_tools_keep_their_names_and_order() {
             "read_clipboard",
             "tabs",
             "tab",
+            "windows",
+            "focus_window",
             "batch"
         ]
     );

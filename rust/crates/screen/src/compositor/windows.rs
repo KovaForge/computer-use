@@ -14,6 +14,14 @@ use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
 
 use crate::state::{HEIGHT, State, WIDTH};
 
+/// Stable monotonic id stored in each `Window`'s `user_data()`.
+#[derive(Clone, Copy)]
+struct WindowId(u64);
+
+fn window_id(window: &Window) -> u64 {
+    window.user_data().get::<WindowId>().map_or(0, |id| id.0)
+}
+
 impl State {
     pub fn add_window(&mut self, toplevel: ToplevelSurface) {
         let has_parent = toplevel.parent().is_some();
@@ -33,7 +41,10 @@ impl State {
                 }
             }
         });
+        let id = self.next_window_id;
+        self.next_window_id += 1;
         let window = Window::new_wayland_window(toplevel);
+        let _ = window.user_data().insert_if_missing(|| WindowId(id));
         self.windows.push(window.clone());
         self.show(window);
     }
@@ -128,13 +139,13 @@ impl State {
         is_libreoffice && is_libreoffice_splash_title(&title_lc)
     }
 
-    /// Every window's app id and title, oldest first, as JSON.
+    /// Every window's id, app id, title, front flag and pid, oldest first, as JSON.
     pub fn window_list(&self) -> Vec<u8> {
         let list: Vec<_> = self
             .windows
             .iter()
-            .filter_map(Window::toplevel)
-            .map(|toplevel| {
+            .filter_map(|window| {
+                let toplevel = window.toplevel()?;
                 let (app_id, title) = with_states(toplevel.wl_surface(), |states| {
                     states
                         .data_map
@@ -143,18 +154,41 @@ impl State {
                         .map(|data| (data.app_id.clone(), data.title.clone()))
                         .unwrap_or_default()
                 });
-                json!({"app_id": app_id.unwrap_or_default(), "title": title.unwrap_or_default()})
+                Some(json!({
+                    "id": window_id(window),
+                    "app_id": app_id.unwrap_or_default(),
+                    "title": title.unwrap_or_default(),
+                    "front": self.shown.as_ref() == Some(window),
+                    "pid": self.toplevel_pid(toplevel),
+                }))
             })
             .collect();
         serde_json::to_vec(&list).unwrap_or_default()
     }
 
-    /// The process id of the app whose window is on the screen.
-    pub fn front_pid(&self) -> Option<u32> {
-        let toplevel = self.shown.as_ref()?.toplevel()?;
+    /// Brings the open window with `id` to the front and gives it focus.
+    pub fn focus_window(&mut self, id: u64) -> Result<(), String> {
+        let Some(pos) = self.windows.iter().position(|w| window_id(w) == id) else {
+            return Err(format!("no open window with id {id}"));
+        };
+        let window = self.windows.remove(pos);
+        self.windows.push(window.clone());
+        self.show(window);
+        self.space.refresh();
+        self.sync_text_input_focus();
+        Ok(())
+    }
+
+    fn toplevel_pid(&self, toplevel: &ToplevelSurface) -> Option<u32> {
         let client = toplevel.wl_surface().client()?;
         let credentials = client.get_credentials(&self.display).ok()?;
         u32::try_from(credentials.pid).ok()
+    }
+
+    /// The process id of the app whose window is on the screen.
+    pub fn front_pid(&self) -> Option<u32> {
+        let toplevel = self.shown.as_ref()?.toplevel()?;
+        self.toplevel_pid(toplevel)
     }
 
     /// The window whose main surface is `surface`.

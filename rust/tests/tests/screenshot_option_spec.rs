@@ -137,11 +137,13 @@ fn the_schemas_have_a_boolean_screenshot_defaulting_to_false_but_open_url_and_ba
         [
             "click",
             "drag",
+            "focus_window",
             "key",
             "move",
             "press_control",
             "scroll",
-            "type"
+            "type",
+            "wait_for"
         ],
         "a batch's steps are the input tools: {batch}"
     );

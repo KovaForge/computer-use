@@ -72,6 +72,8 @@ fn skill_print_outputs_embedded_skill_md_with_all_tools() {
         "read_clipboard",
         "tabs",
         "tab",
+        "windows",
+        "focus_window",
         "batch",
     ] {
         assert!(

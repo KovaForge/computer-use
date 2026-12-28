@@ -15,7 +15,7 @@ use ports::{
     Action, AppCommand, BoxFuture, BrowserTab, Control, ControlTarget, CropPatch, DownloadInfo,
     InputGate, Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError,
     ScreenProcess, Screens, TabSelector, UserInput, ViewNotice, WaitCondition, WaitOutcome,
-    WebPage,
+    WebPage, WindowInfo,
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -271,6 +271,14 @@ impl Pipe {
                 Ok(Ok(Answer::Json(bytes)))
             }
             (Request::Status, Some(Reply::Status(status))) => Ok(Ok(Answer::Status(status))),
+            (Request::Windows, Some(Reply::Json(len))) if len <= MAX_REPLY => {
+                let mut bytes = vec![0; len];
+                self.stdout
+                    .read_exact(&mut bytes)
+                    .await
+                    .map_err(|e| ScreenError(format!("can't read from the screen: {e}")))?;
+                Ok(Ok(Answer::Json(bytes)))
+            }
             (
                 Request::Act(_)
                 | Request::Press(_)
@@ -278,6 +286,7 @@ impl Pipe {
                 | Request::Release(_)
                 | Request::KeyDown(_)
                 | Request::KeyUp(_)
+                | Request::FocusWindow(_)
                 | Request::View(_)
                 | Request::CloseView
                 | Request::SetClipboard(_),
@@ -374,6 +383,75 @@ impl ScreenChild {
             Answer::Done(_) => Ok(()),
             _ => Err(mismatch()),
         }
+    }
+
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>, ScreenError> {
+        let bytes = match self
+            .ask_on(&mut *self.pipe.lock().await, &Request::Windows)
+            .await?
+        {
+            Answer::Json(bytes) => bytes,
+            _ => return Err(mismatch()),
+        };
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| ScreenError(format!("the screen returned bad window json: {e}")))?;
+        let Some(entries) = value.as_array() else {
+            return Err(ScreenError(
+                "the screen's window list isn't a JSON array".to_owned(),
+            ));
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(id) = entry.get("id").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let app_id = entry
+                .get("app_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let title = entry
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let front = entry
+                .get("front")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let pid = entry
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok());
+            let app = pid.and_then(|pid| self.apps.of(pid));
+            out.push(WindowInfo {
+                id,
+                app_id,
+                app,
+                title,
+                front,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn focus_window_with_gate(
+        &self,
+        id: u64,
+        gate: &dyn InputGate,
+    ) -> Result<(), ScreenError> {
+        {
+            let mut pipe = self.pipe.lock().await;
+            match self.ask_on(&mut pipe, &Request::FocusWindow(id)).await? {
+                Answer::Done(_) => {}
+                _ => return Err(mismatch()),
+            }
+            self.wait_read(&mut pipe, gate).await?;
+        }
+        if let Ok(mut cache) = self.a11y.lock() {
+            *cache = A11yCache::default();
+        }
+        Ok(())
     }
 
     async fn crop_patch(&self, x: u32, y: u32, side: u32) -> Result<CropPatch, ScreenError> {
@@ -704,6 +782,14 @@ impl Screen for ScreenChild {
         Box::pin(async move { self.apps.of(self.status().await.ok()?.front?) })
     }
 
+    fn windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, ScreenError>> {
+        Box::pin(self.list_windows())
+    }
+
+    fn focus_window(&self, id: u64) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(self.focus_window_with_gate(id, &Open))
+    }
+
     fn controls(
         &self,
         find: Option<String>,
@@ -932,6 +1018,14 @@ impl ScreenProcess for ScreenChild {
         gate: &'a dyn InputGate,
     ) -> BoxFuture<'a, Result<WaitOutcome, ScreenError>> {
         Box::pin(self.until_teardown(self.wait_for_condition(condition, gate)))
+    }
+
+    fn focus_window_gated<'a>(
+        &'a self,
+        id: u64,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<(), ScreenError>> {
+        Box::pin(self.focus_window_with_gate(id, gate))
     }
 
     fn user_input(&self) -> BoxFuture<'_, Option<UserInput>> {

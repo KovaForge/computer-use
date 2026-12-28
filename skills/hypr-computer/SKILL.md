@@ -39,7 +39,7 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 6. **Canvas, drawing, visual layout, or custom widgets?** Use `screenshot` +
    `batch` with `click`, `drag` (`points` for curves), and `key`.
 
-## Tool Cheat-Sheet (All 23 Tools)
+## Tool Cheat-Sheet (All 25 Tools)
 
 `shot` column = whether `screenshot` defaults to `true`, `false`, `always`, or
 `n/a` (not accepted).
@@ -59,13 +59,15 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 | `wait_for` | `text`, `text_gone`, `control`, `control_gone`, `url_contains` (case-insensitive substrings), `screen_change` (bool, `false`), `timeout_ms` (`500..30000`, `5000`), `screenshot` — wait until condition(s) hold (read-only; skips passwords) | `false` |
 | `request_takeover` | `reason`* (`1..200` chars, single line), `timeout_s` (`30..600`, default `300`), `screenshot` — notify the user to take over for login/2FA/CAPTCHA and wait for handback | `true` |
 | `read_clipboard` | `max_chars` (`1..64000`, default `16000`) — read plain UTF-8 text from your isolated screen clipboard, never the user's desktop clipboard (read-only) | n/a |
+| `windows` | `{}` — list open windows `[id] app_id "title" (front)` (read-only) | n/a |
+| `focus_window` | `id` (int `>=1` from `windows`), `app` (app name or `app_id`, exact preferred then substring), `title` (case-insensitive substring), `screenshot` | `false` |
 | `click` | `x`*, `y`* (non-negative ints), `button` (`left`\|`right`\|`middle`, `left`), `count` (`1..3`, `1`), `screenshot` | `false` |
 | `move` | `x`*, `y`* (non-negative ints), `screenshot` | `false` |
 | `type` | `text`* (non-empty string; `\n` Enter, `\t` Tab; no other control chars unless `paste: true`), `paste` (bool, `false` — paste up to 64 KB via isolated screen clipboard using `ctrl+shift+v` in terminals or `ctrl+v` elsewhere), `screenshot` | `false` |
 | `key` | `keys`* (e.g. `Return`, `Escape`, `Tab`, `BackSpace`, `Delete`, `Up`, `Page_Down`, `F5`, `ctrl+l`, `ctrl+shift+t`, `alt+Left`, `super+Return`), `repeat` (`1..50`, `1`), `screenshot` | `false` |
 | `scroll` | `x`*, `y`*, `direction` (`down`\|`up`\|`left`\|`right`, `down`), `amount` (`1..50`, `3`), `screenshot` | `false` |
 | `drag` | `x1`, `y1`, `x2`, `y2` **or** `points` (`2..200` items of `{"x":x,"y":y}` or `[x,y]`, never both), `screenshot` | `false` |
-| `batch` | `steps`* (`1..50` objects, each `action` in `click`\|`move`\|`type`\|`key`\|`scroll`\|`drag`\|`press_control`\|`wait_for` + that tool's args; **no** per-step `screenshot`), `screenshot` | `true` |
+| `batch` | `steps`* (`1..50` objects, each `action` in `click`\|`move`\|`type`\|`key`\|`scroll`\|`drag`\|`press_control`\|`wait_for`\|`focus_window` + that tool's args; **no** per-step `screenshot`), `screenshot` | `true` |
 | `run_workflow` | `name`*, `inputs` (`{name: string}`; every workflow input required) — replays & ends with screenshot | always |
 | `save_workflow` | `name`* (`1..64` `[A-Za-z0-9][A-Za-z0-9._-]*`), `description`* (`1..200` chars, 1 line), `from_step` (int `>=1`, `1`), `fixed` (`string[]`), `secret` (`string[]`), `inputs` (`[{text, name, description?}]`) | n/a |
 | `forget_workflow` | `name`* — permanently deletes the workflow and its reference images | n/a |
@@ -104,6 +106,11 @@ accessibility controls over pixel guessing, and replaying saved workflows.
   exact copied text from terminals like `foot` or apps without an accessibility
   tree, copy it and call `read_clipboard` (strictly isolated from the user's
   desktop clipboard).
+- **Multi-window switching without reloading:** Call `windows` to list all
+  open windows with their numeric `id`, app, title, and `(front)` marker, then
+  call `focus_window` by `id`, `app`, and/or `title` (or as a `batch` step) to
+  bring a background window to the front intact. App limits (`hypr-computer
+  allow`) are enforced on the target window's app.
 - **Multi-tab control:** Open another page without losing current page state via
   `open_url(url, new_tab: true)`. Call `tabs` to list all open tabs (including
   `target="_blank"` and private-window tabs) and `tab(id` or `match`,

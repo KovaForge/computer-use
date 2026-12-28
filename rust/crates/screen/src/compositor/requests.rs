@@ -123,6 +123,7 @@ pub fn answer(state: &mut State, request: Incoming, out: &mut impl Write) -> io:
             out.write_all(Reply::Json(json.len()).line().as_bytes())?;
             out.write_all(&json)?;
         }
+        Ok(Request::FocusWindow(id)) => give(state, out, |state| state.focus_window(id))?,
         Ok(Request::View(title)) => {
             // Not input: the app has nothing new to read.
             let reply = match state.open_view(&title) {

@@ -62,6 +62,8 @@ fn arguments(w: &World, tool: &str) -> Value {
         "run_workflow" | "forget_workflow" => json!({"name": REPLAYED}),
         "wait_for" => json!({"text_gone": "__nonexistent__", "timeout_ms": 500}),
         "request_takeover" => json!({"reason": "Need help signing in", "screenshot": false}),
+        "windows" => json!({}),
+        "focus_window" => json!({"id": 1}),
         _ => json!({}),
     }
 }

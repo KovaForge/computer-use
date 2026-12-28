@@ -10,7 +10,7 @@ use crate::registry::{CallError, Guard, Tool, ToolOutput, ToolSpec};
 pub struct Batch;
 
 /// The tools a step can be.
-const ACTIONS: [&str; 8] = [
+const ACTIONS: [&str; 9] = [
     "click",
     "move",
     "type",
@@ -19,6 +19,7 @@ const ACTIONS: [&str; 8] = [
     "drag",
     "press_control",
     "wait_for",
+    "focus_window",
 ];
 
 /// The most steps one batch takes.
@@ -64,12 +65,12 @@ impl Tool for Batch {
         ToolSpec::new(
             "batch",
             "Do several actions on your screen in one call, in order: click, move, \
-             type, key, scroll, drag, press_control or wait_for, each step with its \
-             tool's own arguments. Use it whenever you know the next steps without \
+             type, key, scroll, drag, press_control, wait_for or focus_window, each step \
+             with its tool's own arguments. Use it whenever you know the next steps without \
              looking in between: filling in a form, typing then pressing a key, \
-             waiting for an async UI update before the next step, or going through \
-             a menu. Stops at the first step that fails (or a wait_for that times \
-             out) and says which. Ends with a screenshot after the last step \
+             waiting for an async UI update before the next step, switching windows, \
+             or going through a menu. Stops at the first step that fails (or a wait_for \
+             that times out) and says which. Ends with a screenshot after the last step \
              (`screenshot: false` leaves it out).",
             schema,
         )
@@ -99,7 +100,7 @@ impl Tool for Batch {
                 let n = idx + 1;
                 let fast = match iter.peek().map(|(_, next)| next.action) {
                     Some(next) if matches!(step.action, "drag" | "move") => {
-                        !matches!(next, "press_control" | "wait_for")
+                        !matches!(next, "press_control" | "wait_for" | "focus_window")
                     }
                     Some("key") if step.action == "key" && !may_navigate_key(&step.args) => true,
                     Some(_)
@@ -266,6 +267,15 @@ async fn check(guard: &Guard<'_>, n: usize, step: &Step) -> Result<(), CallError
                 CallError::InvalidArguments(why) => invalid(format!("step {n} (wait_for): {why}")),
                 other => other,
             });
+    }
+    if step.action == "focus_window"
+        && step.args.get("id").is_none_or(Value::is_null)
+        && step.args.get("app").is_none_or(Value::is_null)
+        && step.args.get("title").is_none_or(Value::is_null)
+    {
+        return Err(invalid(format!(
+            "step {n} (focus_window): pass `id`, `app`, or `title` to pick a window"
+        )));
     }
     match tool.call(&Nothing, step.args.clone()).await {
         Err(CallError::InvalidArguments(why)) => {

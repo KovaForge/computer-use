@@ -20,6 +20,7 @@ mod click;
 mod controls;
 mod downloads;
 mod drag;
+mod focus_window;
 mod forget_workflow;
 mod key;
 mod launch_app;
@@ -38,6 +39,7 @@ mod tab;
 mod tabs;
 mod r#type;
 mod wait_for;
+mod windows;
 
 pub use mismatch::{differing, looks_same};
 pub use recording::{RecordedStep, Recording, Reference};

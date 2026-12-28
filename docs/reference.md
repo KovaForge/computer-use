@@ -145,11 +145,13 @@ These are the tools your agent gets. All work on its own screen. Coordinates are
 | `read_clipboard` | `max_chars` | Reads plain UTF-8 text from the agent's isolated screen clipboard (1 to 64000 characters, default 16000). Never reads the user's desktop clipboard |
 | `tabs` | none | Lists open browser tabs with 1-based id, `[active]` marker, title, redacted URL, and `(private)` when in a private window |
 | `tab` | `id`, `match`, `action`, `screenshot` | Switches to (`action: "switch"`, default) or closes (`action: "close"`) an open browser tab by 1-based `id` or case-insensitive title/URL substring `match` |
+| `windows` | none | Lists open windows on the screen with their stable numeric `id`, app name, title, and `(front)` marker |
+| `focus_window` | `id`, `app`, `title`, `screenshot` | Brings a matching open window to the front and gives it focus. Checks app limits against the target window's app |
 | `batch` | `steps`, `screenshot` | Runs 1 to 50 input steps in one call. See below |
 | `save_workflow` | `name`, `description`, `from_step`, `fixed`, `secret`, `inputs` | Saves the session's recorded steps as a named workflow that `run_workflow` can run again. See below |
 | `run_workflow` | `name`, `inputs` | Replays a saved workflow's steps, with its inputs filled in, and ends with a screenshot. See below |
 
-Read-only tools (`screenshot`, `controls`, `read_screen`, `release_screen`, `downloads`, `wait_for`, `read_clipboard`, and `tabs`) are marked `readOnlyHint: true` in `tools/list`. `click` returns once the app has drawn its response, so the next screenshot shows it.
+Read-only tools (`screenshot`, `controls`, `read_screen`, `release_screen`, `downloads`, `wait_for`, `read_clipboard`, `tabs`, and `windows`) are marked `readOnlyHint: true` in `tools/list`. `click` returns once the app has drawn its response, so the next screenshot shows it.
 
 **File uploads and browser downloads.**
 - Pass `files` (a non-empty list of absolute paths to existing regular files, mutually exclusive with `text`) to `press_control` targeting a browser `<input type="file">` control to attach files in one call without opening a GUI file chooser. The action log keeps only the file count and basenames, never full directory paths.
@@ -183,7 +185,9 @@ Apps are told to use Wayland: `XDG_SESSION_TYPE`, `GDK_BACKEND`, `QT_QPA_PLATFOR
 - Read-only (`readOnlyHint: true`), so it works under `allow --read-only` and app limits. `hypr-computer stop` cancels an in-progress wait immediately.
 - Can also be used as a step inside `batch` (without per-step `screenshot`) to chain input, waiting, and follow-up actions in one call.
 
-**`batch`.** Each step is an object whose `action` is `click`, `move`, `type`, `key`, `scroll`, `drag`, `press_control` or `wait_for`, with that tool's own arguments, for example `{"action": "type", "text": "Ada"}`, `{"action": "press_control", "id": 3, "text": "Ada"}` or `{"action": "wait_for", "text": "Saved"}`.
+**`windows` and `focus_window`.** `windows` lists every open top-level window on the screen as `[id] app_id "title"` with `(front)` on the active window. `focus_window` raises the window matching `id`, `app`, and/or `title` (combining `app` and `title` to disambiguate when multiple windows share an app) without closing or reloading apps. It enforces `hypr-computer allow` limits on the target window's app, works inside `batch`, and records semantic `app`/`title` for saved workflows.
+
+**`batch`.** Each step is an object whose `action` is `click`, `move`, `type`, `key`, `scroll`, `drag`, `press_control`, `wait_for` or `focus_window`, with that tool's own arguments, for example `{"action": "type", "text": "Ada"}`, `{"action": "press_control", "id": 3, "text": "Ada"}`, `{"action": "wait_for", "text": "Saved"}` or `{"action": "focus_window", "app": "foot"}`.
 - All steps are checked before any runs. A bad step is an error that names it.
 - Steps run in order and stop at the first that fails (including a `wait_for` step that times out). The result says which failed and how many steps weren't run.
 - Intermediate non-submitting `press_control` text fills (`text` given and `enter` not `true`) run on the fast path, skipping full post-step settle and navigation watches until the final or submitting step, while preserving all password, limit, stop and recording checks.

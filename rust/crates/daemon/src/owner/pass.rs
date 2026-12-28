@@ -17,7 +17,7 @@ use domain::stop::{Effect, Event};
 use ports::{
     Action, AppCommand, BoxFuture, BrowserTab, Control, ControlTarget, CropPatch, DownloadInfo,
     InputGate, Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError,
-    ScreenProcess, TabSelector, WaitCondition, WaitOutcome, WebPage,
+    ScreenProcess, TabSelector, WaitCondition, WaitOutcome, WebPage, WindowInfo,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -277,6 +277,27 @@ impl Screen for Pass {
             let gate = Arc::new(Stop(self.stop.clone()));
             self.unless_stopped(async move { screen.switch_tab_gated(selector, close, gate).await })
                 .await
+        })
+    }
+
+    fn windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.windows().await
+        })
+    }
+
+    fn focus_window(&self, id: u64) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let focused = self.screen.focus_window_gated(id, self).await;
+            self.abort().await;
+            focused
         })
     }
 

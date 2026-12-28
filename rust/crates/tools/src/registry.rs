@@ -16,9 +16,9 @@ use crate::args;
 use crate::recording::{self, Recording};
 use crate::settle::Settle;
 use crate::{
-    batch, click, controls, downloads, drag, forget_workflow, key, launch_app, r#move, open_url,
-    press_control, read_clipboard, read_screen, release_screen, request_takeover, run_workflow,
-    save_workflow, screenshot, scroll, tab, tabs, r#type, wait_for,
+    batch, click, controls, downloads, drag, focus_window, forget_workflow, key, launch_app,
+    r#move, open_url, press_control, read_clipboard, read_screen, release_screen, request_takeover,
+    run_workflow, save_workflow, screenshot, scroll, tab, tabs, r#type, wait_for, windows,
 };
 
 /// Every tool, one line each: `&screenshot::Screenshot,`. A tool's file is
@@ -46,6 +46,8 @@ const TOOLS: &[&dyn Tool] = &[
     &read_clipboard::ReadClipboard,
     &tabs::Tabs,
     &tab::Tab,
+    &windows::Windows,
+    &focus_window::FocusWindow,
     &batch::Batch,
 ];
 
@@ -755,7 +757,8 @@ async fn run(
     let step = match session.recording() {
         Some(recording) if recording::records(name) => {
             let reference = recording::reference(name, &args, screen.as_ref()).await;
-            Some((recording, args.clone(), reference))
+            let recorded_args = recording::recorded_args(name, &args, screen.as_ref()).await;
+            Some((recording, recorded_args, reference))
         }
         _ => None,
     };

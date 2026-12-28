@@ -19,7 +19,7 @@ pub(crate) const MAX_STEPS: usize = 1000;
 const SIDE: u32 = 64;
 
 /// The tools whose calls that worked are recorded.
-const RECORDED: [&str; 9] = [
+const RECORDED: [&str; 10] = [
     "launch_app",
     "click",
     "move",
@@ -29,6 +29,7 @@ const RECORDED: [&str; 9] = [
     "drag",
     "open_url",
     "press_control",
+    "focus_window",
 ];
 
 /// One session's recorded steps, oldest first, in memory only.
@@ -163,6 +164,41 @@ pub(crate) fn canonicalize_press_control(
     rewritten.remove("id");
     rewritten.insert("name".to_owned(), Value::String(name.to_owned()));
     Some(rewritten)
+}
+
+/// The arguments recorded for `tool`. For `focus_window` called by volatile
+/// window `id`, resolves the target window's semantic `app` and `title` so
+/// replayed workflows do not depend on per-session window ids.
+pub(crate) async fn recorded_args(
+    tool: &str,
+    args: &Map<String, Value>,
+    screen: &dyn Screen,
+) -> Map<String, Value> {
+    if tool == "focus_window"
+        && let Some(id) = args.get("id").and_then(Value::as_u64)
+        && let Ok(windows) = screen.windows().await
+        && let Some(win) = windows.iter().find(|w| w.id == id)
+    {
+        let mut semantic = Map::new();
+        let app = win
+            .app
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!win.app_id.is_empty()).then_some(win.app_id.as_str()));
+        if let Some(app) = app {
+            semantic.insert("app".to_owned(), Value::from(app));
+        }
+        if !win.title.is_empty() {
+            semantic.insert("title".to_owned(), Value::from(win.title.as_str()));
+        }
+        if !semantic.is_empty() {
+            if let Some(shot) = args.get("screenshot") {
+                semantic.insert("screenshot".to_owned(), shot.clone());
+            }
+            return semantic;
+        }
+    }
+    args.clone()
 }
 
 /// The reference image for a call of `tool` with `args`, cut from a
