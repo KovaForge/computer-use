@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use domain::limits::{
@@ -495,6 +495,9 @@ pub(crate) struct Guard<'a> {
     session: &'a dyn Admit,
     /// One of its calls was refused or ended by the user's stop.
     stopped: AtomicBool,
+    /// Optional rewritten arguments for workflow recording (e.g. `press_control`
+    /// canonicalizing a volatile `id` into an unambiguous `name`).
+    recorded_args: Mutex<Option<Map<String, Value>>>,
 }
 
 impl<'a> Guard<'a> {
@@ -548,6 +551,22 @@ impl<'a> Guard<'a> {
     /// Whether a call made through this guard was stopped by the user.
     pub(crate) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Replaces the arguments recorded for this call if it succeeds.
+    pub(crate) fn set_recorded_args(&self, args: Map<String, Value>) {
+        let mut slot = self
+            .recorded_args
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(args);
+    }
+
+    fn take_recorded_args(&self) -> Option<Map<String, Value>> {
+        self.recorded_args
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Appends a guarded `screenshot` call's content to `output`.
@@ -706,6 +725,7 @@ async fn run(
         registry,
         session,
         stopped: AtomicBool::new(false),
+        recorded_args: Mutex::new(None),
     };
     let fast_screen = FastScreen(screen.as_ref());
     let target_screen: &dyn Screen = if settle {
@@ -727,6 +747,7 @@ async fn run(
         // A recorded step's answer ends its own text with its number, the
         // one `save_workflow`'s `from_step` takes.
         if let Some((recording, args, reference)) = step.filter(|_| result == Outcome::Ok) {
+            let args = guard.take_recorded_args().unwrap_or(args);
             let number = recording.add(name, args, reference);
             numbered(&mut output, number);
         }

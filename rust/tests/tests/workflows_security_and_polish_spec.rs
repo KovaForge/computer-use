@@ -378,6 +378,7 @@ impl Screen for ControlScreen {
         Box::pin(async move {
             Ok(PressedControl {
                 summary: format!("Activated {target:?}."),
+                canonical_name: None,
             })
         })
     }

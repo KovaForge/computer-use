@@ -94,7 +94,10 @@ accessibility controls over pixel guessing, and replaying saved workflows.
   `Page_Up` scroll pages, `ctrl+c` / `ctrl+v` copy/paste.
 - **Record reusable workflows:** Every recorded action reply — including
   `press_control` and `launch_app` — ends with `(step N)` and replays with
-  parameter/secret substitution. After a repeatable task, call `save_workflow`:
+  parameter/secret substitution. `press_control` steps called by `id` are
+  automatically saved by their unambiguous accessible `name` so replaying works
+  in fresh sessions without calling `controls` first. After a repeatable task,
+  call `save_workflow`:
   - Set `from_step` to skip earlier unrelated steps.
   - List constant typed strings/URLs in `fixed`.
   - List credentials/tokens in `secret` (never stored on disk; required on each

@@ -196,6 +196,10 @@ pub enum ControlTarget {
 pub struct PressedControl {
     /// Short human-readable description for the agent.
     pub summary: String,
+    /// Unambiguous accessible name of the activated control, when
+    /// `press_control(name=...)` would uniquely resolve to it. Used by
+    /// workflow recording to replace volatile `id`s with a durable name.
+    pub canonical_name: Option<String>,
 }
 
 /// A square 8-bit RGBA crop read directly from a screen's framebuffer.
@@ -219,6 +223,13 @@ pub trait Screen: Send + Sync {
     /// intermediate steps of a `batch` before the final settle.
     fn act_fast(&self, action: Action) -> BoxFuture<'_, Result<(), ScreenError>> {
         self.act(action)
+    }
+    /// Whether this screen's action methods (`act`, `press_control`,
+    /// `open_page`, `launch`) already wait for the app and compositor to
+    /// settle before returning. When `true`, `run_workflow` skips its
+    /// redundant post-step PNG polling loop.
+    fn settles_actions(&self) -> bool {
+        false
     }
     /// Reads a `side`×`side` 8-bit RGBA patch centred on `(x, y)` (clamped
     /// inside the screen), returning `((left, top), rgba)`; `Ok(None)` falls

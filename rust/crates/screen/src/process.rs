@@ -586,6 +586,10 @@ impl Screen for ScreenChild {
         Box::pin(self.act_fast(action, &Open))
     }
 
+    fn settles_actions(&self) -> bool {
+        true
+    }
+
     fn reference_crop(
         &self,
         x: u32,

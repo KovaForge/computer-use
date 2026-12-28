@@ -4,7 +4,8 @@ use ports::{BoxFuture, ControlTarget, Screen};
 use serde_json::{Map, Value, json};
 
 use crate::args::{self, invalid};
-use crate::registry::{CallError, Tool, ToolOutput, ToolSpec};
+use crate::recording;
+use crate::registry::{CallError, Guard, Tool, ToolOutput, ToolSpec};
 
 pub struct PressControl;
 
@@ -60,50 +61,29 @@ impl Tool for PressControl {
         args: Map<String, Value>,
     ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
         Box::pin(async move {
-            let id = match args.get("id") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    v.as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .filter(|n| *n >= 1)
-                        .ok_or_else(|| {
-                            invalid(format!("`id` must be a whole number >= 1, not {v}"))
-                        })?,
-                ),
-            };
-            let name = match args.get("name") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-                Some(other) => {
-                    return Err(invalid(format!(
-                        "`name` must be a non-empty string, not {other}"
-                    )));
-                }
-            };
-            let target = match (id, name) {
-                (Some(id), _) => ControlTarget::Id(id),
-                (None, Some(name)) => ControlTarget::Name(name),
-                (None, None) => {
-                    return Ok(ToolOutput::error(
-                        "Pass `id` (from `controls`) or `name` to pick a control.",
-                    ));
-                }
-            };
-            let text = match args.get("text") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => {
-                    args::check_typable(s)?;
-                    Some(s.clone())
-                }
-                Some(other) => {
-                    return Err(invalid(format!("`text` must be a string, not {other}")));
-                }
-            };
-            let enter = args::flag(&args, "enter")?;
-            Ok(match screen.press_control(target, text, enter).await {
-                Ok(done) => ToolOutput::text(done.summary),
-                Err(e) => ToolOutput::error(format!("Couldn't press control: {e}")),
-            })
+            let (output, _) = execute(screen, args).await?;
+            Ok(output)
+        })
+    }
+
+    fn call_guarded<'a>(
+        &'a self,
+        screen: &'a dyn Screen,
+        guard: &'a Guard<'a>,
+        mut args: Map<String, Value>,
+    ) -> BoxFuture<'a, Result<ToolOutput, CallError>> {
+        Box::pin(async move {
+            args::flag(&args, "screenshot")?;
+            let original = args.clone();
+            args.remove("screenshot");
+            let (output, canonical_name) = execute(screen, args).await?;
+            if !output.is_error
+                && let Some(name) = canonical_name
+                && let Some(rewritten) = recording::canonicalize_press_control(&original, &name)
+            {
+                guard.set_recorded_args(rewritten);
+            }
+            Ok(output)
         })
     }
 
@@ -121,4 +101,56 @@ impl Tool for PressControl {
             })
             .collect()
     }
+}
+
+async fn execute(
+    screen: &dyn Screen,
+    args: Map<String, Value>,
+) -> Result<(ToolOutput, Option<String>), CallError> {
+    let id = match args.get("id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| invalid(format!("`id` must be a whole number >= 1, not {v}")))?,
+        ),
+    };
+    let name = match args.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(other) => {
+            return Err(invalid(format!(
+                "`name` must be a non-empty string, not {other}"
+            )));
+        }
+    };
+    let target = match (id, name) {
+        (Some(id), _) => ControlTarget::Id(id),
+        (None, Some(name)) => ControlTarget::Name(name),
+        (None, None) => {
+            return Ok((
+                ToolOutput::error("Pass `id` (from `controls`) or `name` to pick a control."),
+                None,
+            ));
+        }
+    };
+    let text = match args.get("text") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            args::check_typable(s)?;
+            Some(s.clone())
+        }
+        Some(other) => {
+            return Err(invalid(format!("`text` must be a string, not {other}")));
+        }
+    };
+    let enter = args::flag(&args, "enter")?;
+    Ok(match screen.press_control(target, text, enter).await {
+        Ok(done) => (ToolOutput::text(done.summary), done.canonical_name),
+        Err(e) => (
+            ToolOutput::error(format!("Couldn't press control: {e}")),
+            None,
+        ),
+    })
 }

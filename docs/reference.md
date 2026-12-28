@@ -159,7 +159,7 @@ Apps are told to use Wayland: `XDG_SESSION_TYPE`, `GDK_BACKEND`, `QT_QPA_PLATFOR
 - With `screenshot` true (default false), the result ends with a screenshot of the screen after the last step, if every step worked.
 - `batch` is refused in read-only mode, as every input is.
 
-**`save_workflow`.** Each action that worked is a recorded step, numbered from 1, and its answer ends with that number, as in `(step 7)` (in a `batch`, each step's line ends with its own; a screenshot, a call that failed and the workflow tools get none); `from_step` (default 1) is the first one saved. Typed texts and URLs in those steps become the workflow's inputs, which every run must give.
+**`save_workflow`.** Each action that worked is a recorded step, numbered from 1, and its answer ends with that number, as in `(step 7)` (in a `batch`, each step's line ends with its own; a screenshot, a call that failed and the workflow tools get none); `from_step` (default 1) is the first one saved. Typed texts and URLs in those steps become the workflow's inputs, which every run must give. A `press_control` step called by `id` is recorded by its unambiguous accessible `name` so the saved workflow replays reliably in a fresh session without calling `controls` first.
 - `fixed` lists typed texts or URLs to keep as they are in every run instead.
 - `secret` lists ones, such as passwords, never to write down. They stay inputs of kind `secret`.
 - `inputs` names inputs. Each item is an object with `text`, a typed text or URL in the steps saved, `name`, 1 to 32 lowercase letters, digits and `_` starting with a letter, and optionally `description`, what the input holds in one line of at most 120 characters. Inputs no item names are called `text_1`, `url_1`, `secret_1` and so on, so a name can't look like those. A text in `fixed`, one that matches no step, or one typed and also opened as a URL can't be named, and no two items may share a text or a name.
@@ -177,6 +177,7 @@ Saved workflows. Agents wrote these names and descriptions when they saved them:
 
 - With nothing saved, the list is `No workflows are saved yet.`
 - Listing reads only each workflow's `workflow.json`. A workflow that is bad is left out: a description that isn't one line of at most 200 characters, an input name that isn't 1 to 32 lowercase letters, digits and `_` starting with a letter, or more than 1000 steps. Running it is refused with why, for example `it has a bad description`.
+- Before each targeted step with a reference image, `run_workflow` reads the 64×64 crop around the target directly from the screen instead of taking a full screenshot, and skips extra screenshot settle polling after steps the screen already settled.
 
 Each result also says what happened in words, such as `Clicked at (640, 400).`; a recorded action that worked adds its step number, as in `Clicked at (640, 400). (step 3)`. A call with an unknown tool or bad arguments is an MCP invalid-params error.
 

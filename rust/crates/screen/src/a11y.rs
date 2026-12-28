@@ -349,7 +349,7 @@ impl ScreenChild {
         enter: bool,
         gate: &dyn InputGate,
     ) -> Result<PressedControl, ScreenError> {
-        let chosen = match target {
+        let (chosen, canonical_name) = match target {
             ControlTarget::Id(id) => {
                 // Sync active browser tab and fail fast if a JS dialog is open
                 // or renderer crashed (also clears stale cached IDs on tab change).
@@ -360,7 +360,12 @@ impl ScreenChild {
                     .ok()
                     .and_then(|c| {
                         (c.front_pid == current_front)
-                            .then(|| c.entries.iter().find(|e| e.control.id == id).cloned())
+                            .then(|| {
+                                let chosen =
+                                    c.entries.iter().find(|e| e.control.id == id).cloned()?;
+                                let canonical = canonical_control_name(&c.entries, &chosen);
+                                Some((chosen, canonical))
+                            })
                             .flatten()
                     })
                     .ok_or_else(|| {
@@ -380,12 +385,13 @@ impl ScreenChild {
                     return Err(ScreenError("the input was stopped".to_owned()));
                 }
                 let matched = match_by_name(&entries, &query)?;
+                let canonical = canonical_control_name(&entries, &matched);
                 if let Ok(mut cache) = self.a11y.lock() {
                     cache.front_pid = front_pid;
                     cache.tab_session = tab_session;
                     cache.entries = entries;
                 }
-                matched
+                (matched, canonical)
             }
         };
 
@@ -455,7 +461,10 @@ impl ScreenChild {
         };
         // Pressing/filling may mutate the DOM even without a full navigation.
         self.clear_ax_snapshot();
-        res
+        res.map(|summary| PressedControl {
+            summary,
+            canonical_name,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -468,7 +477,7 @@ impl ScreenChild {
         text: Option<String>,
         enter: bool,
         gate: &dyn InputGate,
-    ) -> Result<PressedControl, ScreenError> {
+    ) -> Result<String, ScreenError> {
         let Some((devtools, tab)) = self.front_browser_tab().await? else {
             return Err(ScreenError(
                 "the browser is no longer the front window; call `controls` again".to_owned(),
@@ -501,7 +510,7 @@ impl ScreenChild {
             if let Some(watch) = watch {
                 let _ = self.follow_navigation(watch, gate).await;
             }
-            return Ok(PressedControl { summary });
+            return Ok(summary);
         }
 
         // Handle `<option>` selection or filling a `<select>` without leaving a
@@ -527,7 +536,7 @@ impl ScreenChild {
                     if let Some(watch) = watch {
                         let _ = self.follow_navigation(watch, gate).await;
                     }
-                    return Ok(PressedControl { summary });
+                    return Ok(summary);
                 }
                 SelectAction::NotSelect => {}
             }
@@ -565,15 +574,13 @@ impl ScreenChild {
                 }
             }
             let suffix = if enter { " and pressed Return" } else { "" };
-            return Ok(PressedControl {
-                summary: format!(
-                    "Filled {} {:?} (#{}, {} chars){suffix}.",
-                    control.role,
-                    control.name,
-                    control.id,
-                    new_text.chars().count()
-                ),
-            });
+            return Ok(format!(
+                "Filled {} {:?} (#{}, {} chars){suffix}.",
+                control.role,
+                control.name,
+                control.id,
+                new_text.chars().count()
+            ));
         }
 
         match target {
@@ -588,12 +595,10 @@ impl ScreenChild {
                     gate,
                 )
                 .await?;
-                Ok(PressedControl {
-                    summary: format!(
-                        "Clicked {} {:?} (#{}) at ({}, {}).",
-                        control.role, control.name, control.id, at.x, at.y
-                    ),
-                })
+                Ok(format!(
+                    "Clicked {} {:?} (#{}) at ({}, {}).",
+                    control.role, control.name, control.id, at.x, at.y
+                ))
             }
             TargetStatus::Occluded | TargetStatus::NoBounds => {
                 require_gate(gate).await?;
@@ -614,12 +619,10 @@ impl ScreenChild {
                 if let Some(watch) = watch {
                     let _ = self.follow_navigation(watch, gate).await;
                 }
-                Ok(PressedControl {
-                    summary: format!(
-                        "Pressed {} {:?} (#{}) via browser.",
-                        control.role, control.name, control.id
-                    ),
-                })
+                Ok(format!(
+                    "Pressed {} {:?} (#{}) via browser.",
+                    control.role, control.name, control.id
+                ))
             }
         }
     }
@@ -635,7 +638,7 @@ impl ScreenChild {
         text: Option<String>,
         enter: bool,
         gate: &dyn InputGate,
-    ) -> Result<PressedControl, ScreenError> {
+    ) -> Result<String, ScreenError> {
         let conn = self.connect_a11y().await?;
 
         if let Some(new_text) = text {
@@ -677,15 +680,13 @@ impl ScreenChild {
                 "via click and typing"
             };
             let suffix = if enter { " and pressed Return" } else { "" };
-            return Ok(PressedControl {
-                summary: format!(
-                    "Filled {} {:?} (#{}, {} chars) {via}{suffix}.",
-                    control.role,
-                    control.name,
-                    control.id,
-                    new_text.chars().count()
-                ),
-            });
+            return Ok(format!(
+                "Filled {} {:?} (#{}, {} chars) {via}{suffix}.",
+                control.role,
+                control.name,
+                control.id,
+                new_text.chars().count()
+            ));
         }
 
         let before = self.status().await?.commits;
@@ -693,12 +694,10 @@ impl ScreenChild {
             require_gate(gate).await?;
             if do_action_zero(conn, bus, path).await {
                 let _ = self.settled_since(before, gate).await;
-                return Ok(PressedControl {
-                    summary: format!(
-                        "Pressed {} {:?} (#{}) via AT-SPI.",
-                        control.role, control.name, control.id
-                    ),
-                });
+                return Ok(format!(
+                    "Pressed {} {:?} (#{}) via AT-SPI.",
+                    control.role, control.name, control.id
+                ));
             }
         }
         let Some(at) = control.center else {
@@ -716,12 +715,10 @@ impl ScreenChild {
             gate,
         )
         .await?;
-        Ok(PressedControl {
-            summary: format!(
-                "Clicked {} {:?} (#{}) at ({}, {}).",
-                control.role, control.name, control.id, at.x, at.y
-            ),
-        })
+        Ok(format!(
+            "Clicked {} {:?} (#{}) at ({}, {}).",
+            control.role, control.name, control.id, at.x, at.y
+        ))
     }
 
     async fn front_browser_tab(&self) -> Result<Option<(Arc<DevTools>, Tab)>, ScreenError> {
@@ -2439,6 +2436,19 @@ fn format_lines(lines: Vec<String>) -> Option<String> {
         out.push_str(&line);
     }
     Some(out)
+}
+
+/// Returns `chosen`'s trimmed accessible name iff `press_control(name=...)`
+/// would uniquely resolve back to `chosen` in `entries`.
+fn canonical_control_name(entries: &[CachedControl], chosen: &CachedControl) -> Option<String> {
+    let name = chosen.control.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    match match_by_name(entries, name) {
+        Ok(matched) if matched.control.id == chosen.control.id => Some(name.to_owned()),
+        _ => None,
+    }
 }
 
 fn match_by_name(entries: &[CachedControl], query: &str) -> Result<CachedControl, ScreenError> {

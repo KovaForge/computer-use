@@ -182,6 +182,10 @@ impl Screen for Pass {
         })
     }
 
+    fn settles_actions(&self) -> bool {
+        self.screen.settles_actions()
+    }
+
     fn reference_crop(
         &self,
         x: u32,

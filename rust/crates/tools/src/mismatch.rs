@@ -131,6 +131,20 @@ pub(crate) fn check<'a>(
 }
 
 async fn look(screen: &dyn Screen, reference: &Reference) -> Result<Vec<u8>, String> {
+    let half = (SIDE / 2) as u32;
+    let cx = reference.left.saturating_add(half);
+    let cy = reference.top.saturating_add(half);
+    match screen.reference_crop(cx, cy, SIDE as u32).await {
+        Ok(Some(patch))
+            if patch.left == reference.left
+                && patch.top == reference.top
+                && patch.rgba.len() == BYTES =>
+        {
+            return Ok(patch.rgba);
+        }
+        Ok(Some(_) | None) => {}
+        Err(e) => return Err(e.to_string()),
+    }
     let shot = screen.screenshot().await.map_err(|e| e.to_string())?;
     crop_at(&shot, reference)
 }

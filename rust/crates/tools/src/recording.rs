@@ -147,6 +147,24 @@ pub(crate) fn records(tool: &str) -> bool {
     RECORDED.contains(&tool)
 }
 
+/// Rewrites a `press_control` call invoked by volatile `id` to use the
+/// control's unambiguous semantic `name` so replaying works in fresh sessions
+/// without calling `controls` first, preserving `text`, `enter`, and other
+/// arguments.
+pub(crate) fn canonicalize_press_control(
+    args: &Map<String, Value>,
+    canonical_name: &str,
+) -> Option<Map<String, Value>> {
+    let name = canonical_name.trim();
+    if name.is_empty() || args.get("id").is_none_or(Value::is_null) {
+        return None;
+    }
+    let mut rewritten = args.clone();
+    rewritten.remove("id");
+    rewritten.insert("name".to_owned(), Value::String(name.to_owned()));
+    Some(rewritten)
+}
+
 /// The reference image for a call of `tool` with `args`, cut from a
 /// screenshot of `screen` taken now; `None` for a tool without a target, or
 /// if the screenshot can't be taken or read.
