@@ -15,7 +15,9 @@ The session lifecycle is `SessionLifecycle`'s; here a session is only gone (`"Ab
 | `ResumedAtMostOnce` | A call that waited runs once |
 | `ClipboardOnlyDuringTakeOver` | The user's clipboard is shared with a screen only while the user has that screen |
 | `OneTakeOverAtATime` | One screen at a time is taken over |
-| `EndedSessionLeavesNothing` | A session that ended, during a take-over or not, leaves no take-over, no call and no shared clipboard behind |
+| `EndedSessionLeavesNothing` | A session that ended, during a take-over or not, leaves no take-over, no call, no takeover request and no shared clipboard behind |
+| `ActiveRequestHasUserControl` | An active `request_takeover` exists only while the user holds the screen; handing back always completes it |
+| `NoInputDuringRequest` | While a takeover request is pending or active, no regular tool call of the agent's is running or waiting on the screen |
 | `SessionsAreIndependent` | A step of one session never changes another |
 | `OnlyTheUserHandsBack` | A take-over ends only by Escape twice, `hypr-computer give`, or the session ending: never by anything the agent does |
 | `OnlyTheUserTakesOver` | Only the user's click or `hypr-computer take` takes a screen over |
@@ -32,6 +34,7 @@ The last holds under the assumptions in `Fairness`: a running call ends (the scr
 | `EscapeForgetsWaitingCall.cfg` | Two code paths hand back; only `hypr-computer give` wakes the waiting call. After Escape twice the agent's call waits for ever. | `WaitingOnlyWhileTakenOver` |
 | `ClipboardKeptOnHandBack.cfg` | The clipboards stay joined after the hand-back, so the agent's apps can read what the user copies next: a password, a 2FA code. | `ClipboardOnlyDuringTakeOver` |
 | `EndKeepsTakeOver.cfg` | The daemon forgets a session that ends during a take-over, but not that the user took it over. The gone session holds the take-over, and a click into another agent's view does nothing. | `EndedSessionLeavesNothing` |
+| `HandBackForgetsRequest.cfg` | Handing back wakes a waiting regular call but leaves an active `request_takeover` stuck in `"Active"`, so the agent waits forever after the user hands back. | `ActiveRequestHasUserControl` |
 
 TLC's counterexample for `TakeOverMidCall`: an agent connects, its call starts running (`ToolCall`), and the user clicks into the view (`TakeOver`): `control` becomes `"User"` while `call` is still `"Running"`.
 
@@ -47,7 +50,11 @@ The Rust state machine is `domain::takeover::TakeOvers<K>`, keyed by session id,
 | `TakeOver` | `Event::Click` (the user presses a button in the view while it is watch-only), `Event::Take` (`hypr-computer take <agent>`) | `Effect::TakenOver`, or none until the call in progress ends; `Effect::Given` (and `Effect::Resume`) for another screen taken over first |
 | `Granted` | no event of its own: it happens in the step of the `Click`, `Take` or `Finish` that leaves nothing in progress | `Effect::TakenOver`: the banner shows, the clipboards are joined |
 | `EscapeTwice` | the second of two `Event::Key(k, Key::Escape)` in a row while the user has the screen | `Effect::Given`, and `Effect::Resume` for a waiting call |
-| `Give` | `Event::Give` (`hypr-computer give`) | `Effect::Given`, and `Effect::Resume` for a waiting call |
+| `Give` | `Event::Give` (`hypr-computer give`) | `Effect::Given`, `Effect::RequestDone` for an active request, and `Effect::Resume` for a waiting call |
+| `RequestTakeOver` | `Event::RequestTakeOver` (`request_takeover` tool) | none (enters `Request::Pending` if `Agent`, or `Request::Active` if `User` already took over) |
+| `DeclineRequest` | `Event::CancelRequest` (user clicked Cancel on the takeover notification) | `Effect::RequestDeclined` |
+| `TimeoutRequest` | `Event::TimeoutRequest` (`timeout_s` elapsed while `Request::Pending`) | `Effect::RequestTimedOut` |
+| `StopRequest` | `Event::StopRequest` (`hypr-computer stop` while a takeover request is pending or active) | `Effect::RequestStopped` (user keeps the screen if already `Control::User`) |
 | none: the user's input | `Event::Click`, `Event::Pointer`, `Event::Key` while the user has the screen | `Effect::Forward`: give it to the screen |
 
 Events the spec doesn't allow in a state, and events for a session that is gone, change nothing and emit no effect. `rust/crates/domain/tests/takeover_spec.rs` property-tests `step` against every property above, `TakeOverTakesEffect` bounded: a session the user clicked into is theirs once its call reports `Finish`. It fails on each of the five bugs when it is put back into `step`.

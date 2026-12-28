@@ -12,6 +12,7 @@ use std::time::Duration;
 use domain::SessionId;
 use domain::notice::{Answer, Effect, Event, Notice};
 use domain::stop;
+use domain::takeover;
 use domain::view::title;
 use ports::{Heard, Notification};
 use tracing::{info, warn};
@@ -28,6 +29,13 @@ const DONE_MS: u32 = 4000;
 /// The agents of the sessions `Notices` still knows, as their notices name
 /// them: a session's name is still needed once it has gone.
 pub(super) type Labels = BTreeMap<SessionId, String>;
+
+/// Display details kept for an active or ending takeover-request notification.
+pub(super) struct TakeOverNoticeInfo {
+    label: String,
+    reason: String,
+    done_title: String,
+}
 
 impl State {
     /// Session `id`'s agent has said its name: its notice is asked for.
@@ -48,23 +56,65 @@ impl State {
         self.notice_step(Event::Disconnect(id));
     }
 
+    /// Starts the desktop notification for session `id`'s takeover request `req_id`.
+    pub(super) fn takeover_notice_connect(&mut self, id: SessionId, req_id: u64, reason: &str) {
+        let key = (id, req_id);
+        self.takeover_notice_info.insert(
+            key,
+            TakeOverNoticeInfo {
+                label: self.title(id),
+                reason: reason.to_owned(),
+                done_title: "Takeover ended".to_owned(),
+            },
+        );
+        self.takeover_notice_step(Event::Connect(key));
+    }
+
+    /// Ends the desktop notification for session `id`'s takeover request `req_id`,
+    /// replacing it with a short-lived notice if it is still shown on screen.
+    pub(super) fn takeover_notice_end(&mut self, id: SessionId, req_id: u64, done_title: &str) {
+        let key = (id, req_id);
+        if let Some(info) = self.takeover_notice_info.get_mut(&key) {
+            info.done_title = done_title.to_owned();
+        }
+        self.takeover_notice_step(Event::Disconnect(key));
+    }
+
+    /// The notification service didn't answer takeover notice `(id, req_id)` in time.
+    pub(super) fn takeover_notice_timeout(&mut self, id: SessionId, req_id: u64) {
+        self.takeover_notice_step(Event::Timeout((id, req_id)));
+    }
+
     /// What the notification service did.
     pub(super) fn heard(&mut self, heard: Heard) {
-        let event = match heard {
+        match heard {
             Heard::Shown(id, note) => {
                 info!("{id}: notice shown");
-                Event::Shown(id, note)
+                self.notice_step(Event::Shown(id, note));
             }
             Heard::Failed(id, why) => {
                 warn!("{id}: no notice: {why}");
-                Event::Failed(id)
+                self.notice_step(Event::Failed(id));
+            }
+            Heard::TakeOverShown(id, req_id, note) => {
+                info!("{id}: takeover notice shown");
+                self.takeover_notice_step(Event::Shown((id, req_id), note));
+            }
+            Heard::TakeOverFailed(id, req_id, why) => {
+                warn!("{id}: no takeover notice: {why}");
+                self.takeover_notice_step(Event::Failed((id, req_id)));
             }
             Heard::Action(note, key) => match key.as_str() {
-                "ok" => Event::Answer(note, Answer::Ok),
-                "stop" => Event::Answer(note, Answer::Stop),
-                _ => return,
+                "ok" => self.notice_step(Event::Answer(note, Answer::Ok)),
+                "stop" => self.notice_step(Event::Answer(note, Answer::Stop)),
+                "take_over" => self.takeover_notice_step(Event::Answer(note, Answer::TakeOver)),
+                "cancel" => self.takeover_notice_step(Event::Answer(note, Answer::Cancel)),
+                _ => {}
             },
-            Heard::Closed(note) => Event::Answer(note, Answer::Closed),
+            Heard::Closed(note) => {
+                self.notice_step(Event::Answer(note, Answer::Closed));
+                self.takeover_notice_step(Event::Answer(note, Answer::Closed));
+            }
             Heard::Gone => {
                 // Its notices went with it, and a new one reuses their ids:
                 // they must never be taken for its own.
@@ -80,10 +130,19 @@ impl State {
                 for note in shown {
                     self.notice_step(Event::Answer(note, Answer::Closed));
                 }
-                return;
+                let shown_takeovers: Vec<u32> = self
+                    .takeover_notice_info
+                    .keys()
+                    .filter_map(|&key| match self.takeover_notices.get(key) {
+                        Some(Notice::Shown(note)) => Some(note),
+                        _ => None,
+                    })
+                    .collect();
+                for note in shown_takeovers {
+                    self.takeover_notice_step(Event::Answer(note, Answer::Closed));
+                }
             }
-        };
-        self.notice_step(event);
+        }
     }
 
     /// The notification service didn't answer session `id`'s notice in time.
@@ -91,12 +150,16 @@ impl State {
         self.notice_step(Event::Timeout(id));
     }
 
-    /// Whether a notice waits for the service's answer although its session
-    /// has ended: it must be replaced when the answer comes.
+    /// Whether a notice waits for the service's answer although its session or
+    /// takeover request has ended: it must be replaced when the answer comes.
     pub(super) fn notices_pending(&self) -> bool {
         self.labels
             .keys()
             .any(|&id| self.notices.get(id) == Some(Notice::Ending))
+            || self
+                .takeover_notice_info
+                .keys()
+                .any(|&key| self.takeover_notices.get(key) == Some(Notice::Ending))
     }
 
     fn notice_step(&mut self, event: Event<SessionId, u32>) {
@@ -121,6 +184,7 @@ impl State {
                     self.stops.step(stop::Event::Stop(id));
                     self.after_stop_step();
                 }
+                Effect::TakeOver(_) | Effect::Cancel(_) => {}
                 Effect::Host(id) => {
                     let (desktop, message) =
                         (self.desktop.clone(), host_notice(self.label(id), id));
@@ -142,6 +206,76 @@ impl State {
 
     fn label(&self, id: SessionId) -> &str {
         self.labels.get(&id).map_or("", String::as_str)
+    }
+
+    fn takeover_notice_step(&mut self, event: Event<(SessionId, u64), u32>) {
+        for effect in self.takeover_notices.step(event) {
+            match effect {
+                Effect::Show((id, req_id)) => {
+                    let Some(info) = self.takeover_notice_info.get(&(id, req_id)) else {
+                        continue;
+                    };
+                    let notification = takeover_notice(&info.label, &info.reason);
+                    self.notifications.show_takeover(id, req_id, notification);
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(ANSWER_TIME).await;
+                        let _ = tx.send(Msg::TakeOverNoticeTimeout(id, req_id));
+                    });
+                }
+                Effect::Done((id, req_id), note) => {
+                    if let Some(info) = self.takeover_notice_info.get(&(id, req_id)) {
+                        info!("{id}: takeover notice replaced");
+                        self.notifications
+                            .send(takeover_done(&info.done_title, &info.label, note));
+                    }
+                }
+                Effect::Host((id, req_id)) => {
+                    let Some(info) = self.takeover_notice_info.get(&(id, req_id)) else {
+                        continue;
+                    };
+                    let message = host_takeover_notice(&info.label, &info.reason, id);
+                    let desktop = self.desktop.clone();
+                    tokio::spawn(async move {
+                        match desktop.notify(message).await {
+                            Ok(()) => info!("{id}: the desktop showed its takeover notice"),
+                            Err(e) => warn!("{id}: couldn't show desktop takeover notice: {e}"),
+                        }
+                    });
+                }
+                Effect::TakeOver((id, req_id)) => {
+                    let matches = self
+                        .sessions
+                        .data(id)
+                        .and_then(|live| live.takeover_request.as_ref())
+                        .is_some_and(|req| req.req_id == req_id);
+                    if !matches {
+                        continue;
+                    }
+                    info!("{id}: user clicked Take over on takeover notice");
+                    self.show_view_for_takeover(id);
+                    let effects = self.takeovers.step(takeover::Event::Take(id));
+                    self.take_over_effects(effects);
+                }
+                Effect::Cancel((id, req_id)) => {
+                    let matches = self
+                        .sessions
+                        .data(id)
+                        .and_then(|live| live.takeover_request.as_ref())
+                        .is_some_and(|req| req.req_id == req_id);
+                    if !matches {
+                        continue;
+                    }
+                    info!("{id}: user clicked Cancel on takeover notice");
+                    let effects = self.takeovers.step(takeover::Event::CancelRequest(id));
+                    self.take_over_effects(effects);
+                }
+                Effect::Stop(_) => {}
+            }
+        }
+        let notices = &self.takeover_notices;
+        self.takeover_notice_info
+            .retain(|&key, _| notices.get(key).is_some());
     }
 }
 
@@ -175,6 +309,44 @@ fn done(label: &str, note: u32) -> Notification {
     Notification {
         summary: format!("AI agent done: {label}"),
         body: "It's no longer working.".to_owned(),
+        actions: Vec::new(),
+        expires_ms: Some(DONE_MS),
+        replaces: Some(note),
+    }
+}
+
+/// Takeover request notification: stays until the user clicks Take over or
+/// Cancel, takes over via view/CLI, stops, or the request times out.
+fn takeover_notice(label: &str, reason: &str) -> Notification {
+    Notification {
+        summary: format!("Agent needs your help: {reason}"),
+        body: format!(
+            "{label} is waiting for you to take over. Press Escape twice or run \
+             `hypr-computer give` when done."
+        ),
+        actions: vec![
+            ("take_over".to_owned(), "Take over".to_owned()),
+            ("cancel".to_owned(), "Cancel".to_owned()),
+        ],
+        expires_ms: None,
+        replaces: None,
+    }
+}
+
+/// Host desktop fallback for a takeover request when no notification service answers.
+fn host_takeover_notice(label: &str, reason: &str, id: SessionId) -> String {
+    format!(
+        "Agent needs your help: {reason} ({label}). Run `hypr-computer watch` or \
+         `hypr-computer take {}` to take over.",
+        id.get()
+    )
+}
+
+/// Short-lived replacement for a takeover notice once the request is no longer pending.
+fn takeover_done(title: &str, label: &str, note: u32) -> Notification {
+    Notification {
+        summary: format!("{title}: {label}"),
+        body: String::new(),
         actions: Vec::new(),
         expires_ms: Some(DONE_MS),
         replaces: Some(note),

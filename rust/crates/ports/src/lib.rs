@@ -749,6 +749,12 @@ pub trait Desktop: Send + Sync {
     /// Takes the user to the views. Returns where they are, in words for
     /// the user, such as "workspace 10".
     fn show_views(&self) -> BoxFuture<'_, Result<String, DesktopError>>;
+    /// Takes the user to the views and focuses the live view titled `title`,
+    /// when the desktop can find it (otherwise behaves like [`Desktop::show_views`]).
+    fn focus_view(&self, title: &str) -> BoxFuture<'_, Result<String, DesktopError>> {
+        let _ = title;
+        self.show_views()
+    }
     /// Shows `message` in the desktop's own notice, which goes away by
     /// itself: for when the notification service can't show one.
     fn notify(&self, message: String) -> BoxFuture<'_, Result<(), DesktopError>>;
@@ -774,6 +780,19 @@ pub struct Notification {
     pub replaces: Option<u32>,
 }
 
+/// What became of an agent's request for the user to take over its screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakeOverOutcome {
+    /// The user took over the screen and handed control back.
+    HandedBack,
+    /// The user clicked Cancel to decline the takeover request.
+    Declined,
+    /// The user didn't take over before the timeout elapsed.
+    TimedOut,
+    /// The user stopped the agent while waiting.
+    Stopped,
+}
+
 /// What the notification service did, in the order it did it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Heard {
@@ -781,6 +800,10 @@ pub enum Heard {
     Shown(SessionId, u32),
     /// It didn't, and why: no session bus, no service on it, or an error.
     Failed(SessionId, String),
+    /// It showed the takeover-request notification `(session, request)` with this id.
+    TakeOverShown(SessionId, u64, u32),
+    /// Showing the takeover-request notification `(session, request)` failed.
+    TakeOverFailed(SessionId, u64, String),
     /// The user pressed the button with this key on notification `id`,
     /// whichever app's it is.
     Action(u32, String),
@@ -797,6 +820,13 @@ pub trait Notifications: Send + Sync {
     /// Asks the service to show the session's notification. Its answer,
     /// whenever it comes, is heard as `Shown` or `Failed`.
     fn show(&self, session: SessionId, notification: Notification);
+    /// Asks the service to show a takeover-request notification for `session`
+    /// (keyed by monotonic `request`). Its answer is heard as
+    /// `Heard::TakeOverShown` or `Heard::TakeOverFailed`.
+    fn show_takeover(&self, session: SessionId, request: u64, notification: Notification) {
+        let _ = (session, request);
+        self.send(notification);
+    }
     /// Shows `notification`, needing no answer.
     fn send(&self, notification: Notification);
     /// Resolves once everything asked for so far has been sent.

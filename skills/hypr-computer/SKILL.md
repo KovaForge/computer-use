@@ -53,6 +53,7 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 | `release_screen` | `{}` — release your Workspace 10 live-view slot when done so waiting agents can be shown (read-only, idempotent) | n/a |
 | `downloads` | `wait_ms` (`0..30000`, default `0`) — list tracked browser downloads with filename, state, bytes, and persistent local `path` (read-only) | n/a |
 | `wait_for` | `text`, `text_gone`, `control`, `control_gone`, `url_contains` (case-insensitive substrings), `screen_change` (bool, `false`), `timeout_ms` (`500..30000`, `5000`), `screenshot` — wait until condition(s) hold (read-only; skips passwords) | `false` |
+| `request_takeover` | `reason`* (`1..200` chars, single line), `timeout_s` (`30..600`, default `300`), `screenshot` — notify the user to take over for login/2FA/CAPTCHA and wait for handback | `true` |
 | `click` | `x`*, `y`* (non-negative ints), `button` (`left`\|`right`\|`middle`, `left`), `count` (`1..3`, `1`), `screenshot` | `false` |
 | `move` | `x`*, `y`* (non-negative ints), `screenshot` | `false` |
 | `type` | `text`* (non-empty string; `\n` Enter, `\t` Tab; no other control chars), `screenshot` | `false` |
@@ -201,6 +202,8 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 - **Passwords, limits, and takeover:** Password managers and system password
   prompts are blocked; `read_screen` skips password fields and
   `press_control(text)` refuses them. If a site needs sign-in, 2FA, or a
-  verification challenge, or if user limits (`allow`, `--sites`, `--read-only`)
-  block a step, stop and ask the user to take over (`hypr-computer watch` /
-  `take`; double-`Escape` hands control back).
+  CAPTCHA/verification challenge, call `request_takeover(reason: "...")` to
+  notify the user with **Take over** / **Cancel** buttons and block until they
+  hand control back (`Escape` twice or `hypr-computer give`), returning a fresh
+  screenshot by default. If user limits (`allow`, `--sites`, `--read-only`)
+  block a step, stop and ask the user.

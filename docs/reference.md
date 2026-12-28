@@ -118,6 +118,7 @@ To act on an agent's screen yourself, click into its view. A bright blue frame s
 - **Clipboard.** Each screen has its own clipboard. Yours is joined with the screen's only while you have taken it over, so you can paste a password or code into it. When you hand back, they part and the screen's clipboard is emptied, so what you copy next doesn't reach the agent's apps, and what the agent's apps copied meanwhile doesn't reach you.
 - **Stop** doesn't hand a screen back. A stopped agent's calls are refused whether or not you hold its screen.
 - **Ending.** If the agent disconnects while you hold its screen, the take-over ends with it.
+- **Agent-requested takeover (`request_takeover`).** When an agent hits a manual step such as login, 2FA, or a CAPTCHA, it can call `request_takeover` with a short `reason`. A desktop notification (`Agent needs your help: <reason>`) appears with **Take over** (switches to workspace 10 and takes over that session) and **Cancel** (declines immediately). You can also take over via `hypr-computer take <agent>` or by clicking the live view; `hypr-computer status` shows `waiting for takeover (<reason>)` meanwhile. Handing back (`Escape` twice or `hypr-computer give`) wakes the agent with a fresh screenshot (unless `screenshot: false`). `hypr-computer stop` aborts the wait immediately without taking control away if you already hold the screen.
 
 ## Tools
 
@@ -140,6 +141,7 @@ These are the tools your agent gets. All work on its own screen. Coordinates are
 | `release_screen` | none | Releases your Workspace 10 live-view slot without ending the session (read-only) |
 | `downloads` | `wait_ms` | Lists tracked browser downloads with filename, state, bytes, and readable local `path` on disk; optionally waits up to `wait_ms` (0..30000) for in-flight downloads to finish (read-only) |
 | `wait_for` | `text`, `text_gone`, `control`, `control_gone`, `url_contains`, `screen_change`, `timeout_ms`, `screenshot` | Waits until all given UI, URL, or screen conditions hold or `timeout_ms` elapses (500 to 30000 ms, default 5000). Read-only. See below |
+| `request_takeover` | `reason`, `timeout_s`, `screenshot` | Asks the user via desktop notification (`Take over` / `Cancel`) to take over the screen for a manual step (login, 2FA, CAPTCHA), blocking until handback, cancel, stop, or timeout (`30..600`s, default `300`s). Ends with a screenshot by default (`screenshot: true`) |
 | `batch` | `steps`, `screenshot` | Runs 1 to 50 input steps in one call. See below |
 | `save_workflow` | `name`, `description`, `from_step`, `fixed`, `secret`, `inputs` | Saves the session's recorded steps as a named workflow that `run_workflow` can run again. See below |
 | `run_workflow` | `name`, `inputs` | Replays a saved workflow's steps, with its inputs filled in, and ends with a screenshot. See below |
@@ -210,7 +212,7 @@ Each result also says what happened in words, such as `Clicked at (640, 400).`; 
 | `hypr-computer watch` | Show workspace 10, where the live views are |
 | `hypr-computer stop` | Stop every agent, and every one that connects, until `resume` |
 | `hypr-computer resume` | Let every agent go on |
-| `hypr-computer status` | List each agent, as its live view names it, as `working`, `stopped` or `taken over` (an agent both stopped and taken over shows `stopped`), and say when agents that start are stopped too. It changes nothing |
+| `hypr-computer status` | List each agent, as its live view names it, as `working`, `stopped`, `taken over` or `waiting for takeover (<reason>)` (an agent both stopped and taken over shows `stopped`), and say when agents that start are stopped too. It changes nothing |
 | `hypr-computer stop <agent>` | Stop the agents of that name, or that session number |
 | `hypr-computer resume <agent>` | Let them go on |
 | `hypr-computer take <agent>` | Take over that agent's screen |

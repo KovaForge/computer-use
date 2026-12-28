@@ -60,6 +60,7 @@ fn arguments(w: &World, tool: &str) -> Value {
         // A workflow `save_move_workflow` made before the first call.
         "run_workflow" | "forget_workflow" => json!({"name": REPLAYED}),
         "wait_for" => json!({"text_gone": "__nonexistent__", "timeout_ms": 500}),
+        "request_takeover" => json!({"reason": "Need help signing in", "screenshot": false}),
         _ => json!({}),
     }
 }
@@ -154,6 +155,24 @@ fn during_a_take_over_every_tool_waits_and_runs_after_give() {
                 "open_url, which waited, never ran after the hand-back"
             );
             continue;
+        }
+        if tool == "request_takeover" {
+            // Now that the initial take-over ended, `request_takeover` starts
+            // waiting for the user to take over and hand back.
+            assert!(
+                spec30::wait_until(TIMEOUT, || {
+                    let out = w.hypr_computer(&["status"]);
+                    String::from_utf8_lossy(&out.stdout).contains("waiting for takeover")
+                }),
+                "request_takeover never entered waiting state after the initial give"
+            );
+            let take = w.hypr_computer(&["take", &agent.name]);
+            assert!(
+                take.status.success(),
+                "hypr-computer take failed: {}",
+                String::from_utf8_lossy(&take.stderr)
+            );
+            w.user_gives();
         }
         let reply = agent.finish(id, Duration::from_secs(30));
         assert!(

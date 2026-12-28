@@ -4,12 +4,12 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use domain::limits::{
     Action, BROWSER, Refusal as LimitRefusal, is_browser, is_password_manager, normalize_site,
 };
-use ports::{BoxFuture, Png, Screen, Workflows};
+use ports::{BoxFuture, Png, Screen, TakeOverOutcome, Workflows};
 use serde_json::{Map, Value};
 
 use crate::args;
@@ -17,8 +17,8 @@ use crate::recording::{self, Recording};
 use crate::settle::Settle;
 use crate::{
     batch, click, controls, downloads, drag, forget_workflow, key, launch_app, r#move, open_url,
-    press_control, read_screen, release_screen, run_workflow, save_workflow, screenshot, scroll,
-    r#type, wait_for,
+    press_control, read_screen, release_screen, request_takeover, run_workflow, save_workflow,
+    screenshot, scroll, r#type, wait_for,
 };
 
 /// Every tool, one line each: `&screenshot::Screenshot,`. A tool's file is
@@ -42,6 +42,7 @@ const TOOLS: &[&dyn Tool] = &[
     &release_screen::ReleaseScreen,
     &downloads::Downloads,
     &wait_for::WaitFor,
+    &request_takeover::RequestTakeOver,
     &batch::Batch,
 ];
 
@@ -198,6 +199,16 @@ pub trait Admit: Send + Sync {
     /// waiting session can use it, keeping this session alive. Idempotent.
     fn release_screen(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+    /// Asks the user to take over this session's screen for `reason` and waits
+    /// up to `timeout` for handback, decline, stop, or timeout.
+    fn request_takeover(
+        &self,
+        reason: String,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<TakeOverOutcome, String>> {
+        let _ = (reason, timeout);
+        Box::pin(async { Err("takeover requests are not supported in this session".to_owned()) })
     }
     /// Whether there is a session yet: it opens with the first call that is
     /// admitted.

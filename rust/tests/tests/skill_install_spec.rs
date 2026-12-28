@@ -68,6 +68,7 @@ fn skill_print_outputs_embedded_skill_md_with_all_tools() {
         "release_screen",
         "downloads",
         "wait_for",
+        "request_takeover",
         "batch",
     ] {
         assert!(

@@ -28,6 +28,7 @@ mod open_url;
 mod press_control;
 mod read_screen;
 mod release_screen;
+mod request_takeover;
 mod run_workflow;
 mod save_workflow;
 mod screenshot;

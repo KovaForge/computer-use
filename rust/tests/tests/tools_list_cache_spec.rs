@@ -224,6 +224,7 @@ fn the_tools_keep_their_names_and_order() {
             "release_screen",
             "downloads",
             "wait_for",
+            "request_takeover",
             "batch"
         ]
     );

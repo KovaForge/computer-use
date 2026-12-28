@@ -31,27 +31,32 @@ CONSTANTS
     CloseOnEnd,         \* bug switch, see Disconnect.  FALSE in the correct design
     ForgetLateAnswer,   \* bug switch, see Disconnect.  FALSE in the correct design
     WaitForever,        \* bug switch, see Timeout.     FALSE in the correct design
-    StopStopsAll        \* bug switch, see Answer.      FALSE in the correct design
+    StopStopsAll,       \* bug switch, see Answer.      FALSE in the correct design
+    CancelCancelsAll    \* bug switch, see Answer.      FALSE in the correct design
 
-ASSUME {CloseOnEnd, ForgetLateAnswer, WaitForever, StopStopsAll} \subseteq BOOLEAN
+ASSUME {CloseOnEnd, ForgetLateAnswer, WaitForever, StopStopsAll, CancelCancelsAll} \subseteq BOOLEAN
 
 VARIABLES
-    session,    \* daemon: "New" (not connected yet), "Open", or "Gone"
-    notice,     \* daemon: what it believes about each notice, see Notices
-    service,    \* world:  the notification service.  "Up", "Down" (none, or no bus: a call fails) or "Hung"
-    keeps,      \* world:  the service keeps a notification on screen after its sender closes it (Omarchy's)
-    asks,       \* bus:    Notify calls for the notice that the service hasn't taken yet
-    answer,     \* bus:    the service's answer to Notify, on its way to the daemon.  "None", "Id" or "Error"
-    cards,      \* world:  how many of the notice's lasting notifications (with OK and Stop) are on screen
-    done,       \* world:  its "done" notice: "None", "Asked" (on its way), "Shown" (going by itself), "Gone"
-    closes,     \* bus:    a CloseNotification for the notice is on its way.  Only the bug CloseOnEnd sends one
-    host,       \* world:  the host desktop showed its own notice for this one.  It goes by itself
-    signal,     \* bus:    the user's answer on the notification, on its way.  "None", "Ok", "Stop", "Closed"
-    pressed,    \* model:  the user pressed Stop on the notice
-    stopped     \* daemon: it stopped the notice's session (Stop's `Stop`)
+    session,        \* daemon: "New" (not connected yet), "Open", or "Gone"
+    notice,         \* daemon: what it believes about each notice, see Notices
+    service,        \* world:  the notification service.  "Up", "Down" (none, or no bus: a call fails) or "Hung"
+    keeps,          \* world:  the service keeps a notification on screen after its sender closes it (Omarchy's)
+    asks,           \* bus:    Notify calls for the notice that the service hasn't taken yet
+    answer,         \* bus:    the service's answer to Notify, on its way to the daemon.  "None", "Id" or "Error"
+    cards,          \* world:  how many of the notice's lasting notifications are on screen
+    done,           \* world:  its "done" notice: "None", "Asked" (on its way), "Shown" (going by itself), "Gone"
+    closes,         \* bus:    a CloseNotification for the notice is on its way.  Only the bug CloseOnEnd sends one
+    host,           \* world:  the host desktop showed its own notice for this one.  It goes by itself
+    signal,         \* bus:    the user's answer on the notification, on its way
+    pressed,        \* model:  the user pressed Stop on the notice
+    pressed_take,   \* model:  the user pressed Take over on the takeover notice
+    pressed_cancel, \* model:  the user pressed Cancel on the takeover notice
+    stopped,        \* daemon: it stopped the notice's session (Stop's `Stop`)
+    taken,          \* daemon: it initiated takeover for the notice's session
+    cancelled       \* daemon: it declined the takeover request for the notice's session
 
 vars == <<session, notice, service, keeps, asks, answer, cards, done, closes, host, signal, pressed,
-          stopped>>
+          pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
 \* What the daemon believes about a notice.
 \* "None":     no session yet, or nothing more to do.
@@ -77,24 +82,32 @@ TypeOK ==
     /\ done    \in [Sessions -> {"None", "Asked", "Shown", "Gone"}]
     /\ closes  \in [Sessions -> BOOLEAN]
     /\ host    \in [Sessions -> BOOLEAN]
-    /\ signal  \in [Sessions -> {"None", "Ok", "Stop", "Closed"}]
-    /\ pressed \in [Sessions -> BOOLEAN]
-    /\ stopped \in [Sessions -> BOOLEAN]
+    /\ signal         \in [Sessions -> {"None", "Ok", "Stop", "TakeOver", "Cancel", "Closed"}]
+    /\ pressed        \in [Sessions -> BOOLEAN]
+    /\ pressed_take   \in [Sessions -> BOOLEAN]
+    /\ pressed_cancel \in [Sessions -> BOOLEAN]
+    /\ stopped        \in [Sessions -> BOOLEAN]
+    /\ taken          \in [Sessions -> BOOLEAN]
+    /\ cancelled      \in [Sessions -> BOOLEAN]
 
 Init ==
-    /\ session = [s \in Sessions |-> "New"]
-    /\ notice  = [n \in Sessions |-> "None"]
-    /\ service \in {"Up", "Down", "Hung"}
-    /\ keeps   \in BOOLEAN
-    /\ asks    = [n \in Sessions |-> 0]
-    /\ answer  = [n \in Sessions |-> "None"]
-    /\ cards   = [n \in Sessions |-> 0]
-    /\ done    = [n \in Sessions |-> "None"]
-    /\ closes  = [n \in Sessions |-> FALSE]
-    /\ host    = [n \in Sessions |-> FALSE]
-    /\ signal  = [n \in Sessions |-> "None"]
-    /\ pressed = [n \in Sessions |-> FALSE]
-    /\ stopped = [n \in Sessions |-> FALSE]
+    /\ session        = [s \in Sessions |-> "New"]
+    /\ notice         = [n \in Sessions |-> "None"]
+    /\ service        \in {"Up", "Down", "Hung"}
+    /\ keeps          \in BOOLEAN
+    /\ asks           = [n \in Sessions |-> 0]
+    /\ answer         = [n \in Sessions |-> "None"]
+    /\ cards          = [n \in Sessions |-> 0]
+    /\ done           = [n \in Sessions |-> "None"]
+    /\ closes         = [n \in Sessions |-> FALSE]
+    /\ host           = [n \in Sessions |-> FALSE]
+    /\ signal         = [n \in Sessions |-> "None"]
+    /\ pressed        = [n \in Sessions |-> FALSE]
+    /\ pressed_take   = [n \in Sessions |-> FALSE]
+    /\ pressed_cancel = [n \in Sessions |-> FALSE]
+    /\ stopped        = [n \in Sessions |-> FALSE]
+    /\ taken          = [n \in Sessions |-> FALSE]
+    /\ cancelled      = [n \in Sessions |-> FALSE]
 
 -----------------------------------------------------------------------------
 \* The daemon.
@@ -106,7 +119,8 @@ Connect(n) ==
     /\ session' = [session EXCEPT ![n] = "Open"]
     /\ notice'  = [notice EXCEPT ![n] = "Asking"]
     /\ asks'    = [asks EXCEPT ![n] = @ + 1]
-    /\ UNCHANGED <<service, keeps, answer, cards, done, closes, host, signal, pressed, stopped>>
+    /\ UNCHANGED <<service, keeps, answer, cards, done, closes, host, signal, pressed,
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
 \* BUG SWITCHES CloseOnEnd and ForgetLateAnswer.
 \* Correct: when the session ends, a notice on screen is replaced by "done", which expires: the daemon asks the
@@ -125,7 +139,8 @@ Disconnect(n) ==
     /\ notice'  = [notice EXCEPT ![n] = IF @ \in {"Asking", "Late"} /\ ~ForgetLateAnswer THEN "Ending" ELSE "None"]
     /\ done'    = [done EXCEPT ![n] = IF notice[n] = "Shown" /\ ~CloseOnEnd THEN "Asked" ELSE @]
     /\ closes'  = [closes EXCEPT ![n] = @ \/ (notice[n] = "Shown" /\ CloseOnEnd)]
-    /\ UNCHANGED <<service, keeps, asks, answer, cards, host, signal, pressed, stopped>>
+    /\ UNCHANGED <<service, keeps, asks, answer, cards, host, signal, pressed,
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
 \* The service's answer comes: the notice's id.  A notice that fell back to the host's is taken: the host's goes
 \* by itself.  One whose session has ended is replaced by "done" at once.
@@ -136,7 +151,8 @@ Shown(n) ==
                                          [] @ = "Ending"             -> "None"
                                          [] OTHER                    -> @]
     /\ done'   = [done EXCEPT ![n] = IF notice[n] = "Ending" THEN "Asked" ELSE @]
-    /\ UNCHANGED <<session, service, keeps, asks, cards, closes, host, signal, pressed, stopped>>
+    /\ UNCHANGED <<session, service, keeps, asks, cards, closes, host, signal, pressed,
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
 \* The service's answer comes: an error.  The host desktop shows its notice, unless it already has.
 Failed(n) ==
@@ -146,7 +162,8 @@ Failed(n) ==
                                          [] @ = "Ending"             -> "None"
                                          [] OTHER                    -> @]
     /\ host'   = [host EXCEPT ![n] = @ \/ notice[n] = "Asking"]
-    /\ UNCHANGED <<session, service, keeps, asks, cards, done, closes, signal, pressed, stopped>>
+    /\ UNCHANGED <<session, service, keeps, asks, cards, done, closes, signal, pressed,
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
 \* BUG SWITCH WaitForever.
 \* Correct: the daemon waits a few seconds for the service's answer, then has the host desktop show its notice,
@@ -159,14 +176,15 @@ Timeout(n) ==
     /\ notice[n] = "Asking"
     /\ notice' = [notice EXCEPT ![n] = "Late"]
     /\ host'   = [host EXCEPT ![n] = TRUE]
-    /\ UNCHANGED <<session, service, keeps, asks, answer, cards, done, closes, signal, pressed, stopped>>
+    /\ UNCHANGED <<session, service, keeps, asks, answer, cards, done, closes, signal, pressed,
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
-\* BUG SWITCH StopStopsAll.
-\* Correct: the user's answer on the notice comes.  Stop stops the notice's own session, and no other.  OK, Stop
-\*          and closing it all leave nothing for the daemon to do with it.  An answer on a notice that isn't
-\*          shown any more (its session ended) changes nothing.
-\* Bug:     Stop stops every session.  The Python server's "Stop agent" does this (v0.8.0): it stops every
-\*          agent, as `hypr-computer stop` does.  #29 asks for Stop to affect only its own session.
+\* BUG SWITCHES StopStopsAll and CancelCancelsAll.
+\* Correct: the user's answer on the notice comes.  Stop, TakeOver and Cancel each act on the notice's own
+\*          session, and no other.  OK and closing leave nothing for the daemon to do.  An answer on a notice
+\*          that isn't shown any more (its session/request ended) changes nothing.
+\* StopStopsAll: Stop stops every session.
+\* CancelCancelsAll: Cancel on one takeover notice cancels every live session's takeover request.
 Answer(n) ==
     /\ signal[n] # "None"
     /\ answer[n] = "None"       \* the service's messages come in order: its answer before the user's
@@ -176,8 +194,14 @@ Answer(n) ==
             /\ stopped' = IF signal[n] # "Stop" THEN stopped
                           ELSE IF StopStopsAll THEN [m \in Sessions |-> stopped[m] \/ Live(m)]
                           ELSE [stopped EXCEPT ![n] = TRUE]
-       ELSE UNCHANGED <<notice, stopped>>
-    /\ UNCHANGED <<session, service, keeps, asks, answer, cards, done, closes, host, pressed>>
+            /\ taken' = IF signal[n] # "TakeOver" THEN taken
+                        ELSE [taken EXCEPT ![n] = TRUE]
+            /\ cancelled' = IF signal[n] # "Cancel" THEN cancelled
+                            ELSE IF CancelCancelsAll THEN [m \in Sessions |-> cancelled[m] \/ Live(m)]
+                            ELSE [cancelled EXCEPT ![n] = TRUE]
+       ELSE UNCHANGED <<notice, stopped, taken, cancelled>>
+    /\ UNCHANGED <<session, service, keeps, asks, answer, cards, done, closes, host, pressed,
+                   pressed_take, pressed_cancel>>
 
 -----------------------------------------------------------------------------
 \* The world: the notification service and the user.
@@ -190,7 +214,8 @@ ServiceShows(n) ==
     /\ asks'   = [asks EXCEPT ![n] = @ - 1]
     /\ cards'  = [cards EXCEPT ![n] = @ + 1]
     /\ answer' = [answer EXCEPT ![n] = "Id"]
-    /\ UNCHANGED <<session, notice, service, keeps, done, closes, host, signal, pressed, stopped>>
+    /\ UNCHANGED <<session, notice, service, keeps, done, closes, host, signal, pressed,
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
 \* There is no service (or no session bus): the call fails.
 ServiceFails(n) ==
@@ -199,7 +224,8 @@ ServiceFails(n) ==
     /\ answer[n] = "None"
     /\ asks'   = [asks EXCEPT ![n] = @ - 1]
     /\ answer' = [answer EXCEPT ![n] = "Error"]
-    /\ UNCHANGED <<session, notice, service, keeps, cards, done, closes, host, signal, pressed, stopped>>
+    /\ UNCHANGED <<session, notice, service, keeps, cards, done, closes, host, signal, pressed,
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
 \* (A "Hung" service takes calls and never answers: it has no action.)
 
@@ -209,38 +235,43 @@ ServiceReplaces(n) ==
     /\ done[n] = "Asked"
     /\ done'  = [done EXCEPT ![n] = "Shown"]
     /\ cards' = [cards EXCEPT ![n] = IF @ > 0 THEN @ - 1 ELSE 0]
-    /\ UNCHANGED <<session, notice, service, keeps, asks, answer, closes, host, signal, pressed, stopped>>
+    /\ UNCHANGED <<session, notice, service, keeps, asks, answer, closes, host, signal, pressed,
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
 \* The service closes the notice, unless it is one that keeps closed notices on screen.
 ServiceCloses(n) ==
     /\ closes[n]
     /\ closes' = [closes EXCEPT ![n] = FALSE]
     /\ cards'  = [cards EXCEPT ![n] = IF keeps \/ @ = 0 THEN @ ELSE @ - 1]
-    /\ UNCHANGED <<session, notice, service, keeps, asks, answer, done, host, signal, pressed, stopped>>
+    /\ UNCHANGED <<session, notice, service, keeps, asks, answer, done, host, signal, pressed,
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
 \* "done" expires.
 DoneExpires(n) ==
     /\ done[n] = "Shown"
     /\ done' = [done EXCEPT ![n] = "Gone"]
     /\ UNCHANGED <<session, notice, service, keeps, asks, answer, cards, closes, host, signal, pressed,
-                   stopped>>
+                   pressed_take, pressed_cancel, stopped, taken, cancelled>>
 
-\* The user presses OK or Stop on the notice, or closes it.  The service takes it off the screen and tells the
+\* The user presses a button on the notice, or closes it.  The service takes it off the screen and tells the
 \* daemon.
 UserAnswers(n, a) ==
     /\ cards[n] > 0
     /\ signal[n] = "None"
-    /\ cards'   = [cards EXCEPT ![n] = @ - 1]
-    /\ signal'  = [signal EXCEPT ![n] = a]
-    /\ pressed' = [pressed EXCEPT ![n] = @ \/ a = "Stop"]
-    /\ UNCHANGED <<session, notice, service, keeps, asks, answer, done, closes, host, stopped>>
+    /\ cards'          = [cards EXCEPT ![n] = @ - 1]
+    /\ signal'         = [signal EXCEPT ![n] = a]
+    /\ pressed'        = [pressed EXCEPT ![n] = @ \/ a = "Stop"]
+    /\ pressed_take'   = [pressed_take EXCEPT ![n] = @ \/ a = "TakeOver"]
+    /\ pressed_cancel' = [pressed_cancel EXCEPT ![n] = @ \/ a = "Cancel"]
+    /\ UNCHANGED <<session, notice, service, keeps, asks, answer, done, closes, host, stopped,
+                   taken, cancelled>>
 
 Next ==
     \/ \E n \in Sessions :
         \/ Connect(n) \/ Disconnect(n)
         \/ Shown(n) \/ Failed(n) \/ Timeout(n) \/ Answer(n)
         \/ ServiceShows(n) \/ ServiceFails(n) \/ ServiceReplaces(n) \/ ServiceCloses(n) \/ DoneExpires(n)
-        \/ \E a \in {"Ok", "Stop", "Closed"} : UserAnswers(n, a)
+        \/ \E a \in {"Ok", "Stop", "TakeOver", "Cancel", "Closed"} : UserAnswers(n, a)
 
 -----------------------------------------------------------------------------
 (***************************************************************************)
@@ -286,9 +317,23 @@ NoNoticeOutlivesItsSession ==
 StopOnlyItsOwn ==
     \A n \in Sessions : stopped[n] => pressed[n]
 
-\* The daemon stops only a session that is open.
+\* Take over on a takeover notice takes over its own session and no other.
+TakeOverOnlyItsOwn ==
+    \A n \in Sessions : taken[n] => pressed_take[n]
+
+\* Cancel on a takeover notice cancels its own session's request and no other.
+CancelOnlyItsOwn ==
+    \A n \in Sessions : cancelled[n] => pressed_cancel[n]
+
+\* The daemon stops, takes over, or cancels only a session/request that is open.
 StopOnlyLive ==
     [][\A n \in Sessions : ~stopped[n] /\ stopped'[n] => Live(n)]_vars
+
+TakeOverOnlyLive ==
+    [][\A n \in Sessions : ~taken[n] /\ taken'[n] => Live(n)]_vars
+
+CancelOnlyLive ==
+    [][\A n \in Sessions : ~cancelled[n] /\ cancelled'[n] => Live(n)]_vars
 
 -----------------------------------------------------------------------------
 \* Liveness: what must happen in the end, given Fairness.
@@ -304,8 +349,14 @@ UserIsTold ==
 NoticeGoes ==
     \A n \in Sessions : (cards[n] > 0 /\ ~Live(n)) ~> cards[n] = 0
 
-\* Stop on a notice takes effect: its session is stopped, unless it ends first.
+\* Stop, Take over, and Cancel on a notice take effect, unless the session/request ends first.
 StopTakesEffect ==
     \A n \in Sessions : (pressed[n] /\ Live(n)) ~> (stopped[n] \/ ~Live(n))
+
+TakeOverActionTakesEffect ==
+    \A n \in Sessions : (pressed_take[n] /\ Live(n)) ~> (taken[n] \/ ~Live(n))
+
+CancelActionTakesEffect ==
+    \A n \in Sessions : (pressed_cancel[n] /\ Live(n)) ~> (cancelled[n] \/ ~Live(n))
 
 =============================================================================

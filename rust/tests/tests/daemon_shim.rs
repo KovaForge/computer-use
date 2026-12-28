@@ -41,6 +41,7 @@ fn handshake_then_the_tool_list() {
             "release_screen",
             "downloads",
             "wait_for",
+            "request_takeover",
             "batch"
         ]
     );

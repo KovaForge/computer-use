@@ -35,6 +35,17 @@ pub enum Call {
     Running,
 }
 
+/// The agent's takeover request. The spec's `request`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// No takeover request in progress.
+    None,
+    /// The agent asked the user to take over and waits for a response.
+    Pending,
+    /// The user took over in response to the request; waiting for hand-back.
+    Active,
+}
+
 /// One session's take-over state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionTakeOver {
@@ -68,6 +79,14 @@ pub enum Event<K> {
     Take(K),
     /// `hypr-computer give`.
     Give,
+    /// The agent called `request_takeover` (after ending its running call slot).
+    RequestTakeOver(K),
+    /// The user clicked Cancel on the takeover notification.
+    CancelRequest(K),
+    /// The takeover request timed out before the user took over.
+    TimeoutRequest(K),
+    /// `hypr-computer stop` aborted a pending or active takeover request.
+    StopRequest(K),
 }
 
 /// What the caller must do because of an event.
@@ -85,11 +104,20 @@ pub enum Effect<K> {
     TakenOver(K),
     /// `K`'s screen is handed back: banner off, clipboards apart, the user's held buttons and keys released.
     Given(K),
+    /// The user completed the requested takeover and handed `K`'s screen back.
+    RequestDone(K),
+    /// The user declined `K`'s takeover request.
+    RequestDeclined(K),
+    /// `K`'s takeover request timed out before the user took over.
+    RequestTimedOut(K),
+    /// `K`'s takeover request was aborted by a stop.
+    RequestStopped(K),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Slot {
     state: SessionTakeOver,
+    request: Request,
     /// The user's last key or click since the take-over was Escape.
     escaped: bool,
 }
@@ -113,6 +141,11 @@ impl<K: Copy + Ord> TakeOvers<K> {
         self.sessions.get(&id).map(|s| s.state)
     }
 
+    /// The session's takeover-request state; `None` before its `Connect` and after its `Disconnect`.
+    pub fn request(&self, id: K) -> Option<Request> {
+        self.sessions.get(&id).map(|s| s.request)
+    }
+
     /// The session taken over (`Taking` or `User`), if any. There is at most one.
     pub fn taken(&self) -> Option<K> {
         self.sessions
@@ -130,6 +163,7 @@ impl<K: Copy + Ord> TakeOvers<K> {
                         control: Control::Agent,
                         call: Call::Idle,
                     },
+                    request: Request::None,
                     escaped: false,
                 });
                 vec![]
@@ -159,38 +193,62 @@ impl<K: Copy + Ord> TakeOvers<K> {
             | Event::Click(k)
             | Event::Pointer(k)
             | Event::Key(k, _)
-            | Event::Take(k) => k,
+            | Event::Take(k)
+            | Event::RequestTakeOver(k)
+            | Event::CancelRequest(k)
+            | Event::TimeoutRequest(k)
+            | Event::StopRequest(k) => k,
             Event::Connect(_) | Event::Disconnect(_) | Event::Give => return vec![],
         };
         let Some(s) = self.sessions.get_mut(&k) else {
             return vec![];
         };
-        match (event, s.state.control, s.state.call) {
-            (Event::ToolCall(_), Control::Agent, Call::Idle) => {
+        match (event, s.state.control, s.state.call, s.request) {
+            (Event::ToolCall(_), Control::Agent, Call::Idle, Request::None) => {
                 s.state.call = Call::Running;
                 vec![Effect::Admit(k)]
             }
-            (Event::ToolCall(_), Control::Taking | Control::User, Call::Idle) => {
+            (Event::ToolCall(_), Control::Taking | Control::User, Call::Idle, Request::None) => {
                 s.state.call = Call::Waiting;
                 vec![Effect::Wait(k)]
             }
-            (Event::Finish(_), Control::Taking, Call::Running) => {
+            (Event::Finish(_), Control::Taking, Call::Running, _) => {
                 s.state.call = Call::Idle;
                 s.state.control = Control::User;
                 s.escaped = false;
                 vec![Effect::TakenOver(k)]
             }
-            (Event::Finish(_), _, Call::Running) => {
+            (Event::Finish(_), _, Call::Running, _) => {
                 s.state.call = Call::Idle;
                 vec![]
             }
-            (Event::Pointer(_), Control::User, _) => vec![Effect::Forward(k)],
-            (Event::Key(_, Key::Escape), Control::User, _) if s.escaped => self.give(k),
-            (Event::Key(_, key), Control::User, _) => {
+            (Event::RequestTakeOver(_), Control::Agent, Call::Idle, Request::None) => {
+                s.request = Request::Pending;
+                vec![]
+            }
+            (Event::RequestTakeOver(_), Control::User, Call::Idle, Request::None) => {
+                s.request = Request::Active;
+                vec![]
+            }
+            (Event::CancelRequest(_), _, _, Request::Pending) => {
+                s.request = Request::None;
+                vec![Effect::RequestDeclined(k)]
+            }
+            (Event::TimeoutRequest(_), _, _, Request::Pending) => {
+                s.request = Request::None;
+                vec![Effect::RequestTimedOut(k)]
+            }
+            (Event::StopRequest(_), _, _, Request::Pending | Request::Active) => {
+                s.request = Request::None;
+                vec![Effect::RequestStopped(k)]
+            }
+            (Event::Pointer(_), Control::User, _, _) => vec![Effect::Forward(k)],
+            (Event::Key(_, Key::Escape), Control::User, _, _) if s.escaped => self.give(k),
+            (Event::Key(_, key), Control::User, _, _) => {
                 s.escaped = key == Key::Escape;
                 vec![Effect::Forward(k)]
             }
-            (Event::Click(_), Control::User, _) => {
+            (Event::Click(_), Control::User, _, _) => {
                 s.escaped = false;
                 vec![Effect::Forward(k)]
             }
@@ -209,22 +267,29 @@ impl<K: Copy + Ord> TakeOvers<K> {
             vec![]
         } else {
             s.state.control = Control::User;
+            if s.request == Request::Pending {
+                s.request = Request::Active;
+            }
             vec![Effect::TakenOver(k)]
         }
     }
 
-    /// Hands `k`'s screen back to its agent, and lets a waiting call go on.
+    /// Hands `k`'s screen back to its agent, and lets a waiting call or active takeover request complete.
     fn give(&mut self, k: K) -> Vec<Effect<K>> {
         let Some(s) = self.sessions.get_mut(&k) else {
             return vec![];
         };
         s.state.control = Control::Agent;
         s.escaped = false;
+        let mut effects = vec![Effect::Given(k)];
+        if s.request == Request::Active {
+            s.request = Request::None;
+            effects.push(Effect::RequestDone(k));
+        }
         if s.state.call == Call::Waiting {
             s.state.call = Call::Running;
-            vec![Effect::Given(k), Effect::Resume(k)]
-        } else {
-            vec![Effect::Given(k)]
+            effects.push(Effect::Resume(k));
         }
+        effects
     }
 }

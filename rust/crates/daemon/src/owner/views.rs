@@ -85,6 +85,7 @@ impl State {
                     return;
                 }
                 warn!("{id}: no live view: {why}");
+                self.abort_takeover_request_on_view_fail(id, &why);
                 if let Some(live) = self.sessions.data_mut(id) {
                     live.view_failed = Some(why);
                 }
@@ -174,7 +175,11 @@ impl State {
         let Some(live) = self.sessions.data(id) else {
             return false;
         };
-        if live.releasing_view || !live.waiting.is_empty() || live.held.is_some() {
+        if live.releasing_view
+            || !live.waiting.is_empty()
+            || live.held.is_some()
+            || live.takeover_request.is_some()
+        {
             return false;
         }
         let idle_call = self

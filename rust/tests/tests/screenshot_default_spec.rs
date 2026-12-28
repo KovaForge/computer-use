@@ -51,7 +51,7 @@ fn with(mut args: Value, shot: Value) -> Value {
 fn the_schemas_say_open_url_and_batch_default_to_true_and_the_rest_to_false() {
     let mut world = World::new();
     let tools = tools(&mut world);
-    for name in ["open_url", "batch"] {
+    for name in ["open_url", "batch", "request_takeover"] {
         let prop = property(&tools, name);
         assert_eq!(prop["type"], "boolean", "{name}: {prop}");
         assert_eq!(prop["default"], json!(true), "{name}: {prop}");

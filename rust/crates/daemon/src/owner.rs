@@ -24,8 +24,8 @@ use domain::takeover::TakeOvers;
 use domain::view::{self, Views};
 use domain::{EndReason, SessionId, Sessions};
 use ports::{
-    BoxFuture, Clock, Desktop, Heard, Notifications, Screen, ScreenProcess, Screens, UserInput,
-    Workflows,
+    BoxFuture, Clock, Desktop, Heard, Notifications, Screen, ScreenProcess, Screens,
+    TakeOverOutcome, UserInput, Workflows,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -54,6 +54,14 @@ enum Msg {
     ToolCall(SessionId, bool, oneshot::Sender<Admission>),
     /// Explicitly release session `id`'s Workspace 10 live-view slot.
     ReleaseScreen(SessionId, oneshot::Sender<Result<(), String>>),
+    /// The agent asked the user to take over its screen and waits for handback,
+    /// decline, stop, or timeout.
+    RequestTakeOver {
+        id: SessionId,
+        reason: String,
+        timeout: Duration,
+        reply: oneshot::Sender<Result<TakeOverOutcome, String>>,
+    },
     /// A daemon-initiated `close_view` finished on the screen process.
     ViewReleased {
         id: SessionId,
@@ -80,6 +88,8 @@ enum Msg {
     Heard(Heard),
     /// The service didn't answer a session's notice in time.
     NoticeTimeout(SessionId),
+    /// The service didn't answer a takeover-request notice in time.
+    TakeOverNoticeTimeout(SessionId, u64),
     /// A `hypr-computer` CLI control command.
     Control(Command, oneshot::Sender<Reply>),
     /// The user gave an input in a session's live view.
@@ -112,6 +122,9 @@ const DEFAULT_IDLE_RELEASE: Duration = Duration::from_secs(120);
 /// Optional override (in milliseconds) for automatic idle live-view handoff.
 const IDLE_RELEASE_ENV: &str = "HYPR_COMPUTER_IDLE_RELEASE_MS";
 
+/// Optional override (in milliseconds) for `request_takeover` timeout (tests).
+const TAKEOVER_TIMEOUT_ENV: &str = "HYPR_COMPUTER_TAKEOVER_TIMEOUT_MS";
+
 fn idle_release_duration() -> Duration {
     std::env::var(IDLE_RELEASE_ENV)
         .ok()
@@ -121,6 +134,14 @@ fn idle_release_duration() -> Duration {
         .unwrap_or(DEFAULT_IDLE_RELEASE)
 }
 
+fn takeover_timeout_override() -> Option<Duration> {
+    std::env::var(TAKEOVER_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+}
+
 /// The answer to a tool call: the screen to run it on, or why not.
 type Admission = Result<Arc<dyn Screen>, Refusal>;
 
@@ -128,6 +149,15 @@ type Admission = Result<Arc<dyn Screen>, Refusal>;
 struct PendingCall {
     needs_view: bool,
     reply: oneshot::Sender<Admission>,
+}
+
+/// An active `request_takeover` waiting for user takeover/handback, decline,
+/// stop, or timeout.
+struct TakeOverRequest {
+    req_id: u64,
+    reason: String,
+    deadline: Instant,
+    reply: oneshot::Sender<Result<TakeOverOutcome, String>>,
 }
 
 /// What a screen task saw.
@@ -184,6 +214,8 @@ struct Live {
     releasing_view: bool,
     /// Callers awaiting `release_screen` completion for this session.
     release_waiters: Vec<oneshot::Sender<Result<(), String>>>,
+    /// Active `request_takeover` waiting for user action, stop, or timeout.
+    takeover_request: Option<TakeOverRequest>,
 }
 
 /// A handle to the owner. Cheap to clone.
@@ -220,8 +252,12 @@ impl Owner {
             stops: Stops::new(),
             stop_waiters: Vec::new(),
             takeovers: TakeOvers::new(),
+            next_takeover_req: 0,
             notices: Notices::new(),
             labels: notices::Labels::new(),
+            takeover_notices: Notices::new(),
+            takeover_notice_info: BTreeMap::new(),
+            takeover_timeout_override: takeover_timeout_override(),
             notifications: notifications.clone(),
             profiles: Profiles::new(),
             store,
@@ -465,6 +501,30 @@ impl Admit for Gate {
         })
     }
 
+    fn request_takeover(
+        &self,
+        reason: String,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<TakeOverOutcome, String>> {
+        Box::pin(async move {
+            let stopping = || "hypr-computer's daemon is stopping.".to_owned();
+            let Some(opened) = self.opened.get() else {
+                return Err(stopping());
+            };
+            let (reply, answer) = oneshot::channel();
+            opened
+                .tx
+                .send(Msg::RequestTakeOver {
+                    id: opened.id,
+                    reason,
+                    timeout,
+                    reply,
+                })
+                .map_err(|_| stopping())?;
+            answer.await.map_err(|_| stopping())?
+        })
+    }
+
     // A call that never reached a session isn't logged.
     fn log(&self, call: &Call<'_>) {
         // A call that never reached a session did nothing on a screen.
@@ -502,9 +562,16 @@ struct State {
     stop_waiters: Vec<stops::Waiter>,
     /// Which screen the user has taken over, and the calls that wait for it.
     takeovers: TakeOvers<SessionId>,
+    /// Monotonic id for takeover-request notifications so keys are never reused.
+    next_takeover_req: u64,
     /// Each session's notice.
     notices: Notices<SessionId, u32>,
     labels: notices::Labels,
+    /// Takeover-request notifications ("Agent needs your help: ...").
+    takeover_notices: Notices<(SessionId, u64), u32>,
+    takeover_notice_info: BTreeMap<(SessionId, u64), notices::TakeOverNoticeInfo>,
+    /// Optional timeout override for `request_takeover` (tests).
+    takeover_timeout_override: Option<Duration>,
     notifications: Arc<dyn Notifications>,
     /// Which session's browser runs on which saved profile.
     profiles: Profiles<SessionId>,
@@ -555,6 +622,12 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Msg>, mut state: State) {
             Msg::Disconnect(id, reason) => state.event(id, Event::Disconnect, Some(reason)),
             Msg::ToolCall(id, needs_view, reply) => state.tool_call(id, needs_view, reply),
             Msg::ReleaseScreen(id, reply) => state.release_view(id, Some(reply)),
+            Msg::RequestTakeOver {
+                id,
+                reason,
+                timeout,
+                reply,
+            } => state.request_takeover(id, reason, timeout, reply),
             Msg::ViewReleased { id, idle_gen } => state.finish_release_view(id, idle_gen),
             Msg::Browse(id, profile, reply) => {
                 let _ = reply.send(state.browse(id, profile));
@@ -566,6 +639,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Msg>, mut state: State) {
             Msg::Screen(id, news) => state.news(id, news),
             Msg::Heard(heard) => state.heard(heard),
             Msg::NoticeTimeout(id) => state.notice_timeout(id),
+            Msg::TakeOverNoticeTimeout(id, req_id) => state.takeover_notice_timeout(id, req_id),
             Msg::Control(cmd, reply) => match cmd {
                 Command::Watch => state.watch(reply),
                 Command::Stop => state.stop_all(reply),
@@ -620,6 +694,7 @@ impl State {
             activity_gen: 0,
             releasing_view: false,
             release_waiters: Vec::new(),
+            takeover_request: None,
         };
         let (id, effect) = self.sessions.connect(now, live);
         info!("{id} started; {} open", self.sessions.open_count());
@@ -678,10 +753,15 @@ impl State {
                 None => wait,
             });
         };
-        for (_, live) in self.sessions.iter() {
+        for (id, live) in self.sessions.iter() {
             if !live.starting_waiters.is_empty() {
                 let deadline = live.connected_at + STARTUP_GRACE;
                 consider(deadline.saturating_duration_since(now));
+            }
+            if let Some(req) = &live.takeover_request
+                && self.takeovers.request(id) == Some(domain::takeover::Request::Pending)
+            {
+                consider(req.deadline.saturating_duration_since(now));
             }
         }
         if let Some(wait) = self.next_idle_release(now) {
@@ -692,6 +772,7 @@ impl State {
 
     fn on_timer(&mut self) {
         self.expire_starting_waiters();
+        self.expire_takeover_requests();
         self.release_idle_views();
     }
 
@@ -787,6 +868,9 @@ impl State {
                 gone.lasted.as_secs_f64(),
                 self.sessions.open_count()
             );
+            if let Some(req) = gone.data.takeover_request {
+                self.takeover_notice_end(id, req.req_id, "Takeover ended");
+            }
             self.stop_disconnect(id);
             self.takeover_disconnect(id);
             self.notice_disconnect(id);
