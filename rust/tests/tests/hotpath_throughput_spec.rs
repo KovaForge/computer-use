@@ -139,6 +139,7 @@ impl Screen for SpyScreen {
         Box::pin(async {
             Ok(PressedControl {
                 summary: "Pressed (full).".to_owned(),
+                canonical_name: None,
             })
         })
     }
@@ -157,6 +158,7 @@ impl Screen for SpyScreen {
         Box::pin(async {
             Ok(PressedControl {
                 summary: "Filled (fast).".to_owned(),
+                canonical_name: None,
             })
         })
     }
