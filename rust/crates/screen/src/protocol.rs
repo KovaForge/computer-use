@@ -118,6 +118,14 @@ pub enum Request {
     /// screen. Answered with [`Reply::Done`]; closing a closed view changes
     /// nothing.
     CloseView,
+    /// Read plain UTF-8 text from this screen's isolated clipboard (never the
+    /// user's desktop clipboard), answered with [`Reply::Json`]
+    /// `{"text": string | null}`.
+    GetClipboard,
+    /// Set plain UTF-8 text on this screen's isolated clipboard (empty clears
+    /// it; never bridges to the user's desktop clipboard), answered with
+    /// [`Reply::Done`].
+    SetClipboard(String),
 }
 
 impl Request {
@@ -161,6 +169,8 @@ impl Request {
             Request::Windows => "windows\n".to_owned(),
             Request::View(title) => format!("view {}\n", escape(title)),
             Request::CloseView => "close-view\n".to_owned(),
+            Request::GetClipboard => "get-clipboard\n".to_owned(),
+            Request::SetClipboard(text) => format!("set-clipboard {}\n", escape(text)),
         }
     }
 
@@ -229,6 +239,8 @@ impl Request {
             ("windows", "") => Some(Request::Windows),
             ("view", _) => unescape(rest).map(Request::View),
             ("close-view", "") => Some(Request::CloseView),
+            ("get-clipboard", "") => Some(Request::GetClipboard),
+            ("set-clipboard", _) => unescape(rest).map(Request::SetClipboard),
             _ => None,
         }
     }

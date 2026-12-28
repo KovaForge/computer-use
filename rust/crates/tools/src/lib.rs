@@ -26,6 +26,7 @@ mod launch_app;
 mod r#move;
 mod open_url;
 mod press_control;
+mod read_clipboard;
 mod read_screen;
 mod release_screen;
 mod request_takeover;

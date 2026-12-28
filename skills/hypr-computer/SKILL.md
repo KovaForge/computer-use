@@ -37,7 +37,7 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 6. **Canvas, drawing, visual layout, or custom widgets?** Use `screenshot` +
    `batch` with `click`, `drag` (`points` for curves), and `key`.
 
-## Tool Cheat-Sheet (All 19 Tools)
+## Tool Cheat-Sheet (All 21 Tools)
 
 `shot` column = whether `screenshot` defaults to `true`, `false`, `always`, or
 `n/a` (not accepted).
@@ -54,9 +54,10 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 | `downloads` | `wait_ms` (`0..30000`, default `0`) — list tracked browser downloads with filename, state, bytes, and persistent local `path` (read-only) | n/a |
 | `wait_for` | `text`, `text_gone`, `control`, `control_gone`, `url_contains` (case-insensitive substrings), `screen_change` (bool, `false`), `timeout_ms` (`500..30000`, `5000`), `screenshot` — wait until condition(s) hold (read-only; skips passwords) | `false` |
 | `request_takeover` | `reason`* (`1..200` chars, single line), `timeout_s` (`30..600`, default `300`), `screenshot` — notify the user to take over for login/2FA/CAPTCHA and wait for handback | `true` |
+| `read_clipboard` | `max_chars` (`1..64000`, default `16000`) — read plain UTF-8 text from your isolated screen clipboard, never the user's desktop clipboard (read-only) | n/a |
 | `click` | `x`*, `y`* (non-negative ints), `button` (`left`\|`right`\|`middle`, `left`), `count` (`1..3`, `1`), `screenshot` | `false` |
 | `move` | `x`*, `y`* (non-negative ints), `screenshot` | `false` |
-| `type` | `text`* (non-empty string; `\n` Enter, `\t` Tab; no other control chars), `screenshot` | `false` |
+| `type` | `text`* (non-empty string; `\n` Enter, `\t` Tab; no other control chars unless `paste: true`), `paste` (bool, `false` — paste up to 64 KB via isolated screen clipboard using `ctrl+shift+v` in terminals or `ctrl+v` elsewhere), `screenshot` | `false` |
 | `key` | `keys`* (e.g. `Return`, `Escape`, `Tab`, `BackSpace`, `Delete`, `Up`, `Page_Down`, `F5`, `ctrl+l`, `ctrl+shift+t`, `alt+Left`, `super+Return`), `repeat` (`1..50`, `1`), `screenshot` | `false` |
 | `scroll` | `x`*, `y`*, `direction` (`down`\|`up`\|`left`\|`right`, `down`), `amount` (`1..50`, `3`), `screenshot` | `false` |
 | `drag` | `x1`, `y1`, `x2`, `y2` **or** `points` (`2..200` items of `{"x":x,"y":y}` or `[x,y]`, never both), `screenshot` | `false` |
@@ -92,7 +93,13 @@ accessibility controls over pixel guessing, and replaying saved workflows.
   link, call `downloads(wait_ms: 5000)` to wait for completion and get the
   readable local `path` on disk (downloaded files survive session teardown).
 - **Rich text works natively:** `type` and `press_control(text=...)` handle `$`,
-  backticks, Unicode, and emoji directly — no clipboard workaround needed.
+  backticks, Unicode, and emoji directly — no clipboard workaround needed. For
+  multi-line code/JSON where an editor's auto-indent would mangle keystrokes,
+  call `type(text=..., paste: true)` to paste in one call via your isolated
+  screen clipboard (`ctrl+shift+v` in terminals, `ctrl+v` elsewhere). To read
+  exact copied text from terminals like `foot` or apps without an accessibility
+  tree, copy it and call `read_clipboard` (strictly isolated from the user's
+  desktop clipboard).
 - **Multi-tab auto-tracking:** `target="_blank"` links and newly opened tabs are
   tracked automatically by `controls`, `read_screen`, and `press_control`. Use
   `ctrl+Tab` to switch tabs and `ctrl+w` to close the current tab.

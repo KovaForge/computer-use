@@ -213,6 +213,7 @@ pub(crate) struct Pipe {
 enum Answer {
     Png(Vec<u8>),
     Raw(Vec<u8>),
+    Json(Vec<u8>),
     Status(Status),
     Done(u64),
 }
@@ -260,6 +261,14 @@ impl Pipe {
                     .map_err(|e| ScreenError(format!("can't read from the screen: {e}")))?;
                 Ok(Ok(Answer::Raw(bytes)))
             }
+            (Request::GetClipboard, Some(Reply::Json(len))) if len <= MAX_REPLY => {
+                let mut bytes = vec![0; len];
+                self.stdout
+                    .read_exact(&mut bytes)
+                    .await
+                    .map_err(|e| ScreenError(format!("can't read from the screen: {e}")))?;
+                Ok(Ok(Answer::Json(bytes)))
+            }
             (Request::Status, Some(Reply::Status(status))) => Ok(Ok(Answer::Status(status))),
             (
                 Request::Act(_)
@@ -269,7 +278,8 @@ impl Pipe {
                 | Request::KeyDown(_)
                 | Request::KeyUp(_)
                 | Request::View(_)
-                | Request::CloseView,
+                | Request::CloseView
+                | Request::SetClipboard(_),
                 Some(Reply::Done(commits)),
             ) => Ok(Ok(Answer::Done(commits))),
             (_, Some(Reply::Error(why))) => Ok(Err(why)),
@@ -327,6 +337,40 @@ impl ScreenChild {
             .await?
         {
             Answer::Png(png) => Ok(png),
+            _ => Err(mismatch()),
+        }
+    }
+
+    async fn get_clipboard_text(&self) -> Result<Option<String>, ScreenError> {
+        match self
+            .ask_on(&mut *self.pipe.lock().await, &Request::GetClipboard)
+            .await?
+        {
+            Answer::Json(bytes) => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                    ScreenError(format!("the screen returned invalid clipboard JSON: {e}"))
+                })?;
+                match value.get("text") {
+                    Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+                    Some(serde_json::Value::Null) => Ok(None),
+                    _ => Err(ScreenError(
+                        "the screen returned malformed clipboard JSON".to_owned(),
+                    )),
+                }
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    async fn set_clipboard_text(&self, text: &str) -> Result<(), ScreenError> {
+        match self
+            .ask_on(
+                &mut *self.pipe.lock().await,
+                &Request::SetClipboard(text.to_owned()),
+            )
+            .await?
+        {
+            Answer::Done(_) => Ok(()),
             _ => Err(mismatch()),
         }
     }
@@ -673,6 +717,15 @@ impl Screen for ScreenChild {
         query: &'a ReadTextQuery,
     ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
         Box::pin(self.read_screen_text(query))
+    }
+
+    fn read_clipboard(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        Box::pin(self.get_clipboard_text())
+    }
+
+    fn set_clipboard(&self, text: &str) -> BoxFuture<'_, Result<(), ScreenError>> {
+        let text = text.to_owned();
+        Box::pin(async move { self.set_clipboard_text(&text).await })
     }
 
     fn press_control(

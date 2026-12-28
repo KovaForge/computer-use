@@ -17,8 +17,8 @@ use crate::recording::{self, Recording};
 use crate::settle::Settle;
 use crate::{
     batch, click, controls, downloads, drag, forget_workflow, key, launch_app, r#move, open_url,
-    press_control, read_screen, release_screen, request_takeover, run_workflow, save_workflow,
-    screenshot, scroll, r#type, wait_for,
+    press_control, read_clipboard, read_screen, release_screen, request_takeover, run_workflow,
+    save_workflow, screenshot, scroll, r#type, wait_for,
 };
 
 /// Every tool, one line each: `&screenshot::Screenshot,`. A tool's file is
@@ -43,6 +43,7 @@ const TOOLS: &[&dyn Tool] = &[
     &downloads::Downloads,
     &wait_for::WaitFor,
     &request_takeover::RequestTakeOver,
+    &read_clipboard::ReadClipboard,
     &batch::Batch,
 ];
 
@@ -700,6 +701,18 @@ impl Screen for FastScreen<'_> {
         enter: bool,
     ) -> BoxFuture<'_, Result<ports::PressedControl, ports::ScreenError>> {
         self.0.press_control_fast(target, text, enter)
+    }
+
+    fn front_app(&self) -> BoxFuture<'_, Option<String>> {
+        self.0.front_app()
+    }
+
+    fn read_clipboard(&self) -> BoxFuture<'_, Result<Option<String>, ports::ScreenError>> {
+        self.0.read_clipboard()
+    }
+
+    fn set_clipboard(&self, text: &str) -> BoxFuture<'_, Result<(), ports::ScreenError>> {
+        self.0.set_clipboard(text)
     }
 }
 

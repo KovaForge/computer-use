@@ -7,6 +7,7 @@ use ports::Action;
 use screen::protocol::{Reply, Request, Status};
 use smithay::reexports::calloop::channel::Sender;
 
+use crate::clipboard::ClipboardRead;
 use crate::state::State;
 
 /// A request, or the line that wasn't one.
@@ -133,6 +134,24 @@ pub fn answer(state: &mut State, request: Incoming, out: &mut impl Write) -> io:
         Ok(Request::CloseView) => {
             state.release_view("released by agent");
             out.write_all(Reply::Done(state.commits).line().as_bytes())?;
+        }
+        Ok(Request::GetClipboard) => match state.begin_get_clipboard() {
+            ClipboardRead::Ready(json) => {
+                out.write_all(Reply::Json(json.len()).line().as_bytes())?;
+                out.write_all(&json)?;
+            }
+            ClipboardRead::Pending => return Ok(()),
+            ClipboardRead::Error(why) => {
+                out.write_all(Reply::Error(why).line().as_bytes())?;
+            }
+        },
+        Ok(Request::SetClipboard(text)) => {
+            // Not pointer/keyboard input: the app has nothing new to ack.
+            let reply = match state.set_agent_clipboard(text) {
+                Ok(()) => Reply::Done(state.commits),
+                Err(why) => Reply::Error(why),
+            };
+            out.write_all(reply.line().as_bytes())?;
         }
         Err(line) => {
             let why = format!("unknown request {line:?}");

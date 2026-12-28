@@ -42,6 +42,7 @@ fn handshake_then_the_tool_list() {
             "downloads",
             "wait_for",
             "request_takeover",
+            "read_clipboard",
             "batch"
         ]
     );

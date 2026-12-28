@@ -44,6 +44,11 @@ fn the_tools_say_whether_they_only_read() {
         "downloads only reads tracked downloads: tools/list must say readOnlyHint: true; it says {}",
         find("downloads")
     );
+    assert!(
+        only_reads(&find("read_clipboard")),
+        "read_clipboard only reads the screen clipboard: tools/list must say readOnlyHint: true; it says {}",
+        find("read_clipboard")
+    );
     for name in [
         "click",
         "move",

@@ -19,6 +19,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, event_created_child};
 
+use crate::clipboard::ScreenSelection;
 use crate::state::State;
 
 /// The view's hold on the desktop's clipboard.
@@ -67,6 +68,8 @@ fn types(offer: &wl_data_offer::WlDataOffer) -> Vec<String> {
 impl State {
     /// The screen's clipboard becomes the user's.
     pub fn join_clipboards(&mut self) {
+        self.clipboard.clear_client_mimes();
+        self.cancel_clipboard_read();
         let types = self
             .view
             .as_ref()
@@ -74,7 +77,7 @@ impl State {
             .map(types);
         match types {
             Some(types) if !types.is_empty() => {
-                set_data_device_selection(&self.display, &self.seat, types, ());
+                set_data_device_selection(&self.display, &self.seat, types, ScreenSelection::User);
             }
             _ => clear_data_device_selection(&self.display, &self.seat),
         }
@@ -82,6 +85,8 @@ impl State {
 
     /// The screen's clipboard is its own again, and empty.
     pub fn part_clipboards(&mut self) {
+        self.clipboard.clear_client_mimes();
+        self.cancel_clipboard_read();
         clear_data_device_selection(&self.display, &self.seat);
     }
 

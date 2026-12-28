@@ -225,6 +225,7 @@ fn the_tools_keep_their_names_and_order() {
             "downloads",
             "wait_for",
             "request_takeover",
+            "read_clipboard",
             "batch"
         ]
     );

@@ -302,6 +302,30 @@ impl Screen for Pass {
         })
     }
 
+    fn read_clipboard(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            self.unless_stopped(async move { screen.read_clipboard().await })
+                .await
+        })
+    }
+
+    fn set_clipboard(&self, text: &str) -> BoxFuture<'_, Result<(), ScreenError>> {
+        let text = text.to_owned();
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            self.unless_stopped(async move { screen.set_clipboard(&text).await })
+                .await
+        })
+    }
+
     fn press_control(
         &self,
         target: ControlTarget,

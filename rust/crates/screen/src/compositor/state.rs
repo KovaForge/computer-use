@@ -28,6 +28,7 @@ use smithay::wayland::xdg_activation::XdgActivationState;
 pub mod text_input;
 
 use crate::backend::Backend;
+use crate::clipboard::Clipboard;
 use crate::keymap::Keymap;
 use crate::overlay::AgentOverlay;
 use crate::reading::Reading;
@@ -96,6 +97,7 @@ pub struct State {
     pub dmabuf_state: DmabufState,
     pub seat_state: SeatState<State>,
     pub data_device_state: DataDeviceState,
+    pub clipboard: Clipboard,
     pub seat: Seat<State>,
     pub xdg_activation_state: XdgActivationState,
     /// The keyboard's keymap, to look keys up in.
@@ -150,6 +152,7 @@ impl State {
             dmabuf_state: DmabufState::new(),
             seat_state,
             data_device_state: DataDeviceState::new::<State>(&display),
+            clipboard: Clipboard::default(),
             seat,
             xdg_activation_state: XdgActivationState::new::<State>(&display),
             text_input: TextInputState::new(&display),

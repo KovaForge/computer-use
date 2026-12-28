@@ -511,6 +511,22 @@ pub trait Screen: Send + Sync {
                 .map(|text| apply_read_text_query(&text, query)))
         })
     }
+    /// Reads UTF-8 text from this screen's isolated clipboard; `Ok(None)` when
+    /// empty or when no plain-text selection is present. Never reads the
+    /// user's desktop clipboard.
+    fn read_clipboard(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Sets UTF-8 text on this screen's isolated clipboard (empty string clears
+    /// it). Never modifies the user's desktop clipboard.
+    fn set_clipboard(&self, text: &str) -> BoxFuture<'_, Result<(), ScreenError>> {
+        let _ = text;
+        Box::pin(async {
+            Err(ScreenError(
+                "this screen does not support setting the clipboard".to_owned(),
+            ))
+        })
+    }
     /// Presses or fills an accessibility control of the front window.
     fn press_control(
         &self,
