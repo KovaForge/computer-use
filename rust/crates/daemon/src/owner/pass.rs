@@ -15,9 +15,9 @@ use domain::limits::{Refusal as LimitRefusal, normalize_site};
 use domain::profiles::ProfileName;
 use domain::stop::{Effect, Event};
 use ports::{
-    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, DownloadInfo, InputGate,
-    Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess,
-    WaitCondition, WaitOutcome, WebPage,
+    Action, AppCommand, BoxFuture, BrowserTab, Control, ControlTarget, CropPatch, DownloadInfo,
+    InputGate, Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError,
+    ScreenProcess, TabSelector, WaitCondition, WaitOutcome, WebPage,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -252,6 +252,32 @@ impl Screen for Pass {
 
     fn front_app(&self) -> BoxFuture<'_, Option<String>> {
         self.screen.front_app()
+    }
+
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<BrowserTab>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.tabs().await
+        })
+    }
+
+    fn switch_tab(
+        &self,
+        selector: TabSelector,
+        close: bool,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            let gate = Arc::new(Stop(self.stop.clone()));
+            self.unless_stopped(async move { screen.switch_tab_gated(selector, close, gate).await })
+                .await
+        })
     }
 
     fn controls(

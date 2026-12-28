@@ -70,6 +70,8 @@ fn skill_print_outputs_embedded_skill_md_with_all_tools() {
         "wait_for",
         "request_takeover",
         "read_clipboard",
+        "tabs",
+        "tab",
         "batch",
     ] {
         assert!(

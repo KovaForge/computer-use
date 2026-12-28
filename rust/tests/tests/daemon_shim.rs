@@ -43,6 +43,8 @@ fn handshake_then_the_tool_list() {
             "wait_for",
             "request_takeover",
             "read_clipboard",
+            "tabs",
+            "tab",
             "batch"
         ]
     );

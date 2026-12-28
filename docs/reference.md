@@ -134,7 +134,7 @@ These are the tools your agent gets. All work on its own screen. Coordinates are
 | `key` | `keys` | Presses a key or a combination joined with `+`, held in order and released together: `Return`, `Escape`, `Tab`, `ctrl+l`, `ctrl+shift+t`, `alt+Left`, `super+Return` |
 | `scroll` | `x`, `y`, `direction`, `amount` | Turns the wheel at a point. `direction` is `down` (default), `up`, `left` or `right`. `amount` is 1 to 50 notches, default 3 |
 | `drag` | `x1`, `y1`, `x2`, `y2` | Presses the left button at one point, moves to the other and releases |
-| `open_url` | `url`, `private`, `profile` | Opens an `http://` or `https://` page in the screen's browser. Returns once it has loaded and painted, or says it was still loading. See below |
+| `open_url` | `url`, `private`, `new_tab`, `profile`, `screenshot` | Opens an `http://` or `https://` page in the screen's browser. Returns once it has loaded and painted, or says it was still loading. See below |
 | `controls` | `find`, `role`, `limit` | Lists interactive accessibility controls of the front window with numbered ids and coordinates (read-only) |
 | `read_screen` | `find`, `context`, `offset`, `max_chars` | Reads visible text of the front app or web page via accessibility (skips password fields and respects active modal dialogs). See below |
 | `press_control` | `id` or `name`, `text`, `files`, `enter`, `screenshot` | Presses a control, fills an editable field (`text`), or uploads local file(s) (`files`) to a browser `<input type="file">` in one call |
@@ -143,11 +143,13 @@ These are the tools your agent gets. All work on its own screen. Coordinates are
 | `wait_for` | `text`, `text_gone`, `control`, `control_gone`, `url_contains`, `screen_change`, `timeout_ms`, `screenshot` | Waits until all given UI, URL, or screen conditions hold or `timeout_ms` elapses (500 to 30000 ms, default 5000). Read-only. See below |
 | `request_takeover` | `reason`, `timeout_s`, `screenshot` | Asks the user via desktop notification (`Take over` / `Cancel`) to take over the screen for a manual step (login, 2FA, CAPTCHA), blocking until handback, cancel, stop, or timeout (`30..600`s, default `300`s). Ends with a screenshot by default (`screenshot: true`) |
 | `read_clipboard` | `max_chars` | Reads plain UTF-8 text from the agent's isolated screen clipboard (1 to 64000 characters, default 16000). Never reads the user's desktop clipboard |
+| `tabs` | none | Lists open browser tabs with 1-based id, `[active]` marker, title, redacted URL, and `(private)` when in a private window |
+| `tab` | `id`, `match`, `action`, `screenshot` | Switches to (`action: "switch"`, default) or closes (`action: "close"`) an open browser tab by 1-based `id` or case-insensitive title/URL substring `match` |
 | `batch` | `steps`, `screenshot` | Runs 1 to 50 input steps in one call. See below |
 | `save_workflow` | `name`, `description`, `from_step`, `fixed`, `secret`, `inputs` | Saves the session's recorded steps as a named workflow that `run_workflow` can run again. See below |
 | `run_workflow` | `name`, `inputs` | Replays a saved workflow's steps, with its inputs filled in, and ends with a screenshot. See below |
 
-Read-only tools (`screenshot`, `controls`, `read_screen`, `release_screen`, `downloads`, `wait_for`, and `read_clipboard`) are marked `readOnlyHint: true` in `tools/list`. `click` returns once the app has drawn its response, so the next screenshot shows it.
+Read-only tools (`screenshot`, `controls`, `read_screen`, `release_screen`, `downloads`, `wait_for`, `read_clipboard`, and `tabs`) are marked `readOnlyHint: true` in `tools/list`. `click` returns once the app has drawn its response, so the next screenshot shows it.
 
 **File uploads and browser downloads.**
 - Pass `files` (a non-empty list of absolute paths to existing regular files, mutually exclusive with `text`) to `press_control` targeting a browser `<input type="file">` control to attach files in one call without opening a GUI file chooser. The action log keeps only the file count and basenames, never full directory paths.
@@ -161,9 +163,14 @@ Apps are told to use Wayland: `XDG_SESSION_TYPE`, `GDK_BACKEND`, `QT_QPA_PLATFOR
 
 **`open_url`.** The browser starts on the first call, with a fresh profile of the session's own.
 - `private` opens the page in a private window, which has none of the session's cookies. Default `false`.
+- `new_tab` opens the page in a new tab in the matching browser context instead of replacing the current tab. Default `false`.
 - `profile` names a [saved profile](#saved-profiles) you made. It applies only to the session's first page: a session keeps one profile, saved or fresh, until it ends. Any other call that names a different one is refused, and says why.
 - Only `http` and `https` URLs with a host are accepted. `file:`, `javascript:` and the like are refused before a browser starts.
 - The browser fetches the page itself, through the daemon's proxy.
+
+**`tabs` and `tab`.**
+- `tabs` is read-only (`readOnlyHint: true`) and returns open browser tabs in stable 1-based order (`[id] [active] "Title" url (private?)`), stripping `userinfo@` and redacting sensitive query/fragment parameters. When no browser is running, it returns a message saying no tabs are open.
+- `tab` takes either `id` (from `tabs`) or `match` (case-insensitive substring of title or URL; fails cleanly if none or multiple match), with optional `action` (`"switch"`, default, or `"close"`) and optional `screenshot: true` (default `false`). It is an input tool (refused in read-only mode and checked against app limits).
 
 **`read_screen`** reads visible accessibility text from the front app or web page without taking a screenshot, marked `readOnlyHint` in `tools/list`. It skips password/secret fields and filters to the topmost active `aria-modal="true"` or `<dialog>` modal when one is open.
 - `find` filters case-insensitively by substring over lines and returns matching lines with `context` surrounding lines (0 to 10, default 2), merging overlapping ranges and separating disjoint blocks with `---` (or `No lines matching "..."` when nothing matches).

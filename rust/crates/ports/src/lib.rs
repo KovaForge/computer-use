@@ -144,12 +144,127 @@ pub struct WebPage {
     pub url: String,
     /// In a private window, which has none of the session's cookies.
     pub private: bool,
+    /// Open in a new tab in the same browser context instead of navigating
+    /// the current tab.
+    pub new_tab: bool,
     /// The saved profile the browser starts on, if it isn't running yet;
     /// `None`: a fresh one. The daemon fixes it per session.
     pub profile: Option<ProfileName>,
     /// The saved profile's lock, for the browser to inherit: the daemon's
     /// copy, given with `profile`.
     pub lock: Option<Arc<OwnedFd>>,
+}
+
+/// One open tab in the screen's browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserTab {
+    /// 1-based stable tab id for this listing.
+    pub id: usize,
+    /// The tab's current page title.
+    pub title: String,
+    /// The tab's current URL (with embedded credentials and secret query
+    /// parameters redacted).
+    pub url: String,
+    /// Whether this tab is currently active.
+    pub active: bool,
+    /// Whether this tab belongs to the browser's private (incognito) context.
+    pub private: bool,
+}
+
+impl BrowserTab {
+    /// Strips any embedded `userinfo@` from `url`'s authority and redacts
+    /// values of sensitive query/fragment parameters so credentials and tokens
+    /// are never echoed to agents or logs.
+    pub fn redact_url(url: &str) -> String {
+        let stripped = strip_userinfo(url);
+        let (before_hash, fragment) = match stripped.split_once('#') {
+            Some((head, frag)) => (head, Some(frag)),
+            None => (stripped.as_str(), None),
+        };
+        let redacted_head = match before_hash.split_once('?') {
+            Some((base, query)) => format!("{base}?{}", redact_kv_pairs(query)),
+            None => before_hash.to_owned(),
+        };
+        match fragment {
+            Some(frag) if frag.contains('=') => {
+                format!("{redacted_head}#{}", redact_kv_pairs(frag))
+            }
+            Some(frag) => format!("{redacted_head}#{frag}"),
+            None => redacted_head,
+        }
+    }
+}
+
+fn strip_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let auth_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(auth_end);
+    match authority.rsplit_once('@') {
+        Some((_, host_port)) => format!("{scheme}://{host_port}{suffix}"),
+        None => url.to_owned(),
+    }
+}
+
+fn redact_kv_pairs(pairs: &str) -> String {
+    pairs
+        .split('&')
+        .map(|part| match part.split_once('=') {
+            Some((key, _)) if is_sensitive_param(key) => format!("{key}=[REDACTED]"),
+            _ => part.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn is_sensitive_param(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "id_token"
+            | "refresh_token"
+            | "auth"
+            | "auth_token"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "pass"
+            | "session"
+            | "session_id"
+            | "sessionid"
+            | "sid"
+            | "sig"
+            | "signature"
+            | "jwt"
+            | "bearer"
+            | "credential"
+            | "credentials"
+            | "private_key"
+            | "x-amz-security-token"
+            | "x-amz-signature"
+            | "x-amz-credential"
+    ) || lower.ends_with("_token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_password")
+        || lower.ends_with("_api_key")
+}
+
+/// How to select an open browser tab for [`Screen::switch_tab`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabSelector {
+    /// 1-based tab id from [`Screen::tabs`].
+    Id(usize),
+    /// Case-insensitive substring matching a tab's title or URL.
+    Match(String),
 }
 
 /// A page the screen's browser opened, as it ended up.
@@ -463,6 +578,21 @@ pub trait Screen: Send + Sync {
         let _ = page;
         Box::pin(async { Err(ScreenError("this screen has no browser".to_owned())) })
     }
+    /// Lists the open tabs in this screen's browser in stable 1-based order.
+    /// Returns an empty list when no browser is running or no tabs are open.
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<BrowserTab>, ScreenError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Switches to (or closes, when `close` is true) the browser tab matching
+    /// `selector`, returning that tab's details.
+    fn switch_tab(
+        &self,
+        selector: TabSelector,
+        close: bool,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        let _ = (selector, close);
+        Box::pin(async { Err(ScreenError("no browser is running".to_owned())) })
+    }
     /// The app whose window is in front: the file name of the program
     /// [`Screen::launch`] started, if that process made the window, or
     /// `domain::limits::BROWSER` for the browser's; for a window any other
@@ -691,6 +821,17 @@ pub trait ScreenProcess: Screen {
         page: WebPage,
         gate: Arc<dyn InputGate>,
     ) -> BoxFuture<'_, Result<OpenedPage, ScreenError>>;
+    /// `Screen::switch_tab`, stopping promptly when `gate` says the call was
+    /// stopped.
+    fn switch_tab_gated(
+        &self,
+        selector: TabSelector,
+        close: bool,
+        gate: Arc<dyn InputGate>,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        let _ = gate;
+        self.switch_tab(selector, close)
+    }
     /// `Screen::press_control`, asking `gate` before any injected input so a
     /// stop interrupts mid-flight fills or clicks.
     fn press_control_gated<'a>(

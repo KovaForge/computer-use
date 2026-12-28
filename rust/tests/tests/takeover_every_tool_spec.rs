@@ -53,6 +53,7 @@ fn arguments(w: &World, tool: &str) -> Value {
             "args": ["--log", w.desk.env.path("launched.log").display().to_string()],
         }),
         "open_url" => json!({"url": "http://127.0.0.1:9/"}),
+        "tab" => json!({"id": 1}),
         // #138: its steps are required; with none it can't run after the hand-back.
         "batch" => json!({"steps": [{"action": "move", "x": 300, "y": 300}]}),
         // #192: it saves the steps the tools before it recorded.

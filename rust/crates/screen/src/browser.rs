@@ -27,7 +27,10 @@ use std::time::Duration;
 
 use command_fds::{CommandFdExt, FdMapping};
 use domain::profiles::ProfileName;
-use ports::{DownloadInfo, DownloadState, InputGate, Launched, OpenedPage, ScreenError, WebPage};
+use ports::{
+    BrowserTab, DownloadInfo, DownloadState, InputGate, Launched, OpenedPage, ScreenError,
+    TabSelector, WebPage,
+};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
@@ -82,6 +85,8 @@ pub(crate) struct Browser {
     active: Option<Tab>,
     /// Lazily attached page targets, keyed by targetId.
     attached: HashMap<String, Tab>,
+    /// Stable discovery order of live page targets, for deterministic 1-based tab ids.
+    tab_order: Vec<String>,
     /// Open JavaScript dialogs by sessionId, tracked live from CDP events.
     dialogs: Arc<std::sync::Mutex<HashMap<String, JsDialog>>>,
     /// Crashed tabs (by sessionId or targetId), tracked live from CDP events.
@@ -169,6 +174,7 @@ struct Page {
     target: String,
     context: String,
     url: String,
+    title: String,
 }
 
 impl ScreenChild {
@@ -187,11 +193,15 @@ impl ScreenChild {
                 return Err(ScreenError(format!("profile {name} isn't locked")));
             }
         };
-        let (tab, on_start_page) = match self.tab_in(&mut running, page.private, profile).await {
+        let (tab, on_start_page, created_new) = match self
+            .tab_in(&mut running, page.private, page.new_tab, profile)
+            .await
+        {
             // It exited as this call began, as when the agent has just
             // closed its last window: start it again.
             Err(_) if running.as_ref().is_some_and(|b| b.devtools.closed()) => {
-                self.tab_in(&mut running, page.private, profile).await?
+                self.tab_in(&mut running, page.private, page.new_tab, profile)
+                    .await?
             }
             other => other?,
         };
@@ -199,6 +209,18 @@ impl ScreenChild {
             return Err(ScreenError("the browser has exited".to_owned()));
         };
         if gate.stopped() {
+            if created_new {
+                let _ = browser
+                    .devtools
+                    .call_within(
+                        Duration::from_millis(500),
+                        "Target.closeTarget",
+                        json!({"targetId": tab.target}),
+                        None,
+                    )
+                    .await;
+                browser.forget_target(&tab.target);
+            }
             return Err(ScreenError("the call was stopped".to_owned()));
         }
         browser.active = Some(tab.clone());
@@ -231,15 +253,161 @@ impl ScreenChild {
         Ok(opened)
     }
 
+    /// Lists open tabs in the running browser in stable 1-based order.
+    /// Returns an empty list if no browser is running.
+    pub(crate) async fn list_browser_tabs(&self) -> Result<Vec<BrowserTab>, ScreenError> {
+        let mut running = self.browser.lock().await;
+        if running.as_ref().is_some_and(|b| b.devtools.closed()) {
+            *running = None;
+        }
+        let Some(browser) = running.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let _ = browser.sync_active_tab().await;
+        let entries = browser.ordered_tab_entries().await?;
+        Ok(entries.into_iter().map(|(_, tab)| tab).collect())
+    }
+
+    /// Activates (or closes, when `close` is true) the browser tab matching
+    /// `selector`, updating active tab tracking and settling the screen.
+    pub(crate) async fn switch_browser_tab(
+        &self,
+        selector: TabSelector,
+        close: bool,
+        gate: &dyn InputGate,
+    ) -> Result<BrowserTab, ScreenError> {
+        let mut running = self.browser.lock().await;
+        if running.as_ref().is_some_and(|b| b.devtools.closed()) {
+            *running = None;
+        }
+        let Some(browser) = running.as_mut() else {
+            return Err(ScreenError(
+                "no browser is running; call open_url first".to_owned(),
+            ));
+        };
+        let _ = browser.sync_active_tab().await;
+        let entries = browser.ordered_tab_entries().await?;
+        if entries.is_empty() {
+            return Err(ScreenError("no browser tabs are open".to_owned()));
+        }
+        let (target_id, chosen) = select_tab(entries, &selector)?;
+        if gate.stopped() {
+            return Err(ScreenError("the call was stopped".to_owned()));
+        }
+        let before_commits = self.status().await?.commits;
+        self.clear_a11y_cache();
+        if close {
+            let reply = browser
+                .devtools
+                .call("Target.closeTarget", json!({"targetId": target_id}), None)
+                .await?;
+            if reply["success"] == json!(false) {
+                return Err(ScreenError(
+                    "the browser couldn't close that tab".to_owned(),
+                ));
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut closed = false;
+            let mut blocked_by_dialog = false;
+            while !gate.stopped() && Instant::now() < deadline {
+                if browser.devtools.closed() {
+                    closed = true;
+                    break;
+                }
+                let gone = browser
+                    .pages()
+                    .await
+                    .map(|pages| !pages.iter().any(|p| p.target == target_id))
+                    .unwrap_or(true);
+                if gone {
+                    closed = true;
+                    break;
+                }
+                if browser
+                    .attached
+                    .get(&target_id)
+                    .is_some_and(|t| browser.open_dialog(&t.session).is_some())
+                {
+                    blocked_by_dialog = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if !closed && blocked_by_dialog {
+                return Err(ScreenError(
+                    "a JavaScript dialog kept the tab open; dismiss it with key Return or Escape"
+                        .to_owned(),
+                ));
+            }
+            browser.forget_target(&target_id);
+            if browser.devtools.closed() {
+                *running = None;
+            } else {
+                let _ = browser.sync_active_tab().await;
+            }
+            self.clear_a11y_cache();
+            if !gate.stopped() {
+                self.settled_since(before_commits, gate).await?;
+            }
+            return Ok(chosen);
+        }
+
+        let tab = browser.attach_lenient(target_id.clone()).await?;
+        browser
+            .devtools
+            .call(
+                "Target.activateTarget",
+                json!({"targetId": target_id}),
+                None,
+            )
+            .await?;
+        if browser.tab_block(&tab).is_none() {
+            let _ = browser
+                .devtools
+                .call_within(
+                    Duration::from_millis(500),
+                    "Page.bringToFront",
+                    json!({}),
+                    Some(&tab.session),
+                )
+                .await;
+            let _ = browser
+                .devtools
+                .call_within(
+                    Duration::from_millis(500),
+                    "Runtime.evaluate",
+                    json!({"expression": TWO_FRAMES, "awaitPromise": true}),
+                    Some(&tab.session),
+                )
+                .await;
+        }
+        browser.active = Some(tab.clone());
+        if chosen.private {
+            browser.private_tab = Some(tab);
+        } else {
+            browser.tab = Some(tab);
+        }
+        self.clear_a11y_cache();
+        if !gate.stopped() {
+            self.settled_since(before_commits, gate).await?;
+        }
+        Ok(BrowserTab {
+            active: true,
+            ..chosen
+        })
+    }
+
     /// The tab `private` or normal pages open in, in the running browser,
     /// which is started first on `profile` (with its lock) if it isn't
-    /// running; and whether it shows the start page.
+    /// running; whether it shows the start page; and whether it was newly
+    /// created for this call.
     async fn tab_in(
         &self,
         running: &mut Option<Browser>,
         private: bool,
+        new_tab: bool,
         profile: Option<Saved<'_>>,
-    ) -> Result<(Tab, bool), ScreenError> {
+    ) -> Result<(Tab, bool, bool), ScreenError> {
         if running.as_ref().is_some_and(|b| b.devtools.closed()) {
             *running = None;
         }
@@ -247,7 +415,7 @@ impl ScreenChild {
             Some(browser) => browser,
             None => running.insert(self.start_browser(profile).await?),
         };
-        browser.tab(private).await
+        browser.tab(private, new_tab).await
     }
 
     async fn start_browser(&self, saved: Option<Saved<'_>>) -> Result<Browser, ScreenError> {
@@ -355,6 +523,7 @@ impl ScreenChild {
                     private_tab: None,
                     active: None,
                     attached: HashMap::new(),
+                    tab_order: Vec::new(),
                     dialogs,
                     crashed,
                     watcher,
@@ -633,6 +802,7 @@ impl Browser {
             let block = self.tab_block(&tab);
             return Some((devtools, tab, block));
         };
+        self.sync_tab_order(&pages);
         let live_ids: HashSet<&str> = pages.iter().map(|p| p.target.as_str()).collect();
         let mut gone_keys = Vec::new();
         self.attached.retain(|target_id, tab| {
@@ -780,10 +950,97 @@ impl Browser {
         Some((self.devtools.clone(), chosen, block))
     }
 
-    /// The tab `private` or normal pages open in: the last one, if it is
-    /// still there, or else another of the browser's normal pages, or else a
-    /// new window. And whether it shows the start page.
-    async fn tab(&mut self, private: bool) -> Result<(Tab, bool), ScreenError> {
+    /// Keeps `tab_order` in sync with `pages`, pruning closed targets and
+    /// appending newly seen ones at the end.
+    fn sync_tab_order(&mut self, pages: &[Page]) {
+        let live: HashSet<&str> = pages.iter().map(|p| p.target.as_str()).collect();
+        self.tab_order.retain(|id| live.contains(id.as_str()));
+        for page in pages {
+            if !self.tab_order.iter().any(|id| id == &page.target) {
+                self.tab_order.push(page.target.clone());
+            }
+        }
+    }
+
+    /// Whether `context` is this browser's private (incognito) browser context.
+    fn is_private_context(&self, context: &str) -> bool {
+        self.private
+            .as_deref()
+            .is_some_and(|ctx| !ctx.is_empty() && ctx == context)
+    }
+
+    /// Removes `target_id` from all local tracking state after closing it.
+    fn forget_target(&mut self, target_id: &str) {
+        self.tab_order.retain(|id| id != target_id);
+        if let Some(removed) = self.attached.remove(target_id) {
+            if let Ok(mut dialogs) = self.dialogs.lock() {
+                dialogs.remove(&removed.session);
+            }
+            if let Ok(mut crashed) = self.crashed.lock() {
+                crashed.remove(&removed.session);
+                crashed.remove(&removed.target);
+            }
+        }
+        if self.active.as_ref().is_some_and(|t| t.target == target_id) {
+            self.active = None;
+        }
+        if self.tab.as_ref().is_some_and(|t| t.target == target_id) {
+            self.tab = None;
+        }
+        if self
+            .private_tab
+            .as_ref()
+            .is_some_and(|t| t.target == target_id)
+        {
+            self.private_tab = None;
+        }
+    }
+
+    /// Open user-visible tabs in stable 1-based order, paired with their CDP
+    /// `targetId`. Filters out the internal `START_PAGE` placeholder.
+    async fn ordered_tab_entries(&mut self) -> Result<Vec<(String, BrowserTab)>, ScreenError> {
+        let pages = self.pages().await?;
+        self.sync_tab_order(&pages);
+        let mut by_id: HashMap<String, Page> =
+            pages.into_iter().map(|p| (p.target.clone(), p)).collect();
+        let active_target = self.active.as_ref().map(|t| t.target.clone());
+        let mut ordered = Vec::with_capacity(self.tab_order.len());
+        for id in &self.tab_order {
+            if let Some(page) = by_id.remove(id)
+                && page.url != START_PAGE
+            {
+                ordered.push(page);
+            }
+        }
+        let entries = ordered
+            .into_iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let target = p.target;
+                let tab = BrowserTab {
+                    id: idx + 1,
+                    title: p.title,
+                    url: BrowserTab::redact_url(&p.url),
+                    active: active_target.as_deref() == Some(target.as_str()),
+                    private: self.is_private_context(&p.context),
+                };
+                (target, tab)
+            })
+            .collect();
+        Ok(entries)
+    }
+
+    /// The tab `private` or normal pages open in: when `new_tab` is false, the
+    /// last one if it is still there, or else another of the browser's normal
+    /// pages, or else a new window; when `new_tab` is true, a new tab in the
+    /// matching context (reusing an untouched start page or opening a new
+    /// window if no window exists in that context yet). Returns the tab,
+    /// whether it shows the start page, and whether it was newly created.
+    async fn tab(
+        &mut self,
+        private: bool,
+        new_tab: bool,
+    ) -> Result<(Tab, bool, bool), ScreenError> {
         let context = match (private, &self.private) {
             (false, _) => None,
             (true, Some(context)) => Some(context.clone()),
@@ -798,15 +1055,47 @@ impl Browser {
                 Some(context)
             }
         };
-        let pages: Vec<Page> = self
-            .pages()
-            .await?
+        let all_pages = self.pages().await?;
+        self.sync_tab_order(&all_pages);
+        let pages: Vec<Page> = all_pages
             .into_iter()
             .filter(|p| match &context {
                 Some(private) => p.context == *private,
                 None => self.private.as_ref() != Some(&p.context),
             })
             .collect();
+
+        if new_tab {
+            let (target, created_new) = match pages.as_slice() {
+                [only] if only.url == START_PAGE => (only.target.clone(), false),
+                _ => {
+                    let mut params = json!({"url": START_PAGE});
+                    if pages.is_empty() {
+                        params["newWindow"] = json!(true);
+                    }
+                    if let Some(context) = &context {
+                        params["browserContextId"] = json!(context);
+                    }
+                    let created = self
+                        .devtools
+                        .call("Target.createTarget", params, None)
+                        .await?;
+                    let target = string(&created, "targetId")?;
+                    if !self.tab_order.iter().any(|id| id == &target) {
+                        self.tab_order.push(target.clone());
+                    }
+                    (target, true)
+                }
+            };
+            let tab = self.attach(target).await?;
+            *(if private {
+                &mut self.private_tab
+            } else {
+                &mut self.tab
+            }) = Some(tab.clone());
+            return Ok((tab, true, created_new));
+        }
+
         let last = if private {
             &self.private_tab
         } else {
@@ -817,10 +1106,10 @@ impl Browser {
             None => None,
         };
         if let (Some(tab), Some(page)) = (last, found) {
-            return Ok((tab.clone(), page.url == START_PAGE));
+            return Ok((tab.clone(), page.url == START_PAGE, false));
         }
-        let target = match (pages.first(), &context) {
-            (Some(page), None) => page.target.clone(),
+        let (target, created_new) = match (pages.first(), &context) {
+            (Some(page), None) => (page.target.clone(), false),
             _ => {
                 let mut params = json!({"url": START_PAGE, "newWindow": true});
                 if let Some(context) = &context {
@@ -830,7 +1119,11 @@ impl Browser {
                     .devtools
                     .call("Target.createTarget", params, None)
                     .await?;
-                string(&created, "targetId")?
+                let target = string(&created, "targetId")?;
+                if !self.tab_order.iter().any(|id| id == &target) {
+                    self.tab_order.push(target.clone());
+                }
+                (target, true)
             }
         };
         let on_start_page = pages
@@ -843,7 +1136,7 @@ impl Browser {
         } else {
             &mut self.tab
         }) = Some(tab.clone());
-        Ok((tab, on_start_page))
+        Ok((tab, on_start_page, created_new))
     }
 
     /// The browser's pages, in every window.
@@ -858,10 +1151,15 @@ impl Browser {
             .into_iter()
             .flatten()
             .filter(|t| t["type"] == "page")
+            .filter(|t| {
+                let url = t["url"].as_str().unwrap_or_default();
+                !url.starts_with("devtools://") && !url.starts_with("chrome-extension://")
+            })
             .map(|t| Page {
                 target: field(t, "targetId"),
                 context: field(t, "browserContextId"),
                 url: field(t, "url"),
+                title: field(t, "title"),
             })
             .collect())
     }
@@ -1351,6 +1649,72 @@ async fn load(
             }
             Ok(_) | Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => return Ok(LoadOutcome::TimedOut),
+        }
+    }
+}
+
+/// Picks the single tab entry matching `selector`, or returns an actionable
+/// error if none or multiple match.
+fn select_tab(
+    entries: Vec<(String, BrowserTab)>,
+    selector: &TabSelector,
+) -> Result<(String, BrowserTab), ScreenError> {
+    match selector {
+        TabSelector::Id(id) => {
+            let count = entries.len();
+            entries
+                .into_iter()
+                .find(|(_, tab)| tab.id == *id)
+                .ok_or_else(|| {
+                    ScreenError(format!(
+                        "no tab with id {id} (open tabs: 1..={count}); call `tabs` to see open tabs"
+                    ))
+                })
+        }
+        TabSelector::Match(query) => {
+            let needle = query.trim().to_ascii_lowercase();
+            let exact: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, tab))| {
+                    tab.title.to_ascii_lowercase() == needle
+                        || tab.url.to_ascii_lowercase() == needle
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let picked = if exact.len() == 1 {
+                exact
+            } else {
+                entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, tab))| {
+                        tab.title.to_ascii_lowercase().contains(&needle)
+                            || tab.url.to_ascii_lowercase().contains(&needle)
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            match picked.as_slice() {
+                [] => Err(ScreenError(format!(
+                    "no tab matches {query:?}; call `tabs` to see open tabs"
+                ))),
+                [only] => entries
+                    .into_iter()
+                    .nth(*only)
+                    .ok_or_else(|| ScreenError("matched tab disappeared".to_owned())),
+                many => {
+                    let summary: Vec<String> = many
+                        .iter()
+                        .filter_map(|&i| entries.get(i))
+                        .map(|(_, t)| format!("[{}] {:?}", t.id, t.title))
+                        .collect();
+                    Err(ScreenError(format!(
+                        "multiple tabs match {query:?}: {}. Pass `id` or a more specific `match`.",
+                        summary.join(", ")
+                    )))
+                }
+            }
         }
     }
 }

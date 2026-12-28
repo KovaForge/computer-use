@@ -29,6 +29,12 @@ impl Tool for OpenUrl {
                     "description": "Open it in a private window, without your session's \
                                     cookies. Default false.",
                 },
+                "new_tab": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Open the page in a new tab instead of replacing the \
+                                    current tab. Default false.",
+                },
                 "profile": {
                     "type": "string",
                     "description": "A saved browser profile the user made and told you the \
@@ -49,7 +55,8 @@ impl Tool for OpenUrl {
              cookies last until your session ends. With `profile`, it starts on a \
              profile the user saved instead, and what you sign in to is kept there. \
              With `private`, the page opens in a private window, which has none of \
-             them.",
+             them. Pass `new_tab: true` to open in a new tab without replacing the \
+             current tab.",
             schema,
         )
     }
@@ -74,9 +81,11 @@ impl Tool for OpenUrl {
         Box::pin(async move {
             let url = web_url(&args)?;
             let private = args::flag(&args, "private")?;
+            let new_tab = args::flag(&args, "new_tab")?;
             let page = WebPage {
                 url: url.clone(),
                 private,
+                new_tab,
                 profile: profile(&args)?,
                 lock: None,
             };

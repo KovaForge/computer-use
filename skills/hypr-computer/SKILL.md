@@ -22,7 +22,9 @@ accessibility controls over pixel guessing, and replaying saved workflows.
    step by step.
 2. **Web page?** Call `open_url` (loads, settles, and returns a screenshot by
    default). Pass `profile` on your **first** `open_url` if the user named a
-   saved browser profile; pass `private: true` for a private window.
+   saved browser profile; pass `private: true` for a private window; pass
+   `new_tab: true` to open in a new tab without replacing the current tab. Use
+   `tabs` and `tab` to inspect, switch, or close open tabs.
 3. **Native desktop app?** Call `launch_app` (`app`, optional `args`). It
    returns once the window opens; pass `screenshot: true` to inspect it in the
    same call, or follow with `controls` or `read_screen`.
@@ -37,7 +39,7 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 6. **Canvas, drawing, visual layout, or custom widgets?** Use `screenshot` +
    `batch` with `click`, `drag` (`points` for curves), and `key`.
 
-## Tool Cheat-Sheet (All 21 Tools)
+## Tool Cheat-Sheet (All 23 Tools)
 
 `shot` column = whether `screenshot` defaults to `true`, `false`, `always`, or
 `n/a` (not accepted).
@@ -45,7 +47,9 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 | Tool | Key parameters (types, defaults, limits) | shot |
 | --- | --- | --- |
 | `screenshot` | `{}` — returns 1280×800 PNG (read-only) | always |
-| `open_url` | `url`* (`http://` or `https://`), `private` (bool, `false`), `profile` (string, first page only), `screenshot` | `true` |
+| `open_url` | `url`* (`http://` or `https://`), `private` (bool, `false`), `new_tab` (bool, `false`), `profile` (string, first page only), `screenshot` | `true` |
+| `tabs` | `{}` — lists open browser tabs `[id] [active] "Title" url (private?)` with credentials/tokens redacted (read-only) | n/a |
+| `tab` | `id` (int `>=1` from `tabs`) or `match` (case-insensitive substring of title or URL), `action` (`switch` \| `close`, default `switch`), `screenshot` | `false` |
 | `launch_app` | `app`* (name on PATH or path), `args` (`string[]`), `screenshot` | `false` |
 | `controls` | `find` (case-insensitive substring), `role` (substring e.g. `button`, `text`, `link`), `limit` (`1..500`, default `150`) | n/a |
 | `read_screen` | `find` (case-insensitive substring), `context` (`0..10`, default `2`), `offset` (int `>=0`, default `0`), `max_chars` (`500..32000`, default `16000`) — visible accessibility text; skips passwords & filters to active modal (read-only) | n/a |
@@ -100,9 +104,12 @@ accessibility controls over pixel guessing, and replaying saved workflows.
   exact copied text from terminals like `foot` or apps without an accessibility
   tree, copy it and call `read_clipboard` (strictly isolated from the user's
   desktop clipboard).
-- **Multi-tab auto-tracking:** `target="_blank"` links and newly opened tabs are
-  tracked automatically by `controls`, `read_screen`, and `press_control`. Use
-  `ctrl+Tab` to switch tabs and `ctrl+w` to close the current tab.
+- **Multi-tab control:** Open another page without losing current page state via
+  `open_url(url, new_tab: true)`. Call `tabs` to list all open tabs (including
+  `target="_blank"` and private-window tabs) and `tab(id` or `match`,
+  optional `action: "switch" | "close"`, optional `screenshot: true`) instead of
+  blind `ctrl+Tab` + `screenshot` loops. `controls`, `read_screen`, and
+  `press_control` automatically track the active tab.
 - **Wait for async UI in one call (or inline in `batch`):** After triggering an
   AJAX search, spinner, SPA route change, or CLI build, call `wait_for` (`text`,
   `text_gone`, `control`, `control_gone`, `url_contains`, `screen_change`,

@@ -34,6 +34,8 @@ mod run_workflow;
 mod save_workflow;
 mod screenshot;
 mod scroll;
+mod tab;
+mod tabs;
 mod r#type;
 mod wait_for;
 

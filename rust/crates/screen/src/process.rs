@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use domain::SessionId;
 use ports::{
-    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, DownloadInfo, InputGate,
-    Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess,
-    Screens, UserInput, ViewNotice, WaitCondition, WaitOutcome, WebPage,
+    Action, AppCommand, BoxFuture, BrowserTab, Control, ControlTarget, CropPatch, DownloadInfo,
+    InputGate, Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError,
+    ScreenProcess, Screens, TabSelector, UserInput, ViewNotice, WaitCondition, WaitOutcome,
+    WebPage,
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -687,6 +688,18 @@ impl Screen for ScreenChild {
         Box::pin(self.until_teardown(self.open_web_page(page, &Open)))
     }
 
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<BrowserTab>, ScreenError>> {
+        Box::pin(self.until_teardown(self.list_browser_tabs()))
+    }
+
+    fn switch_tab(
+        &self,
+        selector: TabSelector,
+        close: bool,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        Box::pin(self.until_teardown(self.switch_browser_tab(selector, close, &Open)))
+    }
+
     fn front_app(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async move { self.apps.of(self.status().await.ok()?.front?) })
     }
@@ -860,6 +873,18 @@ impl ScreenProcess for ScreenChild {
     ) -> BoxFuture<'_, Result<OpenedPage, ScreenError>> {
         Box::pin(async move {
             self.until_teardown(self.open_web_page(page, gate.as_ref()))
+                .await
+        })
+    }
+
+    fn switch_tab_gated(
+        &self,
+        selector: TabSelector,
+        close: bool,
+        gate: Arc<dyn InputGate>,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        Box::pin(async move {
+            self.until_teardown(self.switch_browser_tab(selector, close, gate.as_ref()))
                 .await
         })
     }
