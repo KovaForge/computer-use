@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use domain::SessionId;
 use ports::{
     Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, InputGate, Launched,
-    OpenedPage, Png, PressedControl, Screen, ScreenError, ScreenProcess, Screens, UserInput,
-    ViewNotice, WebPage,
+    OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess, Screens,
+    UserInput, ViewNotice, WebPage,
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -620,7 +620,14 @@ impl Screen for ScreenChild {
     }
 
     fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
-        Box::pin(self.read_screen_text())
+        Box::pin(async move { self.read_screen_text(&ReadTextQuery::default()).await })
+    }
+
+    fn read_text_query<'a>(
+        &'a self,
+        query: &'a ReadTextQuery,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        Box::pin(self.read_screen_text(query))
     }
 
     fn press_control(

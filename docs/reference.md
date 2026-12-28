@@ -134,6 +134,7 @@ These are the tools your agent gets. All work on its own screen. Coordinates are
 | `scroll` | `x`, `y`, `direction`, `amount` | Turns the wheel at a point. `direction` is `down` (default), `up`, `left` or `right`. `amount` is 1 to 50 notches, default 3 |
 | `drag` | `x1`, `y1`, `x2`, `y2` | Presses the left button at one point, moves to the other and releases |
 | `open_url` | `url`, `private`, `profile` | Opens an `http://` or `https://` page in the screen's browser. Returns once it has loaded and painted, or says it was still loading. See below |
+| `read_screen` | `find`, `context`, `offset`, `max_chars` | Reads visible text of the front app or web page via accessibility (skips password fields and respects active modal dialogs). See below |
 | `batch` | `steps`, `screenshot` | Runs 1 to 50 input steps in one call. See below |
 | `save_workflow` | `name`, `description`, `from_step`, `fixed`, `secret`, `inputs` | Saves the session's recorded steps as a named workflow that `run_workflow` can run again. See below |
 | `run_workflow` | `name`, `inputs` | Replays a saved workflow's steps, with its inputs filled in, and ends with a screenshot. See below |
@@ -151,6 +152,10 @@ Apps are told to use Wayland: `XDG_SESSION_TYPE`, `GDK_BACKEND`, `QT_QPA_PLATFOR
 - `profile` names a [saved profile](#saved-profiles) you made. It applies only to the session's first page: a session keeps one profile, saved or fresh, until it ends. Any other call that names a different one is refused, and says why.
 - Only `http` and `https` URLs with a host are accepted. `file:`, `javascript:` and the like are refused before a browser starts.
 - The browser fetches the page itself, through the daemon's proxy.
+
+**`read_screen`** reads visible accessibility text from the front app or web page without taking a screenshot, marked `readOnlyHint` in `tools/list`. It skips password/secret fields and filters to the topmost active `aria-modal="true"` or `<dialog>` modal when one is open.
+- `find` filters case-insensitively by substring over lines and returns matching lines with `context` surrounding lines (0 to 10, default 2), merging overlapping ranges and separating disjoint blocks with `---` (or `No lines matching "..."` when nothing matches).
+- `offset` (default 0) and `max_chars` (500 to 32000, default 16000) slice output on UTF-8 character boundaries. When clipped, a `[showing chars X..Y of Z; pass find or offset to read more]` footer is appended; short screens returned with `{}` include no footer.
 
 **`batch`.** Each step is an object whose `action` is `click`, `move`, `type`, `key`, `scroll` or `drag`, with that tool's own arguments, for example `{"action": "type", "text": "Ada"}`.
 - All steps are checked before any runs. A bad step is an error that names it.

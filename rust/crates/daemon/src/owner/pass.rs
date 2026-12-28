@@ -16,7 +16,7 @@ use domain::profiles::ProfileName;
 use domain::stop::{Effect, Event};
 use ports::{
     Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, InputGate, Launched,
-    OpenedPage, Png, PressedControl, Screen, ScreenError, ScreenProcess, WebPage,
+    OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess, WebPage,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -272,6 +272,18 @@ impl Screen for Pass {
                 return Err(self.refused());
             }
             self.screen.read_text().await
+        })
+    }
+
+    fn read_text_query<'a>(
+        &'a self,
+        query: &'a ReadTextQuery,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.read_text_query(query).await
         })
     }
 

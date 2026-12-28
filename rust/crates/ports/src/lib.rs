@@ -202,6 +202,133 @@ pub struct PressedControl {
     pub canonical_name: Option<String>,
 }
 
+/// Search and pagination options for [`Screen::read_text_query`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadTextQuery {
+    /// Case-insensitive substring filter over lines.
+    pub find: Option<String>,
+    /// Surrounding lines to include around each `find` match (`0..=10`).
+    pub context: usize,
+    /// Character offset into the text (`0` = start).
+    pub offset: usize,
+    /// Maximum characters to return.
+    pub max_chars: usize,
+}
+
+impl ReadTextQuery {
+    pub const DEFAULT_CONTEXT: usize = 2;
+    pub const MAX_CONTEXT: usize = 10;
+    pub const DEFAULT_MAX_CHARS: usize = 16_000;
+    pub const MIN_MAX_CHARS: usize = 500;
+    pub const MAX_MAX_CHARS: usize = 32_000;
+}
+
+impl Default for ReadTextQuery {
+    fn default() -> Self {
+        Self {
+            find: None,
+            context: Self::DEFAULT_CONTEXT,
+            offset: 0,
+            max_chars: Self::DEFAULT_MAX_CHARS,
+        }
+    }
+}
+
+/// Filters and/or paginates `full_text` according to `query`, safely on UTF-8
+/// character boundaries.
+///
+/// - When `query.find` is non-empty, performs a case-insensitive substring
+///   match over lines, returning matching lines plus up to `query.context`
+///   surrounding lines on each side (merging overlapping or adjacent ranges
+///   and separating disjoint ranges with `---`), or `No lines matching "..."`.
+/// - Slices by `query.offset` and `query.max_chars` (counted in Unicode scalar
+///   values), appending `[showing chars X..Y of Z; pass find or offset to read more]`
+///   only when clipped.
+/// - Preserves `full_text` verbatim when called with default options on text
+///   that fits within `max_chars`.
+pub fn apply_read_text_query(full_text: &str, query: &ReadTextQuery) -> String {
+    let body = if let Some(needle) = query.find.as_deref().filter(|s| !s.trim().is_empty()) {
+        let lines: Vec<&str> = full_text.lines().collect();
+        let needle_lc = needle.to_lowercase();
+        let context = query.context.min(ReadTextQuery::MAX_CONTEXT);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if line.to_lowercase().contains(&needle_lc) {
+                let start = idx.saturating_sub(context);
+                let end = idx
+                    .saturating_add(context)
+                    .saturating_add(1)
+                    .min(lines.len());
+                if let Some(last) = ranges.last_mut()
+                    && start <= last.1
+                {
+                    last.1 = last.1.max(end);
+                } else {
+                    ranges.push((start, end));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return format!("No lines matching {needle:?}.");
+        }
+        let mut out = String::new();
+        for (block_idx, (start, end)) in ranges.into_iter().enumerate() {
+            if block_idx > 0 {
+                out.push_str("\n---\n");
+            }
+            if let Some(slice) = lines.get(start..end) {
+                for (line_idx, line) in slice.iter().enumerate() {
+                    if line_idx > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(line);
+                }
+            }
+        }
+        out
+    } else {
+        full_text.to_owned()
+    };
+
+    slice_with_footer(&body, query.offset, query.max_chars)
+}
+
+fn slice_with_footer(text: &str, offset: usize, max_chars: usize) -> String {
+    let mut total_chars = 0usize;
+    let mut start_byte = None;
+    let mut end_byte = None;
+    let end_target = offset.saturating_add(max_chars);
+
+    for (byte_idx, _) in text.char_indices() {
+        if total_chars == offset {
+            start_byte = Some(byte_idx);
+        }
+        if total_chars == end_target {
+            end_byte = Some(byte_idx);
+        }
+        total_chars += 1;
+    }
+
+    let start = offset.min(total_chars);
+    let end = end_target.min(total_chars);
+    let start_byte = start_byte.unwrap_or(text.len());
+    let end_byte = end_byte.unwrap_or(text.len());
+    let slice = text.get(start_byte..end_byte).unwrap_or("");
+
+    if start == 0 && end == total_chars {
+        return slice.to_owned();
+    }
+
+    let footer = format!(
+        "[showing chars {start}..{end} of {total_chars}; pass find or offset to read more]"
+    );
+    if slice.is_empty() {
+        footer
+    } else {
+        format!("{slice}\n{footer}")
+    }
+}
+
 /// A square 8-bit RGBA crop read directly from a screen's framebuffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CropPatch {
@@ -279,6 +406,19 @@ pub trait Screen: Send + Sync {
     /// when the front app exposes no accessibility tree.
     fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
         Box::pin(async { Ok(None) })
+    }
+    /// Reads visible text of the front window filtered and/or paginated by
+    /// `query`; `Ok(None)` when the front app exposes no accessibility tree.
+    fn read_text_query<'a>(
+        &'a self,
+        query: &'a ReadTextQuery,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        Box::pin(async move {
+            Ok(self
+                .read_text()
+                .await?
+                .map(|text| apply_read_text_query(&text, query)))
+        })
     }
     /// Presses or fills an accessibility control of the front window.
     fn press_control(

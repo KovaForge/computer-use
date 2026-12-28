@@ -29,8 +29,10 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 4. **Forms, buttons, links, menus?** Call `controls` (filter with `find` or
    `role`), then fill/click the whole form in one `batch` of `press_control`
    steps.
-5. **Reading text only?** Call `read_screen` (accessibility text, no image
-   overhead). If the app publishes no accessibility tree, fall back to
+5. **Reading or searching text?** Call `read_screen` (accessibility text, no
+   image overhead). On long pages or tables, pass `find` (with optional
+   `context`) to jump straight to matching lines, or `offset`/`max_chars` to
+   paginate. If the app publishes no accessibility tree, fall back to
    `screenshot`.
 6. **Canvas, drawing, visual layout, or custom widgets?** Use `screenshot` +
    `batch` with `click`, `drag` (`points` for curves), and `key`.
@@ -46,7 +48,7 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 | `open_url` | `url`* (`http://` or `https://`), `private` (bool, `false`), `profile` (string, first page only), `screenshot` | `true` |
 | `launch_app` | `app`* (name on PATH or path), `args` (`string[]`) | n/a |
 | `controls` | `find` (case-insensitive substring), `role` (substring e.g. `button`, `text`, `link`), `limit` (`1..500`, default `150`) | n/a |
-| `read_screen` | `{}` — visible accessibility text; skips password fields (read-only) | n/a |
+| `read_screen` | `find` (case-insensitive substring), `context` (`0..10`, default `2`), `offset` (int `>=0`, default `0`), `max_chars` (`500..32000`, default `16000`) — visible accessibility text; skips passwords & filters to active modal (read-only) | n/a |
 | `press_control` | `id` (int `>=1` from `controls`) or `name` (case-insensitive string), `text` (string, `""` clears; refused on passwords), `enter` (bool, `false`), `screenshot` | `false` |
 | `release_screen` | `{}` — release your Workspace 10 live-view slot when done so waiting agents can be shown (read-only, idempotent) | n/a |
 | `click` | `x`*, `y`* (non-negative ints), `button` (`left`\|`right`\|`middle`, `left`), `count` (`1..3`, `1`), `screenshot` | `false` |
@@ -72,6 +74,12 @@ accessibility controls over pixel guessing, and replaying saved workflows.
   or value, edit `contenteditable` fields, or interact inside same-origin
   `<iframe>`s, then click Submit or pass `enter: true`). Do not click-and-type
   field by field.
+- **Search long pages & tables in 1 call:** Use `read_screen(find=...,
+  context=...)` to jump straight to matching rows past the 16 KB default
+  window instead of scrolling and taking screenshots, or paginate with
+  `offset` and `max_chars` when a `[showing chars X..Y of Z; ...]` footer
+  appears. `read_screen` also respects active `aria-modal` / `<dialog>`
+  overlays just like `controls`.
 - **Rich text works natively:** `type` and `press_control(text=...)` handle `$`,
   backticks, Unicode, and emoji directly — no clipboard workaround needed.
 - **Multi-tab auto-tracking:** `target="_blank"` links and newly opened tabs are

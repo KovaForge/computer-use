@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use domain::limits::is_browser;
 use ports::{
-    Action, Button, Control, ControlTarget, InputGate, Point, PressedControl, ScreenError,
+    Action, Button, Control, ControlTarget, InputGate, Point, PressedControl, ReadTextQuery,
+    ScreenError, apply_read_text_query,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -37,7 +38,7 @@ const MAX_CDP_SCAN_NODES: usize = 5000;
 const MAX_ATSPI_NODES: usize = 1500;
 const MAX_DEPTH: usize = 32;
 const MAX_VALUE_CHARS: usize = 160;
-const MAX_READ_BYTES: usize = 16 * 1024;
+const MAX_COLLECT_BYTES: usize = 256 * 1024;
 const MAX_CDP_BOUNDS: usize = 80;
 
 // AT-SPI2 state bits & role codes (atspi-constants.h).
@@ -326,12 +327,15 @@ impl ScreenChild {
         Ok(Some(filtered))
     }
 
-    pub(crate) async fn read_screen_text(&self) -> Result<Option<String>, ScreenError> {
+    pub(crate) async fn read_screen_text(
+        &self,
+        query: &ReadTextQuery,
+    ) -> Result<Option<String>, ScreenError> {
         if let Some((devtools, tab)) = self.front_browser_tab().await?
             && let Some(snap) = self.cdp_ax_snapshot(&devtools, &tab).await
         {
             let lines = cdp_read_text_from_snapshot(&snap);
-            return Ok(format_lines(lines));
+            return Ok(collect_full_text(lines).map(|text| apply_read_text_query(&text, query)));
         }
         let Some((conn, app_bus, app_path)) = self.front_accessible().await? else {
             return Ok(None);
@@ -339,7 +343,7 @@ impl ScreenChild {
         let lines = timeout(WALK_TIMEOUT, collect_text(&conn, app_bus, app_path))
             .await
             .unwrap_or_default();
-        Ok(format_lines(lines))
+        Ok(collect_full_text(lines).map(|text| apply_read_text_query(&text, query)))
     }
 
     pub(crate) async fn press_a11y_control(
@@ -1915,6 +1919,7 @@ fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
     let pw_labels = &snap.pw_labels;
     let mut lines: Vec<String> = Vec::new();
     let mut seen_backend_ids = HashSet::new();
+    let mut total_bytes = 0usize;
     for frame in snap.trees.iter() {
         let Some(root) = frame.nodes.first() else {
             continue;
@@ -1924,9 +1929,14 @@ fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
             .iter()
             .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
             .collect();
-        let mut stack = vec![root];
+        let active_modal = cdp_topmost_active_modal(root, &by_id);
+        let scan_root = active_modal.unwrap_or(root);
+        let mut stack = vec![scan_root];
         let mut seen_nodes = HashSet::new();
         while let Some(node) = stack.pop() {
+            if total_bytes >= MAX_COLLECT_BYTES {
+                break;
+            }
             let Some(nid) = node["nodeId"].as_str().filter(|id| seen_nodes.insert(*id)) else {
                 continue;
             };
@@ -1957,6 +1967,7 @@ fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
                         .is_none_or(|bid| seen_backend_ids.insert(bid));
                     if !name.is_empty() && !name.chars().all(|c| c == '•') {
                         if unique && lines.last().map(String::as_str) != Some(name.as_str()) {
+                            total_bytes = total_bytes.saturating_add(name.len() + 1);
                             lines.push(name);
                         }
                         if is_self_labeled {
@@ -1972,6 +1983,13 @@ fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
                     }
                 }
             }
+        }
+        if total_bytes >= MAX_COLLECT_BYTES {
+            break;
+        }
+        if !frame.is_child && active_modal.is_some() {
+            // An active modal dialog in the main document occludes background child frames.
+            break;
         }
     }
     lines
@@ -2420,18 +2438,34 @@ fn role_matches(control_role: &str, filter: &str) -> bool {
     )
 }
 
-fn format_lines(lines: Vec<String>) -> Option<String> {
+fn collect_full_text(lines: Vec<String>) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
     let mut out = String::new();
     for line in lines {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        if out.len() + line.len() > MAX_READ_BYTES {
-            out.push_str("… (truncated)");
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + line.len() > MAX_COLLECT_BYTES {
+            let budget = MAX_COLLECT_BYTES.saturating_sub(out.len() + sep);
+            if budget > 0 {
+                if sep == 1 {
+                    out.push('\n');
+                }
+                let mut end = 0;
+                for (idx, ch) in line.char_indices() {
+                    if idx + ch.len_utf8() > budget {
+                        break;
+                    }
+                    end = idx + ch.len_utf8();
+                }
+                if let Some(prefix) = line.get(..end) {
+                    out.push_str(prefix);
+                }
+            }
             break;
+        }
+        if sep == 1 {
+            out.push('\n');
         }
         out.push_str(&line);
     }
