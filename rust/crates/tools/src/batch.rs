@@ -10,7 +10,7 @@ use crate::registry::{CallError, Guard, Tool, ToolOutput, ToolSpec};
 pub struct Batch;
 
 /// The tools a step can be.
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 8] = [
     "click",
     "move",
     "type",
@@ -18,6 +18,7 @@ const ACTIONS: [&str; 7] = [
     "scroll",
     "drag",
     "press_control",
+    "wait_for",
 ];
 
 /// The most steps one batch takes.
@@ -46,7 +47,8 @@ impl Tool for Batch {
                                     the tool, and its other members are that tool's own \
                                     arguments, e.g. {\"action\": \"click\", \"x\": 640, \"y\": \
                                     400}, {\"action\": \"type\", \"text\": \"Ada\"}, \
-                                    {\"action\": \"press_control\", \"name\": \"Save\"}.",
+                                    {\"action\": \"press_control\", \"name\": \"Save\"}, \
+                                    {\"action\": \"wait_for\", \"text\": \"Saved\"}.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -62,11 +64,13 @@ impl Tool for Batch {
         ToolSpec::new(
             "batch",
             "Do several actions on your screen in one call, in order: click, move, \
-             type, key, scroll, drag or press_control, each step with its tool's own \
-             arguments. Use it whenever you know the next steps without looking in \
-             between: filling in a form, typing then pressing a key, or going through \
-             a menu. Stops at the first step that fails and says which. Ends with a \
-             screenshot after the last step (`screenshot: false` leaves it out).",
+             type, key, scroll, drag, press_control or wait_for, each step with its \
+             tool's own arguments. Use it whenever you know the next steps without \
+             looking in between: filling in a form, typing then pressing a key, \
+             waiting for an async UI update before the next step, or going through \
+             a menu. Stops at the first step that fails (or a wait_for that times \
+             out) and says which. Ends with a screenshot after the last step \
+             (`screenshot: false` leaves it out).",
             schema,
         )
     }
@@ -94,7 +98,9 @@ impl Tool for Batch {
             while let Some((idx, step)) = iter.next() {
                 let n = idx + 1;
                 let fast = match iter.peek().map(|(_, next)| next.action) {
-                    Some(next) if matches!(step.action, "drag" | "move") => next != "press_control",
+                    Some(next) if matches!(step.action, "drag" | "move") => {
+                        !matches!(next, "press_control" | "wait_for")
+                    }
                     Some("key") if step.action == "key" && !may_navigate_key(&step.args) => true,
                     Some(_)
                         if step.action == "press_control" && is_fast_press_control(&step.args) =>
@@ -113,7 +119,9 @@ impl Tool for Batch {
                 };
                 let text = output.joined_text().replace('\n', " ");
                 lines.push(format!("Step {n} ({}): {text}", step.action));
-                if output.is_error {
+                let failed = output.is_error
+                    || (step.action == "wait_for" && crate::wait_for::timed_out(&text));
+                if failed {
                     let left = total - n;
                     if left > 0 {
                         let (plural, verb) = if left == 1 {
@@ -250,6 +258,14 @@ async fn check(guard: &Guard<'_>, n: usize, step: &Step) -> Result<(), CallError
         return Err(invalid(format!(
             "step {n} (press_control): pass `id` or `name` to pick a control"
         )));
+    }
+    if step.action == "wait_for" {
+        return crate::wait_for::parse_condition(&step.args)
+            .map(|_| ())
+            .map_err(|e| match e {
+                CallError::InvalidArguments(why) => invalid(format!("step {n} (wait_for): {why}")),
+                other => other,
+            });
     }
     match tool.call(&Nothing, step.args.clone()).await {
         Err(CallError::InvalidArguments(why)) => {

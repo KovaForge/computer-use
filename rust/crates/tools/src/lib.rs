@@ -33,6 +33,7 @@ mod save_workflow;
 mod screenshot;
 mod scroll;
 mod r#type;
+mod wait_for;
 
 pub use mismatch::{differing, looks_same};
 pub use recording::{RecordedStep, Recording, Reference};

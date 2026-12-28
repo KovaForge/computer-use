@@ -139,11 +139,12 @@ These are the tools your agent gets. All work on its own screen. Coordinates are
 | `press_control` | `id` or `name`, `text`, `files`, `enter`, `screenshot` | Presses a control, fills an editable field (`text`), or uploads local file(s) (`files`) to a browser `<input type="file">` in one call |
 | `release_screen` | none | Releases your Workspace 10 live-view slot without ending the session (read-only) |
 | `downloads` | `wait_ms` | Lists tracked browser downloads with filename, state, bytes, and readable local `path` on disk; optionally waits up to `wait_ms` (0..30000) for in-flight downloads to finish (read-only) |
+| `wait_for` | `text`, `text_gone`, `control`, `control_gone`, `url_contains`, `screen_change`, `timeout_ms`, `screenshot` | Waits until all given UI, URL, or screen conditions hold or `timeout_ms` elapses (500 to 30000 ms, default 5000). Read-only. See below |
 | `batch` | `steps`, `screenshot` | Runs 1 to 50 input steps in one call. See below |
 | `save_workflow` | `name`, `description`, `from_step`, `fixed`, `secret`, `inputs` | Saves the session's recorded steps as a named workflow that `run_workflow` can run again. See below |
 | `run_workflow` | `name`, `inputs` | Replays a saved workflow's steps, with its inputs filled in, and ends with a screenshot. See below |
 
-Read-only tools (`screenshot`, `controls`, `read_screen`, `release_screen`, and `downloads`) are marked `readOnlyHint: true` in `tools/list`. `click` returns once the app has drawn its response, so the next screenshot shows it.
+Read-only tools (`screenshot`, `controls`, `read_screen`, `release_screen`, `downloads`, and `wait_for`) are marked `readOnlyHint: true` in `tools/list`. `click` returns once the app has drawn its response, so the next screenshot shows it.
 
 **File uploads and browser downloads.**
 - Pass `files` (a non-empty list of absolute paths to existing regular files, mutually exclusive with `text`) to `press_control` targeting a browser `<input type="file">` control to attach files in one call without opening a GUI file chooser. The action log keeps only the file count and basenames, never full directory paths.
@@ -165,9 +166,16 @@ Apps are told to use Wayland: `XDG_SESSION_TYPE`, `GDK_BACKEND`, `QT_QPA_PLATFOR
 - `find` filters case-insensitively by substring over lines and returns matching lines with `context` surrounding lines (0 to 10, default 2), merging overlapping ranges and separating disjoint blocks with `---` (or `No lines matching "..."` when nothing matches).
 - `offset` (default 0) and `max_chars` (500 to 32000, default 16000) slice output on UTF-8 character boundaries. When clipped, a `[showing chars X..Y of Z; pass find or offset to read more]` footer is appended; short screens returned with `{}` include no footer.
 
-**`batch`.** Each step is an object whose `action` is `click`, `move`, `type`, `key`, `scroll`, `drag` or `press_control`, with that tool's own arguments, for example `{"action": "type", "text": "Ada"}` or `{"action": "press_control", "id": 3, "text": "Ada"}`.
+**`wait_for`.** Waits for asynchronous UI updates (AJAX results, spinners clearing, SPA route transitions, or new frames) in a single bounded call instead of polling across turns.
+- At least one condition is required: `text` / `text_gone` (case-insensitive substring in visible accessibility text), `control` / `control_gone` (case-insensitive substring in an interactive control's name or non-secret value), `url_contains` (case-insensitive substring of the active browser tab's URL), or `screen_change: true` (a new compositor frame or front window change). When several conditions are given, all must hold simultaneously.
+- Password field values are never matched by `text` or `control`.
+- `timeout_ms` is 500 to 30000 ms (default 5000). A timeout returns a concise summary (not an error); pass `screenshot: true` (default `false`) to include a screenshot after either a match or a timeout.
+- Read-only (`readOnlyHint: true`), so it works under `allow --read-only` and app limits. `hypr-computer stop` cancels an in-progress wait immediately.
+- Can also be used as a step inside `batch` (without per-step `screenshot`) to chain input, waiting, and follow-up actions in one call.
+
+**`batch`.** Each step is an object whose `action` is `click`, `move`, `type`, `key`, `scroll`, `drag`, `press_control` or `wait_for`, with that tool's own arguments, for example `{"action": "type", "text": "Ada"}`, `{"action": "press_control", "id": 3, "text": "Ada"}` or `{"action": "wait_for", "text": "Saved"}`.
 - All steps are checked before any runs. A bad step is an error that names it.
-- Steps run in order and stop at the first that fails. The result says which failed and how many steps weren't run.
+- Steps run in order and stop at the first that fails (including a `wait_for` step that times out). The result says which failed and how many steps weren't run.
 - Intermediate non-submitting `press_control` text fills (`text` given and `enter` not `true`) run on the fast path, skipping full post-step settle and navigation watches until the final or submitting step, while preserving all password, limit, stop and recording checks.
 - Each step is checked by your limits and the stop switch, and logged, as a call of its own. A limit set or a stop made during a batch takes effect at the next step.
 - Ends with a screenshot of the screen after the last step by default (`screenshot: false` leaves it out), if every step worked.

@@ -14,7 +14,7 @@ use domain::SessionId;
 use ports::{
     Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, DownloadInfo, InputGate,
     Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess,
-    Screens, UserInput, ViewNotice, WebPage,
+    Screens, UserInput, ViewNotice, WaitCondition, WaitOutcome, WebPage,
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -704,6 +704,13 @@ impl Screen for ScreenChild {
     fn downloads(&self, wait: Duration) -> BoxFuture<'_, Result<Vec<DownloadInfo>, ScreenError>> {
         Box::pin(self.list_downloads(wait, &Open))
     }
+
+    fn wait_for(
+        &self,
+        condition: WaitCondition,
+    ) -> BoxFuture<'_, Result<WaitOutcome, ScreenError>> {
+        Box::pin(self.until_teardown(self.wait_for_condition(condition, &Open)))
+    }
 }
 
 impl ScreenProcess for ScreenChild {
@@ -839,6 +846,14 @@ impl ScreenProcess for ScreenChild {
         gate: &'a dyn InputGate,
     ) -> BoxFuture<'a, Result<Vec<DownloadInfo>, ScreenError>> {
         Box::pin(self.list_downloads(wait, gate))
+    }
+
+    fn wait_for_gated<'a>(
+        &'a self,
+        condition: WaitCondition,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<WaitOutcome, ScreenError>> {
+        Box::pin(self.until_teardown(self.wait_for_condition(condition, gate)))
     }
 
     fn user_input(&self) -> BoxFuture<'_, Option<UserInput>> {

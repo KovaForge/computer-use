@@ -439,6 +439,13 @@ impl ScreenChild {
         folder.ok_or_else(|| ScreenError(format!("there is no profile {name}")))
     }
 
+    /// The active browser tab's URL, read cheaply without touching the DOM.
+    pub(crate) async fn active_browser_url(&self) -> Option<String> {
+        let mut guard = self.browser.lock().await;
+        let browser = guard.as_mut()?;
+        browser.active_tab_url().await
+    }
+
     /// Closes the browser if it runs on a saved profile, as a user closes
     /// it, so that it writes its cookies; waits a while for it to exit.
     pub(crate) async fn close_saved_browser(&self) {
@@ -545,6 +552,36 @@ impl Browser {
             .or(self.tab.as_ref())
             .or(self.private_tab.as_ref())?;
         Some((self.devtools.clone(), tab.clone()))
+    }
+
+    /// The URL of the active browser tab, read cheaply from `Target.getTargets`.
+    pub(crate) async fn active_tab_url(&mut self) -> Option<String> {
+        if self.devtools.closed() {
+            return None;
+        }
+        let pages = self.pages().await.ok()?;
+        if pages.is_empty() {
+            return None;
+        }
+        if let [only] = pages.as_slice() {
+            return Some(only.url.clone());
+        }
+        let active_target = if let Some((_, tab, _)) = self.sync_active_tab().await {
+            Some(tab.target)
+        } else {
+            self.active.as_ref().map(|t| t.target.clone())
+        };
+        if let Some(target) = active_target {
+            if let Some(page) = pages.iter().find(|p| p.target == target) {
+                return Some(page.url.clone());
+            }
+            if let Ok(fresh) = self.pages().await
+                && let Some(page) = fresh.iter().find(|p| p.target == target)
+            {
+                return Some(page.url.clone());
+            }
+        }
+        pages.first().map(|p| p.url.clone())
     }
 
     /// The open JavaScript dialog on `session`, if one is currently open.

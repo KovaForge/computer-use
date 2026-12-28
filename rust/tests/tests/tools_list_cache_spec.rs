@@ -223,6 +223,7 @@ fn the_tools_keep_their_names_and_order() {
             "press_control",
             "release_screen",
             "downloads",
+            "wait_for",
             "batch"
         ]
     );

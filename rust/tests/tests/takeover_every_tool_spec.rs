@@ -59,6 +59,7 @@ fn arguments(w: &World, tool: &str) -> Value {
         "save_workflow" => json!({"name": "saved", "description": "Does what the tools did."}),
         // A workflow `save_move_workflow` made before the first call.
         "run_workflow" | "forget_workflow" => json!({"name": REPLAYED}),
+        "wait_for" => json!({"text_gone": "__nonexistent__", "timeout_ms": 500}),
         _ => json!({}),
     }
 }

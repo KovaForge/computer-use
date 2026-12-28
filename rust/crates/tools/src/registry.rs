@@ -18,7 +18,7 @@ use crate::settle::Settle;
 use crate::{
     batch, click, controls, downloads, drag, forget_workflow, key, launch_app, r#move, open_url,
     press_control, read_screen, release_screen, run_workflow, save_workflow, screenshot, scroll,
-    r#type,
+    r#type, wait_for,
 };
 
 /// Every tool, one line each: `&screenshot::Screenshot,`. A tool's file is
@@ -41,6 +41,7 @@ const TOOLS: &[&dyn Tool] = &[
     &press_control::PressControl,
     &release_screen::ReleaseScreen,
     &downloads::Downloads,
+    &wait_for::WaitFor,
     &batch::Batch,
 ];
 

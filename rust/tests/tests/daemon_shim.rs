@@ -40,6 +40,7 @@ fn handshake_then_the_tool_list() {
             "press_control",
             "release_screen",
             "downloads",
+            "wait_for",
             "batch"
         ]
     );

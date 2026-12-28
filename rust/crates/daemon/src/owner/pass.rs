@@ -17,7 +17,7 @@ use domain::stop::{Effect, Event};
 use ports::{
     Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, DownloadInfo, InputGate,
     Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess,
-    WebPage,
+    WaitCondition, WaitOutcome, WebPage,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -367,6 +367,23 @@ impl Screen for Pass {
             let gate = Arc::new(Stop(self.stop.clone()));
             self.unless_stopped(async move { screen.downloads_gated(wait, gate.as_ref()).await })
                 .await
+        })
+    }
+
+    fn wait_for(
+        &self,
+        condition: WaitCondition,
+    ) -> BoxFuture<'_, Result<WaitOutcome, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            let gate = Arc::new(Stop(self.stop.clone()));
+            self.unless_stopped(
+                async move { screen.wait_for_gated(condition, gate.as_ref()).await },
+            )
+            .await
         })
     }
 

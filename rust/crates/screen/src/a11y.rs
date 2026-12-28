@@ -351,15 +351,22 @@ impl ScreenChild {
         Ok(Some(filtered))
     }
 
-    pub(crate) async fn read_screen_text(
-        &self,
-        query: &ReadTextQuery,
-    ) -> Result<Option<String>, ScreenError> {
+    /// Lists interactive accessibility controls of the front window without
+    /// resolving per-control CDP screen bounds (fast path for `wait_for`).
+    pub(crate) async fn controls_snapshot(&self) -> Result<Option<Vec<Control>>, ScreenError> {
+        let Some((_, _, _, entries)) = self.scan_controls().await? else {
+            return Ok(None);
+        };
+        Ok(Some(entries.into_iter().map(|e| e.control).collect()))
+    }
+
+    /// Reads the full, unclipped visible accessibility text of the front window.
+    pub(crate) async fn read_screen_full_text(&self) -> Result<Option<String>, ScreenError> {
         if let Some((devtools, tab)) = self.front_browser_tab().await?
             && let Some(snap) = self.cdp_ax_snapshot(&devtools, &tab).await
         {
             let lines = cdp_read_text_from_snapshot(&snap);
-            return Ok(collect_full_text(lines).map(|text| apply_read_text_query(&text, query)));
+            return Ok(collect_full_text(lines));
         }
         let Some((conn, app_bus, app_path)) = self.front_accessible().await? else {
             return Ok(None);
@@ -367,7 +374,17 @@ impl ScreenChild {
         let lines = timeout(WALK_TIMEOUT, collect_text(&conn, app_bus, app_path))
             .await
             .unwrap_or_default();
-        Ok(collect_full_text(lines).map(|text| apply_read_text_query(&text, query)))
+        Ok(collect_full_text(lines))
+    }
+
+    pub(crate) async fn read_screen_text(
+        &self,
+        query: &ReadTextQuery,
+    ) -> Result<Option<String>, ScreenError> {
+        Ok(self
+            .read_screen_full_text()
+            .await?
+            .map(|text| apply_read_text_query(&text, query)))
     }
 
     async fn resolve_a11y_target(
@@ -2812,7 +2829,7 @@ async fn collect_text(
 // Shared Matching, Formatting & D-Bus Helpers
 // ---------------------------------------------------------------------------
 
-fn normalize_ws(s: &str) -> String {
+pub(crate) fn normalize_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut pending_space = false;
     for ch in s.chars() {

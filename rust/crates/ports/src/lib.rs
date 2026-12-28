@@ -372,6 +372,51 @@ pub struct CropPatch {
     pub rgba: Vec<u8>,
 }
 
+/// What [`Screen::wait_for`] waits for on the agent's screen.
+///
+/// At least one condition is set; when several are set, all must hold
+/// simultaneously for the wait to match.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitCondition {
+    /// Wait until visible accessibility text contains this substring (case-insensitive).
+    pub text: Option<String>,
+    /// Wait until visible accessibility text no longer contains this substring (case-insensitive).
+    pub text_gone: Option<String>,
+    /// Wait until an interactive accessibility control matches this name/value substring (case-insensitive).
+    pub control: Option<String>,
+    /// Wait until no interactive accessibility control matches this name/value substring (case-insensitive).
+    pub control_gone: Option<String>,
+    /// Wait until the active browser tab's URL contains this substring (case-insensitive).
+    pub url_contains: Option<String>,
+    /// Wait until the compositor draws a new frame or the front window changes.
+    pub screen_change: bool,
+    /// Maximum wait duration in milliseconds.
+    pub timeout_ms: u32,
+}
+
+impl WaitCondition {
+    /// Whether at least one condition is configured.
+    pub fn has_condition(&self) -> bool {
+        self.text.is_some()
+            || self.text_gone.is_some()
+            || self.control.is_some()
+            || self.control_gone.is_some()
+            || self.url_contains.is_some()
+            || self.screen_change
+    }
+}
+
+/// What happened when [`Screen::wait_for`] finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitOutcome {
+    /// `true` if all requested conditions matched before `timeout_ms`; `false` on timeout.
+    pub matched: bool,
+    /// Elapsed wall-clock time in milliseconds.
+    pub elapsed_ms: u64,
+    /// Concise human-readable description of the condition(s) matched or waited for.
+    pub detail: String,
+}
+
 /// An agent's screen, as its tools see it.
 pub trait Screen: Send + Sync {
     /// The whole screen, as it is now.
@@ -509,6 +554,18 @@ pub trait Screen: Send + Sync {
     fn downloads(&self, wait: Duration) -> BoxFuture<'_, Result<Vec<DownloadInfo>, ScreenError>> {
         let _ = wait;
         Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Waits until `condition` holds on this screen, or until its timeout elapses.
+    fn wait_for(
+        &self,
+        condition: WaitCondition,
+    ) -> BoxFuture<'_, Result<WaitOutcome, ScreenError>> {
+        let _ = condition;
+        Box::pin(async {
+            Err(ScreenError(
+                "this screen does not support waiting for conditions".to_owned(),
+            ))
+        })
     }
     /// The guard is done with this screen for the tool call it was given
     /// for: `Some(why)` if the call was stopped on the way, and the agent
@@ -660,6 +717,16 @@ pub trait ScreenProcess: Screen {
     ) -> BoxFuture<'a, Result<Vec<DownloadInfo>, ScreenError>> {
         let _ = gate;
         self.downloads(wait)
+    }
+    /// `Screen::wait_for`, checking `gate` on every tick so a user stop
+    /// cancels the wait immediately.
+    fn wait_for_gated<'a>(
+        &'a self,
+        condition: WaitCondition,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<WaitOutcome, ScreenError>> {
+        let _ = gate;
+        self.wait_for(condition)
     }
     /// `Effect::Teardown`: kills the screen and everything it started, waits
     /// until they are gone, and removes the files they leave. Needs nothing
