@@ -225,6 +225,7 @@ impl Watch {
                     "Target.targetDestroyed" | "Target.targetCrashed" => {
                         params["targetId"] == w.tab.target
                     }
+                    "Browser.downloadWillBegin" => params["frameId"] == w.tab.target,
                     _ => false,
                 },
                 Some(session) => session == w.tab.session,
@@ -280,6 +281,11 @@ impl Watch {
             }
             // Done loading, with a new document or none.
             "Page.frameStoppedLoading" if in_main(&params["frameId"]) => {
+                if let Some(following) = &mut watched.following {
+                    following.done = true;
+                }
+            }
+            "Browser.downloadWillBegin" => {
                 if let Some(following) = &mut watched.following {
                     following.done = true;
                 }

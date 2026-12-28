@@ -17,18 +17,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::DirBuilder;
+use std::fs::{self, DirBuilder, Permissions};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use command_fds::{CommandFdExt, FdMapping};
 use domain::profiles::ProfileName;
-use ports::{InputGate, Launched, OpenedPage, ScreenError, WebPage};
+use ports::{DownloadInfo, DownloadState, InputGate, Launched, OpenedPage, ScreenError, WebPage};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -95,6 +96,15 @@ pub(crate) struct Browser {
     no_window_yet: Option<u64>,
     /// It runs on a saved profile.
     saved: bool,
+    /// Persistent per-session directory where browser downloads land.
+    downloads_dir: PathBuf,
+}
+
+/// One browser download tracked by `Browser.downloadWillBegin` / `downloadProgress`.
+#[derive(Clone, Debug)]
+pub(crate) struct TrackedDownload {
+    pub(crate) guid: String,
+    pub(crate) info: DownloadInfo,
 }
 
 impl Drop for Browser {
@@ -331,8 +341,15 @@ impl ScreenChild {
                 let devtools = Arc::new(devtools);
                 let dialogs = Arc::new(std::sync::Mutex::new(HashMap::new()));
                 let crashed = Arc::new(std::sync::Mutex::new(HashSet::new()));
-                let watcher = spawn_event_watcher(&devtools, &dialogs, &crashed);
-                Ok(Browser {
+                let watcher = spawn_event_watcher(
+                    &devtools,
+                    &dialogs,
+                    &crashed,
+                    &self.downloads,
+                    &self.download_notify,
+                    self.downloads_dir.clone(),
+                );
+                let browser = Browser {
                     devtools,
                     tab: None,
                     private_tab: None,
@@ -344,7 +361,10 @@ impl ScreenChild {
                     private: None,
                     no_window_yet: matches!(launched, Launched::NoWindow { .. }).then_some(before),
                     saved: saved.is_some(),
-                })
+                    downloads_dir: self.downloads_dir.clone(),
+                };
+                browser.configure_downloads(None).await;
+                Ok(browser)
             }
             Ok(Launched::PasswordManager) => Err(ScreenError(format!(
                 "the browser {shown}'s window was refused as a password manager's"
@@ -353,6 +373,59 @@ impl ScreenChild {
                 "the browser {shown} exited ({status}) before it opened a window: {output}"
             ))),
             Err(e) => Err(ScreenError(format!("can't start the browser {shown}: {e}"))),
+        }
+    }
+
+    /// Lists browser downloads tracked in this session, optionally waiting up
+    /// to `wait` for in-flight downloads to finish (stopping promptly if `gate`
+    /// reports a user stop).
+    pub(crate) async fn list_downloads(
+        &self,
+        wait: Duration,
+        gate: &dyn InputGate,
+    ) -> Result<Vec<DownloadInfo>, ScreenError> {
+        tokio::task::yield_now().await;
+        let snapshot = || -> Vec<DownloadInfo> {
+            self.downloads
+                .lock()
+                .map(|list| list.iter().map(|d| d.info.clone()).collect())
+                .unwrap_or_default()
+        };
+        if wait.is_zero() {
+            return Ok(snapshot());
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            let notified = self.download_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let list = snapshot();
+            let in_flight = list.iter().any(|d| d.state == DownloadState::InProgress);
+            if !list.is_empty() && !in_flight {
+                return Ok(list);
+            }
+            if list.is_empty() {
+                let browser_alive = self
+                    .browser
+                    .try_lock()
+                    .map(|b| b.as_ref().is_some_and(|br| !br.devtools.closed()))
+                    .unwrap_or(true);
+                if !browser_alive {
+                    return Ok(list);
+                }
+            }
+            if gate.stopped() {
+                return Err(ScreenError("the call was stopped".to_owned()));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(list);
+            }
+            let slice = remaining.min(Duration::from_millis(25));
+            tokio::select! {
+                () = notified => {}
+                () = tokio::time::sleep(slice) => {}
+            }
         }
     }
 
@@ -416,6 +489,32 @@ impl ScreenChild {
 }
 
 impl Browser {
+    /// Configures Chromium to direct downloads in `context` (or the default
+    /// browser context when `None`) into `self.downloads_dir` and emit
+    /// `Browser.downloadWillBegin` / `Browser.downloadProgress` events.
+    async fn configure_downloads(&self, context: Option<&str>) {
+        if ensure_private_downloads_dir(&self.downloads_dir).is_err() {
+            return;
+        }
+        let mut params = json!({
+            "behavior": "allowAndName",
+            "downloadPath": self.downloads_dir.to_string_lossy(),
+            "eventsEnabled": true,
+        });
+        if let Some(ctx) = context {
+            params["browserContextId"] = json!(ctx);
+        }
+        let _ = self
+            .devtools
+            .call_within(
+                Duration::from_secs(5),
+                "Browser.setDownloadBehavior",
+                params,
+                None,
+            )
+            .await;
+    }
+
     /// Its DevTools pipe and the attached tabs in it, if it is still running
     /// and has any.
     pub(crate) fn tabs(&self) -> Option<(Arc<DevTools>, Vec<Tab>)> {
@@ -657,6 +756,7 @@ impl Browser {
                     .call("Target.createBrowserContext", json!({}), None)
                     .await?;
                 let context = string(&created, "browserContextId")?;
+                self.configure_downloads(Some(&context)).await;
                 self.private = Some(context.clone());
                 Some(context)
             }
@@ -949,10 +1049,15 @@ fn spawn_event_watcher(
     devtools: &Arc<DevTools>,
     dialogs: &Arc<std::sync::Mutex<HashMap<String, JsDialog>>>,
     crashed: &Arc<std::sync::Mutex<HashSet<String>>>,
+    downloads: &Arc<std::sync::Mutex<Vec<TrackedDownload>>>,
+    download_notify: &Arc<Notify>,
+    downloads_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
     let mut events = devtools.events();
     let dialogs = dialogs.clone();
     let crashed = crashed.clone();
+    let downloads = downloads.clone();
+    let download_notify = download_notify.clone();
     tokio::spawn(async move {
         loop {
             match events.recv().await {
@@ -963,7 +1068,101 @@ fn spawn_event_watcher(
                     if let Ok(mut set) = crashed.lock() {
                         set.clear();
                     }
+                    download_notify.notify_waiters();
                     break;
+                }
+                Ok(event) if event.method == "Browser.downloadWillBegin" => {
+                    if let Some(guid) = event.params["guid"].as_str().filter(|g| !g.is_empty()) {
+                        let suggested = event.params["suggestedFilename"]
+                            .as_str()
+                            .unwrap_or_default();
+                        let filename = sanitize_download_filename(suggested, guid);
+                        let url = event.params["url"].as_str().and_then(redact_download_url);
+                        if let Ok(mut list) = downloads.lock() {
+                            if let Some(existing) = list.iter_mut().find(|d| d.guid == guid) {
+                                existing.info.filename = filename;
+                                existing.info.url = url;
+                            } else {
+                                list.push(TrackedDownload {
+                                    guid: guid.to_owned(),
+                                    info: DownloadInfo {
+                                        filename,
+                                        state: DownloadState::InProgress,
+                                        received_bytes: 0,
+                                        total_bytes: None,
+                                        path: None,
+                                        url,
+                                    },
+                                });
+                            }
+                        }
+                        download_notify.notify_waiters();
+                    }
+                }
+                Ok(event) if event.method == "Browser.downloadProgress" => {
+                    if let Some(guid) = event.params["guid"].as_str().filter(|g| !g.is_empty()) {
+                        let received = cdp_u64(&event.params["receivedBytes"]).unwrap_or(0);
+                        let total = cdp_u64(&event.params["totalBytes"]).filter(|&n| n > 0);
+                        let state = match event.params["state"].as_str() {
+                            Some("completed") => DownloadState::Completed,
+                            Some("canceled") => DownloadState::Canceled,
+                            _ => DownloadState::InProgress,
+                        };
+                        let cdp_file_path = event.params["filePath"].as_str().map(str::to_owned);
+                        let (filename, already_has_path) = downloads
+                            .lock()
+                            .ok()
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|d| d.guid == guid)
+                                    .map(|d| (d.info.filename.clone(), d.info.path.is_some()))
+                            })
+                            .unwrap_or_else(|| (sanitize_download_filename("", guid), false));
+                        let finalized = if state == DownloadState::Completed && !already_has_path {
+                            finalize_download_file(
+                                &downloads_dir,
+                                guid,
+                                &filename,
+                                cdp_file_path.as_deref(),
+                            )
+                        } else {
+                            None
+                        };
+                        if let Ok(mut list) = downloads.lock() {
+                            let entry = match list.iter_mut().find(|d| d.guid == guid) {
+                                Some(existing) => existing,
+                                None => {
+                                    list.push(TrackedDownload {
+                                        guid: guid.to_owned(),
+                                        info: DownloadInfo {
+                                            filename,
+                                            state,
+                                            received_bytes: received,
+                                            total_bytes: total,
+                                            path: None,
+                                            url: None,
+                                        },
+                                    });
+                                    match list.last_mut() {
+                                        Some(last) => last,
+                                        None => continue,
+                                    }
+                                }
+                            };
+                            entry.info.state = state;
+                            entry.info.received_bytes = received;
+                            if total.is_some() {
+                                entry.info.total_bytes = total;
+                            }
+                            if let Some((final_path, file_size)) = finalized {
+                                entry.info.path = Some(final_path);
+                                if entry.info.received_bytes == 0 && file_size > 0 {
+                                    entry.info.received_bytes = file_size;
+                                }
+                            }
+                        }
+                        download_notify.notify_waiters();
+                    }
                 }
                 Ok(event) if event.method == "Page.javascriptDialogOpening" => {
                     if let Some(sid) = event.session {
@@ -1125,4 +1324,146 @@ fn string(result: &Value, name: &str) -> Result<String, ScreenError> {
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| ScreenError(format!("the browser's answer has no {name}: {result}")))
+}
+
+fn cdp_u64(val: &Value) -> Option<u64> {
+    val.as_u64().or_else(|| {
+        val.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f as u64)
+    })
+}
+
+fn ensure_private_downloads_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if let Some(parent) = dir.parent()
+        && let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.is_dir()
+        && meta.permissions().mode() & 0o7777 != 0o700
+    {
+        let _ = fs::set_permissions(parent, Permissions::from_mode(0o700));
+    }
+    if fs::symlink_metadata(dir)?.permissions().mode() & 0o7777 != 0o700 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Sanitizes a server-suggested download filename into a safe single path
+/// component that cannot traverse directories or inject control characters.
+fn sanitize_download_filename(suggested: &str, guid: &str) -> String {
+    let leaf = suggested.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = leaf
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    let capped: String = trimmed.chars().take(180).collect();
+    if capped.is_empty() || capped == "." || capped == ".." {
+        let short: String = guid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(12)
+            .collect();
+        if short.is_empty() {
+            "download".to_owned()
+        } else {
+            format!("download-{short}")
+        }
+    } else {
+        capped
+    }
+}
+
+/// Strips embedded `userinfo@`, query strings, and fragments from a download URL
+/// so tokens or credentials never leak into `downloads` output.
+fn redact_download_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        return Some("data:".to_owned());
+    }
+    if let Some(rest) = trimmed
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("blob:"))
+        .and_then(|_| trimmed.get(5..))
+    {
+        return redact_download_url(rest).map(|inner| format!("blob:{inner}"));
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let before_qf = rest.split(['?', '#']).next().unwrap_or(rest);
+    let auth_end = before_qf.find(['/', '\\']).unwrap_or(before_qf.len());
+    let (authority, path) = before_qf.split_at(auth_end);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}://{host_port}{path}",
+        scheme.to_ascii_lowercase()
+    ))
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let direct = dir.join(filename);
+    if fs::symlink_metadata(&direct).is_err() {
+        return direct;
+    }
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (filename, None),
+    };
+    for n in 2..10_000u32 {
+        let candidate_name = match ext {
+            Some(ext) => format!("{stem}-{n}.{ext}"),
+            None => format!("{stem}-{n}"),
+        };
+        let candidate = dir.join(candidate_name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    direct
+}
+
+/// Locates the completed download file written by Chromium (`allowAndName`
+/// writes `<downloadPath>/<guid>`) and renames it to a clean unique filename
+/// inside `downloads_dir` so agents can directly read it.
+fn finalize_download_file(
+    downloads_dir: &Path,
+    guid: &str,
+    filename: &str,
+    cdp_file_path: Option<&str>,
+) -> Option<(String, u64)> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(path) = cdp_file_path {
+        let p = PathBuf::from(path);
+        if p.starts_with(downloads_dir) {
+            candidates.push(p);
+        }
+    }
+    candidates.push(downloads_dir.join(guid));
+    candidates.push(downloads_dir.join(filename));
+
+    let src = candidates
+        .into_iter()
+        .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))?;
+
+    let final_path = if src.file_name().and_then(|n| n.to_str()) == Some(filename) {
+        src
+    } else {
+        let dest = unique_download_path(downloads_dir, filename);
+        if fs::rename(&src, &dest).is_ok() {
+            dest
+        } else {
+            src
+        }
+    };
+    let size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    Some((final_path.to_string_lossy().into_owned(), size))
 }

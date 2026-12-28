@@ -370,15 +370,12 @@ impl ScreenChild {
         Ok(collect_full_text(lines).map(|text| apply_read_text_query(&text, query)))
     }
 
-    pub(crate) async fn press_a11y_control(
+    async fn resolve_a11y_target(
         &self,
         target: ControlTarget,
-        text: Option<String>,
-        enter: bool,
-        settle: bool,
         gate: &dyn InputGate,
-    ) -> Result<PressedControl, ScreenError> {
-        let (chosen, canonical_name) = match target {
+    ) -> Result<(CachedControl, Option<String>), ScreenError> {
+        match target {
             ControlTarget::Id(id) => {
                 // Sync active browser tab and fail fast if a JS dialog is open
                 // or renderer crashed (also clears stale cached IDs on tab change).
@@ -401,7 +398,7 @@ impl ScreenChild {
                         ScreenError(format!(
                             "no control #{id} for the current front window; call `controls` first"
                         ))
-                    })?
+                    })
             }
             ControlTarget::Name(query) => {
                 let Some((front_pid, tab_session, _, entries)) = self.scan_controls().await? else {
@@ -420,9 +417,20 @@ impl ScreenChild {
                     cache.tab_session = tab_session;
                     cache.entries = entries;
                 }
-                (matched, canonical)
+                Ok((matched, canonical))
             }
-        };
+        }
+    }
+
+    pub(crate) async fn press_a11y_control(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+        settle: bool,
+        gate: &dyn InputGate,
+    ) -> Result<PressedControl, ScreenError> {
+        let (chosen, canonical_name) = self.resolve_a11y_target(target, gate).await?;
 
         if !chosen.enabled {
             return Err(ScreenError(format!(
@@ -504,6 +512,125 @@ impl ScreenChild {
         })
     }
 
+    pub(crate) async fn upload_a11y_files(
+        &self,
+        target: ControlTarget,
+        files: Vec<String>,
+        gate: &dyn InputGate,
+    ) -> Result<PressedControl, ScreenError> {
+        let (chosen, canonical_name) = self.resolve_a11y_target(target, gate).await?;
+        if !chosen.enabled {
+            return Err(ScreenError(format!(
+                "control #{} ({} {:?}) is disabled",
+                chosen.control.id, chosen.control.role, chosen.control.name
+            )));
+        }
+        if chosen.control.secret {
+            return Err(secret_err(&chosen.control));
+        }
+        let res = match chosen.backend {
+            ControlBackend::Cdp {
+                session,
+                backend_node_id,
+                ..
+            } => {
+                self.upload_cdp_files(&chosen.control, &session, backend_node_id, files, gate)
+                    .await
+            }
+            ControlBackend::AtSpi { .. } => Err(ScreenError(
+                "`files` upload is only supported on browser `<input type=\"file\">` controls; \
+                 for native apps, click the button to open the file chooser"
+                    .to_owned(),
+            )),
+        };
+        self.clear_ax_snapshot();
+        res.map(|summary| PressedControl {
+            summary,
+            canonical_name,
+        })
+    }
+
+    async fn upload_cdp_files(
+        &self,
+        control: &Control,
+        session: &str,
+        backend_node_id: i64,
+        files: Vec<String>,
+        gate: &dyn InputGate,
+    ) -> Result<String, ScreenError> {
+        let Some((devtools, tab)) = self.front_browser_tab().await? else {
+            return Err(ScreenError(
+                "the browser is no longer the front window; call `controls` again".to_owned(),
+            ));
+        };
+        if tab.session != session {
+            return Err(ScreenError(
+                "the active browser tab changed; call `controls` again".to_owned(),
+            ));
+        }
+        match cdp_check_password_node(&devtools, session, backend_node_id).await? {
+            PasswordCheck::Gone => return Err(stale_control_err(control.id)),
+            PasswordCheck::Password => return Err(secret_err(control)),
+            PasswordCheck::Regular => {}
+        }
+        let (target_bid, multiple) =
+            match cdp_check_file_input(&devtools, session, backend_node_id).await {
+                FileInputCheck::Gone => return Err(stale_control_err(control.id)),
+                FileInputCheck::NotFileInput => {
+                    return Err(ScreenError(format!(
+                        "control #{} ({} {:?}) is not a file input (<input type=\"file\">)",
+                        control.id, control.role, control.name
+                    )));
+                }
+                FileInputCheck::Ready {
+                    backend_node_id,
+                    multiple,
+                } => (backend_node_id, multiple),
+            };
+        if files.len() > 1 && !multiple {
+            return Err(ScreenError(format!(
+                "control #{} ({:?}) only accepts a single file (no `multiple` attribute), \
+                 but {} files were given",
+                control.id,
+                control.name,
+                files.len()
+            )));
+        }
+
+        require_gate(gate).await?;
+        let watch = self.watch_navigation().await;
+        let before = self.status().await?.commits;
+        devtools
+            .call(
+                "DOM.setFileInputFiles",
+                json!({"backendNodeId": target_bid, "files": files}),
+                Some(session),
+            )
+            .await?;
+        let _ = self.settled_since(before, gate).await;
+        if let Some(watch) = watch {
+            let _ = self.follow_navigation(watch, gate).await;
+        }
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p)
+                    .to_owned()
+            })
+            .collect();
+        let noun = if names.len() == 1 { "file" } else { "files" };
+        Ok(format!(
+            "Uploaded {} {noun} ({:?}) to {} {:?} (#{}).",
+            names.len(),
+            names.join(", "),
+            control.role,
+            control.name,
+            control.id
+        ))
+    }
     async fn press_cdp_control(
         &self,
         control: &Control,
@@ -1210,6 +1337,150 @@ return 'regular';
             "couldn't verify whether the target web field is a password input; call `controls` again"
                 .to_owned(),
         )),
+    }
+}
+
+enum FileInputCheck {
+    Gone,
+    NotFileInput,
+    Ready {
+        backend_node_id: i64,
+        multiple: bool,
+    },
+}
+
+fn describe_node_file_input(node: &Value) -> Option<(i64, bool)> {
+    let tag = node["nodeName"].as_str()?;
+    if !tag.eq_ignore_ascii_case("INPUT") {
+        return None;
+    }
+    let attrs = node["attributes"].as_array()?;
+    let mut is_file = false;
+    let mut multiple = false;
+    for [k, v] in attrs.as_chunks::<2>().0 {
+        let key = k.as_str().unwrap_or_default();
+        let val = v.as_str().unwrap_or_default();
+        if key.eq_ignore_ascii_case("type") && val.eq_ignore_ascii_case("file") {
+            is_file = true;
+        }
+        if key.eq_ignore_ascii_case("multiple") {
+            multiple = true;
+        }
+    }
+    if !is_file {
+        return None;
+    }
+    let bid = node["backendNodeId"].as_i64()?;
+    Some((bid, multiple))
+}
+
+async fn cdp_check_file_input(
+    devtools: &DevTools,
+    session: &str,
+    backend_node_id: i64,
+) -> FileInputCheck {
+    let described = match timeout(
+        Duration::from_secs(1),
+        devtools.call(
+            "DOM.describeNode",
+            json!({"backendNodeId": backend_node_id}),
+            Some(session),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            let msg = e.0.to_lowercase();
+            if msg.contains("no node with given id") || msg.contains("could not find node") {
+                return FileInputCheck::Gone;
+            }
+            return FileInputCheck::NotFileInput;
+        }
+        Err(_) => return FileInputCheck::NotFileInput,
+    };
+    if let Some((bid, multiple)) = describe_node_file_input(&described["node"]) {
+        return FileInputCheck::Ready {
+            backend_node_id: bid,
+            multiple,
+        };
+    }
+
+    // Some Chromium builds expose the inner UA shadow button of `<input type="file">`:
+    // inspect the shadow root host and accept it if it is `<input type="file">`.
+    let Ok(Ok(resolved)) = timeout(
+        Duration::from_secs(1),
+        devtools.call(
+            "DOM.resolveNode",
+            json!({"backendNodeId": backend_node_id}),
+            Some(session),
+        ),
+    )
+    .await
+    else {
+        return FileInputCheck::NotFileInput;
+    };
+    let Some(object_id) = resolved["object"]["objectId"].as_str() else {
+        return FileInputCheck::Gone;
+    };
+    const HOST_JS: &str = r#"function(){
+if(!this||this.isConnected===false)return null;
+const r=this.getRootNode&&this.getRootNode();
+const h=r&&r.host;
+if(h&&String(h.tagName||'').toUpperCase()==='INPUT'&&String(h.type||'').toLowerCase()==='file')return h;
+return null;
+}"#;
+    let host_res = timeout(
+        Duration::from_secs(1),
+        devtools.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": HOST_JS,
+                "returnByValue": false
+            }),
+            Some(session),
+        ),
+    )
+    .await;
+    let _ = devtools
+        .call(
+            "Runtime.releaseObject",
+            json!({"objectId": object_id}),
+            Some(session),
+        )
+        .await;
+    let Ok(Ok(host_val)) = host_res else {
+        return FileInputCheck::NotFileInput;
+    };
+    let Some(host_oid) = host_val["result"]["objectId"].as_str() else {
+        return FileInputCheck::NotFileInput;
+    };
+    let host_desc = timeout(
+        Duration::from_secs(1),
+        devtools.call(
+            "DOM.describeNode",
+            json!({"objectId": host_oid}),
+            Some(session),
+        ),
+    )
+    .await;
+    let _ = devtools
+        .call(
+            "Runtime.releaseObject",
+            json!({"objectId": host_oid}),
+            Some(session),
+        )
+        .await;
+    match host_desc {
+        Ok(Ok(v)) => match describe_node_file_input(&v["node"]) {
+            Some((bid, multiple)) => FileInputCheck::Ready {
+                backend_node_id: bid,
+                multiple,
+            },
+            None => FileInputCheck::NotFileInput,
+        },
+        _ => FileInputCheck::NotFileInput,
     }
 }
 

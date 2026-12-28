@@ -37,7 +37,7 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 6. **Canvas, drawing, visual layout, or custom widgets?** Use `screenshot` +
    `batch` with `click`, `drag` (`points` for curves), and `key`.
 
-## Tool Cheat-Sheet (All 17 Tools)
+## Tool Cheat-Sheet (All 18 Tools)
 
 `shot` column = whether `screenshot` defaults to `true`, `false`, `always`, or
 `n/a` (not accepted).
@@ -49,8 +49,9 @@ accessibility controls over pixel guessing, and replaying saved workflows.
 | `launch_app` | `app`* (name on PATH or path), `args` (`string[]`), `screenshot` | `false` |
 | `controls` | `find` (case-insensitive substring), `role` (substring e.g. `button`, `text`, `link`), `limit` (`1..500`, default `150`) | n/a |
 | `read_screen` | `find` (case-insensitive substring), `context` (`0..10`, default `2`), `offset` (int `>=0`, default `0`), `max_chars` (`500..32000`, default `16000`) — visible accessibility text; skips passwords & filters to active modal (read-only) | n/a |
-| `press_control` | `id` (int `>=1` from `controls`) or `name` (case-insensitive string), `text` (string, `""` clears; refused on passwords), `enter` (bool, `false`), `screenshot` | `false` |
+| `press_control` | `id` (int `>=1` from `controls`) or `name` (case-insensitive string), `text` (string, `""` clears; refused on passwords), `files` (`string[]` of absolute file paths for web `<input type="file">`, mutually exclusive with `text`), `enter` (bool, `false`), `screenshot` | `false` |
 | `release_screen` | `{}` — release your Workspace 10 live-view slot when done so waiting agents can be shown (read-only, idempotent) | n/a |
+| `downloads` | `wait_ms` (`0..30000`, default `0`) — list tracked browser downloads with filename, state, bytes, and persistent local `path` (read-only) | n/a |
 | `click` | `x`*, `y`* (non-negative ints), `button` (`left`\|`right`\|`middle`, `left`), `count` (`1..3`, `1`), `screenshot` | `false` |
 | `move` | `x`*, `y`* (non-negative ints), `screenshot` | `false` |
 | `type` | `text`* (non-empty string; `\n` Enter, `\t` Tab; no other control chars), `screenshot` | `false` |
@@ -83,6 +84,11 @@ accessibility controls over pixel guessing, and replaying saved workflows.
   `offset` and `max_chars` when a `[showing chars X..Y of Z; ...]` footer
   appears. `read_screen` also respects active `aria-modal` / `<dialog>`
   overlays just like `controls`.
+- **One-call file uploads & tracked downloads:** Pass `files: ["/abs/path"]` to
+  `press_control` on a browser `<input type="file">` to attach local files
+  directly without navigating a GUI file chooser. After clicking a download
+  link, call `downloads(wait_ms: 5000)` to wait for completion and get the
+  readable local `path` on disk (downloaded files survive session teardown).
 - **Rich text works natively:** `type` and `press_control(text=...)` handle `$`,
   backticks, Unicode, and emoji directly — no clipboard workaround needed.
 - **Multi-tab auto-tracking:** `target="_blank"` links and newly opened tabs are

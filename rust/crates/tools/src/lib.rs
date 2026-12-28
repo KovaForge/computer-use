@@ -18,6 +18,7 @@ mod workflow;
 mod batch;
 mod click;
 mod controls;
+mod downloads;
 mod drag;
 mod forget_workflow;
 mod key;

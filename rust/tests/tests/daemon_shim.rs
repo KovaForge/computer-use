@@ -39,6 +39,7 @@ fn handshake_then_the_tool_list() {
             "read_screen",
             "press_control",
             "release_screen",
+            "downloads",
             "batch"
         ]
     );

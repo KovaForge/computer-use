@@ -8,15 +8,16 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use domain::SessionId;
 use domain::limits::{Refusal as LimitRefusal, normalize_site};
 use domain::profiles::ProfileName;
 use domain::stop::{Effect, Event};
 use ports::{
-    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, InputGate, Launched,
-    OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess, WebPage,
+    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, DownloadInfo, InputGate,
+    Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess,
+    WebPage,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -338,6 +339,34 @@ impl Screen for Pass {
                 .await;
             self.abort().await;
             pressed
+        })
+    }
+
+    fn upload_files(
+        &self,
+        target: ControlTarget,
+        files: Vec<String>,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let uploaded = self.screen.upload_files_gated(target, files, self).await;
+            self.abort().await;
+            uploaded
+        })
+    }
+
+    fn downloads(&self, wait: Duration) -> BoxFuture<'_, Result<Vec<DownloadInfo>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            let gate = Arc::new(Stop(self.stop.clone()));
+            self.unless_stopped(async move { screen.downloads_gated(wait, gate.as_ref()).await })
+                .await
         })
     }
 

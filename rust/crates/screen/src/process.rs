@@ -12,21 +12,21 @@ use std::time::{Duration, Instant};
 
 use domain::SessionId;
 use ports::{
-    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, InputGate, Launched,
-    OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess, Screens,
-    UserInput, ViewNotice, WebPage,
+    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, DownloadInfo, InputGate,
+    Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError, ScreenProcess,
+    Screens, UserInput, ViewNotice, WebPage,
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, OnceCell, watch};
+use tokio::sync::{Mutex, Notify, OnceCell, watch};
 use tokio::time::timeout;
 use tracing::warn;
 
 use crate::SIZE;
 use crate::a11y::A11yCache;
 use crate::apps::Apps;
-use crate::browser::Browser;
+use crate::browser::{Browser, TrackedDownload};
 use crate::bus::ScreenBus;
 use crate::protocol::{READY, Reply, Request, Status, USER_SOCKET};
 use crate::settle::parts;
@@ -57,6 +57,7 @@ pub struct ScreenProcesses {
     browser: Option<PathBuf>,
     proxy: SocketAddr,
     profiles: Option<PathBuf>,
+    downloads: Option<(PathBuf, String)>,
 }
 
 impl ScreenProcesses {
@@ -75,7 +76,16 @@ impl ScreenProcesses {
             browser,
             proxy,
             profiles,
+            downloads: None,
         }
+    }
+
+    /// Configures the persistent downloads root and daemon run identifier so
+    /// each session gets a private persistent folder `<root>/<run>.session-<n>`
+    /// that survives session teardown and is swept alongside log retention.
+    pub fn with_downloads(mut self, root: PathBuf, run: String) -> Self {
+        self.downloads = Some((root, run));
+        self
     }
 }
 
@@ -116,6 +126,10 @@ impl Screens for ScreenProcesses {
             let _ = child.wait().await;
             gone.send_replace(true);
         });
+        let downloads_dir = match &self.downloads {
+            Some((root, run)) => root.join(format!("{run}.session-{}", session.get())),
+            None => dir.join("downloads"),
+        };
         Ok(Arc::new(ScreenChild {
             pid,
             group,
@@ -135,6 +149,9 @@ impl Screens for ScreenProcesses {
             proxy: self.proxy,
             bus: OnceCell::new(),
             a11y: std::sync::Mutex::new(A11yCache::default()),
+            downloads_dir,
+            downloads: Arc::new(std::sync::Mutex::new(Vec::new())),
+            download_notify: Arc::new(Notify::new()),
         }))
     }
 }
@@ -179,6 +196,12 @@ pub(crate) struct ScreenChild {
     pub(crate) bus: OnceCell<ScreenBus>,
     /// Latest accessibility controls scan, for `press_control(id=...)`.
     pub(crate) a11y: std::sync::Mutex<A11yCache>,
+    /// Private persistent directory where this session's browser downloads land.
+    pub(crate) downloads_dir: PathBuf,
+    /// Browser downloads tracked during this session (survives browser exit).
+    pub(crate) downloads: Arc<std::sync::Mutex<Vec<TrackedDownload>>>,
+    /// Wakes `downloads(wait_ms)` whenever download state changes.
+    pub(crate) download_notify: Arc<Notify>,
 }
 
 pub(crate) struct Pipe {
@@ -669,6 +692,18 @@ impl Screen for ScreenChild {
     ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
         Box::pin(self.press_a11y_control(target, text, enter, false, &Open))
     }
+
+    fn upload_files(
+        &self,
+        target: ControlTarget,
+        files: Vec<String>,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(self.upload_a11y_files(target, files, &Open))
+    }
+
+    fn downloads(&self, wait: Duration) -> BoxFuture<'_, Result<Vec<DownloadInfo>, ScreenError>> {
+        Box::pin(self.list_downloads(wait, &Open))
+    }
 }
 
 impl ScreenProcess for ScreenChild {
@@ -789,6 +824,23 @@ impl ScreenProcess for ScreenChild {
         Box::pin(self.press_a11y_control(target, text, enter, false, gate))
     }
 
+    fn upload_files_gated<'a>(
+        &'a self,
+        target: ControlTarget,
+        files: Vec<String>,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
+        Box::pin(self.upload_a11y_files(target, files, gate))
+    }
+
+    fn downloads_gated<'a>(
+        &'a self,
+        wait: Duration,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<Vec<DownloadInfo>, ScreenError>> {
+        Box::pin(self.list_downloads(wait, gate))
+    }
+
     fn user_input(&self) -> BoxFuture<'_, Option<UserInput>> {
         Box::pin(async move {
             match self.user.get() {
@@ -829,6 +881,9 @@ impl ScreenProcess for ScreenChild {
             {
                 warn!("can't remove {}: {e}", self.dir.display());
             }
+            // Keep downloaded files after session teardown; only prune the
+            // persistent session downloads directory if nothing was downloaded.
+            let _ = fs::remove_dir(&self.downloads_dir);
         })
     }
 }

@@ -16,7 +16,7 @@ use crate::args;
 use crate::recording::{self, Recording};
 use crate::settle::Settle;
 use crate::{
-    batch, click, controls, drag, forget_workflow, key, launch_app, r#move, open_url,
+    batch, click, controls, downloads, drag, forget_workflow, key, launch_app, r#move, open_url,
     press_control, read_screen, release_screen, run_workflow, save_workflow, screenshot, scroll,
     r#type,
 };
@@ -40,6 +40,7 @@ const TOOLS: &[&dyn Tool] = &[
     &read_screen::ReadScreen,
     &press_control::PressControl,
     &release_screen::ReleaseScreen,
+    &downloads::Downloads,
     &batch::Batch,
 ];
 

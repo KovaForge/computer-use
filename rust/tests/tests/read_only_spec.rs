@@ -39,6 +39,11 @@ fn the_tools_say_whether_they_only_read() {
         "screenshot only reads the screen: tools/list must say readOnlyHint: true; it says {}",
         find("screenshot")
     );
+    assert!(
+        only_reads(&find("downloads")),
+        "downloads only reads tracked downloads: tools/list must say readOnlyHint: true; it says {}",
+        find("downloads")
+    );
     for name in [
         "click",
         "move",

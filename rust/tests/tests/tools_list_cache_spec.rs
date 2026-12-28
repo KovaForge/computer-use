@@ -222,6 +222,7 @@ fn the_tools_keep_their_names_and_order() {
             "read_screen",
             "press_control",
             "release_screen",
+            "downloads",
             "batch"
         ]
     );

@@ -43,7 +43,7 @@ fn tool_names(w: &World) -> Vec<String> {
 /// looked at).
 fn arguments(w: &World, tool: &str) -> Value {
     match tool {
-        "screenshot" => json!({}),
+        "screenshot" | "downloads" => json!({}),
         "click" | "move" | "scroll" => json!({"x": 300, "y": 300}),
         "type" => json!({"text": "hello"}),
         "key" => json!({"keys": "a"}),

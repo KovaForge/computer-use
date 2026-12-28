@@ -129,14 +129,17 @@ fn main() -> ExitCode {
         std::env::var_os("XDG_DATA_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     );
-    let screens = Arc::new(ScreenProcesses::new(
-        program,
-        listening.dir.clone(),
-        desktop.clone(),
-        browser,
-        proxy.address(),
-        profiles.clone(),
-    ));
+    let screens = Arc::new(
+        ScreenProcesses::new(
+            program,
+            listening.dir.clone(),
+            desktop.clone(),
+            browser,
+            proxy.address(),
+            profiles.clone(),
+        )
+        .with_downloads(log.downloads_dir(), log.run_id().to_owned()),
+    );
     let desktop = adapters::desktop(
         desktop.as_deref(),
         std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").as_deref(),

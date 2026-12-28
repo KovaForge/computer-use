@@ -134,12 +134,20 @@ These are the tools your agent gets. All work on its own screen. Coordinates are
 | `scroll` | `x`, `y`, `direction`, `amount` | Turns the wheel at a point. `direction` is `down` (default), `up`, `left` or `right`. `amount` is 1 to 50 notches, default 3 |
 | `drag` | `x1`, `y1`, `x2`, `y2` | Presses the left button at one point, moves to the other and releases |
 | `open_url` | `url`, `private`, `profile` | Opens an `http://` or `https://` page in the screen's browser. Returns once it has loaded and painted, or says it was still loading. See below |
+| `controls` | `find`, `role`, `limit` | Lists interactive accessibility controls of the front window with numbered ids and coordinates (read-only) |
 | `read_screen` | `find`, `context`, `offset`, `max_chars` | Reads visible text of the front app or web page via accessibility (skips password fields and respects active modal dialogs). See below |
+| `press_control` | `id` or `name`, `text`, `files`, `enter`, `screenshot` | Presses a control, fills an editable field (`text`), or uploads local file(s) (`files`) to a browser `<input type="file">` in one call |
+| `release_screen` | none | Releases your Workspace 10 live-view slot without ending the session (read-only) |
+| `downloads` | `wait_ms` | Lists tracked browser downloads with filename, state, bytes, and readable local `path` on disk; optionally waits up to `wait_ms` (0..30000) for in-flight downloads to finish (read-only) |
 | `batch` | `steps`, `screenshot` | Runs 1 to 50 input steps in one call. See below |
 | `save_workflow` | `name`, `description`, `from_step`, `fixed`, `secret`, `inputs` | Saves the session's recorded steps as a named workflow that `run_workflow` can run again. See below |
 | `run_workflow` | `name`, `inputs` | Replays a saved workflow's steps, with its inputs filled in, and ends with a screenshot. See below |
 
-Only `screenshot` is marked `readOnlyHint` in `tools/list`. `click` returns once the app has drawn its response, so the next screenshot shows it.
+Read-only tools (`screenshot`, `controls`, `read_screen`, `release_screen`, and `downloads`) are marked `readOnlyHint: true` in `tools/list`. `click` returns once the app has drawn its response, so the next screenshot shows it.
+
+**File uploads and browser downloads.**
+- Pass `files` (a non-empty list of absolute paths to existing regular files, mutually exclusive with `text`) to `press_control` targeting a browser `<input type="file">` control to attach files in one call without opening a GUI file chooser. The action log keeps only the file count and basenames, never full directory paths.
+- Browser downloads are written to a private per-session folder under `$XDG_STATE_HOME/hypr-computer/downloads/<start>-<pid>.session-<n>` (mode `0700`) so files survive session teardown and can be read directly via the path returned by `downloads`. Ended sessions' download folders are swept alongside action logs after the configured retention period (`log.days`, default 3 days).
 
 When the browser is in front and an input (`click`, `type`, `key`, `scroll`, `drag` or `move`, alone, as a `batch` step or as a replayed `run_workflow` step) sends its page to a new one, such as a link, a form sent with Return, or the page's own script, the input returns once the new page has loaded and painted, without an error: it waits up to `open_url`'s 20 seconds for the load, then up to 2 seconds for the page to paint. So its screenshot, and the next `batch` step, see the new page. A stop ends the wait, and so does a tab that closes or crashes. A move within the page, like a `#` link, and input that loads nothing aren't waited for, nor is input sent while another app is in front, even if it brings the browser to the front.
 

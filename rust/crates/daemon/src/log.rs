@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::SessionId;
-use domain::paths::LOG_NAME;
+use domain::paths::{DOWNLOADS_NAME, LOG_NAME};
 use serde_json::{Value, json};
 use tools::Call;
 use tracing::warn;
@@ -67,6 +67,17 @@ impl ActionLog {
         close_up(&log.state);
         log.sweep();
         Ok(log)
+    }
+
+    /// The persistent browser downloads directory (`<state>/downloads`).
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.state.join(DOWNLOADS_NAME)
+    }
+
+    /// This daemon's run identifier (`<start>-<pid>`), shared with per-session
+    /// download folders so retention sweep matches them identically to logs.
+    pub fn run_id(&self) -> &str {
+        &self.run
     }
 
     /// The log of this daemon's session `id`, which isn't removed while the
