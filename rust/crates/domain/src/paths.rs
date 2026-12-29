@@ -79,6 +79,24 @@ pub fn config_file(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Opt
     Some(xdg_dir(xdg_config_home, home, ".config")?.join("config.toml"))
 }
 
+/// The saved release channel file name inside `$XDG_CONFIG_HOME/hypr-computer`.
+pub const CHANNEL_NAME: &str = "channel";
+
+/// The optional build version metadata file name inside the install lib dir.
+pub const BUILD_VERSION_NAME: &str = "build-version";
+
+/// The user's saved release channel: `$XDG_CONFIG_HOME/hypr-computer/channel`, or
+/// `~/.config/hypr-computer/channel`.
+pub fn channel_file(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    Some(xdg_dir(xdg_config_home, home, ".config")?.join(CHANNEL_NAME))
+}
+
+/// The optional build version metadata file beside an installed binary:
+/// `<lib_dir>/build-version`.
+pub fn build_version_file(lib_dir: &Path) -> PathBuf {
+    lib_dir.join(BUILD_VERSION_NAME)
+}
+
 /// hypr-computer's dir in an XDG base dir: in `$XDG_..._HOME` (`xdg`), or in
 /// `~/<default>` when that is unset, empty or not absolute, as the XDG spec
 /// says. `None` if neither gives an absolute path.

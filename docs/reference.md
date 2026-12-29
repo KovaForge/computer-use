@@ -4,7 +4,7 @@ Everything hypr-computer does, in detail. New here? Start with the [README](../R
 
 On this page:
 
-- [Installing](#installing), [updating](#updating-and-rolling-back) and [uninstalling](#uninstalling)
+- [Installing](#installing), [updating](#updating-and-rolling-back) ([release channels](#release-channels)) and [uninstalling](#uninstalling)
 - [The agent's screen](#the-agents-screen), with [live views](#live-views) and [taking over](#taking-over)
 - [Tools](#tools) your agent gets
 - [The `hypr-computer` command](#the-hypr-computer-command)
@@ -39,9 +39,11 @@ curl -fsSL malik-na.github.io/hypr-computer | bash -s -- --clients=claude --yes
 | `--yes` | Don't ask for confirmation |
 | `--dry-run` | Show every step and change nothing |
 | `--clients=claude,codex` | Register only these agents (`none` for no agents) |
-| `--ref=TAG` | Install a specific release, such as `v1.0.0` |
+| `--channel=CH` | Release channel to install and track: `stable` (default), `rc`, or `edge` |
+| `--pre` | Alias for `--channel=rc` |
+| `--ref=TAG` | Install a specific release, such as `v1.0.0` (cannot combine with `--channel`/`--pre`) |
 
-The installer reads `HYPR_COMPUTER_RELEASES` (default `https://github.com/malik-na/hypr-computer/releases`) as the place to download releases from.
+The installer reads `HYPR_COMPUTER_RELEASES` (default `https://github.com/malik-na/hypr-computer/releases`) as the place to download releases from, and `HYPR_COMPUTER_RELEASES_API` (default `https://api.github.com/repos/malik-na/hypr-computer/releases?per_page=25`) when resolving the `rc` channel.
 
 **Other agents** (VS Code, Zed, Goose, Cline, Windsurf and more): see [Connecting your agent](clients.md).
 
@@ -72,6 +74,27 @@ It runs the installer that came with your install, as `bash install.sh --update`
 - **Your agents' settings are kept.** `update` registers no new agents. It points the agents that already have a `hypr-computer` entry at the shim, and leaves other servers and the entry's own settings, such as `env`, as they are. An agent it can't point at the new install keeps the entry it had and is named at the end. Moving from v0.8, such an agent would be left on the removed Python server, so the whole update is put back instead. For Claude Code, only your own scopes (user and local) are changed. A project's `.mcp.json` is never edited; if it has a `hypr-computer` entry, the installer and the uninstall name it so you can change it yourself.
 - **The Claude Code plugin** is updated too, if you use it.
 - **Another release.** Arguments go to the installer, so `hypr-computer update --ref=v1.0.1` installs that release. This is also how you go back to an earlier one.
+
+### Release channels
+
+By default hypr-computer tracks `stable` (tagged releases marked Latest). Three channels are available:
+
+| Channel | What you get | How to opt in |
+| --- | --- | --- |
+| `stable` | Latest tagged stable release (default; ignores pre-releases and `edge`) | `hypr-computer update --channel=stable` |
+| `rc` | Newest of release candidates (`vX.Y.Z-rc.N`) or stable releases, by SemVer | `hypr-computer update --channel=rc` (or `--pre`) |
+| `edge` | Rolling build from every push to `main` (tag `edge`, with `build-version` e.g. `1.6.0-edge.<sha>`) | `hypr-computer update --channel=edge` |
+
+You can also pick a channel on a fresh install:
+
+```bash
+curl -fsSL malik-na.github.io/hypr-computer | bash -s -- --channel=rc
+# or: --pre  /  --channel=edge
+```
+
+- **Channel persistence.** Passing `--channel=...` or `--pre` saves your channel to `${XDG_CONFIG_HOME:-~/.config}/hypr-computer/channel` transactionally (rolled back if the update fails or is interrupted). Future `hypr-computer update` runs stay on that channel automatically; `hypr-computer uninstall` removes the channel file.
+- **Checking your build.** `hypr-computer version` prints the exact version (`1.6.0` on normal `stable`, or e.g. `1.7.0-rc.1 (rc)` / `1.6.0-edge.e59af91 (edge)` when on a pre-release or non-stable channel).
+- **Switching back to `stable`.** Run `hypr-computer update --channel=stable`. This installs the latest stable release, clears any `edge` build-version metadata, and updates your saved channel to `stable`.
 
 ## Uninstalling
 
@@ -233,10 +256,10 @@ Each result also says what happened in words, such as `Clicked at (640, 400).`; 
 | `hypr-computer allow ...` | Set the limits on agents. See [Limits](#limits) |
 | `hypr-computer profile new\|list\|delete` | Manage saved browser profiles. See [Saved profiles](#saved-profiles) |
 | `hypr-computer check` | Run the self-check |
-| `hypr-computer update [ARGS]` | Install the latest release. See [Updating](#updating-and-rolling-back) |
+| `hypr-computer update [ARGS]` | Install the latest release on your channel (`--channel=stable\|rc\|edge`, `--pre`, `--ref=TAG`, `--restart`, `--dry-run`). See [Updating](#updating-and-rolling-back) |
 | `hypr-computer uninstall [--yes] [--dry-run]` | Remove this install. See [Uninstalling](#uninstalling) |
 | `hypr-computer register [--registered\|--remove] CLIENT...` | Point `codex`, `opencode`, `gemini` or `cursor` at this install's shim. The installer runs it. With `--registered`, only clients that already have a `hypr-computer` entry. With `--remove`, take the entry out (the uninstall runs it). Claude Code is registered by the installer through its own CLI |
-| `hypr-computer version` | Print the installed version |
+| `hypr-computer version` | Print the installed version (and channel when not on `stable`) |
 | `hypr-computer help` | Print the usage |
 
 `<agent>` is the name or session number in a live view's title, such as `claude-code` or `2`. A name matches every agent called that. The command takes the rest of the line as the name, so it can have several words.

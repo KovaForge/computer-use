@@ -65,6 +65,7 @@ macro_rules! plain_name {
     };
 }
 
+pub mod channel;
 pub mod control;
 pub mod lifecycle;
 pub mod limits;
