@@ -93,9 +93,32 @@ pub fn notifications(bus: Result<String, String>) -> Arc<dyn Notifications> {
 
 enum Request {
     Show(SessionId, Notification),
+    ShowTakeOver(SessionId, u64, Notification),
     Send(Notification),
     /// Answered once every request before it is sent.
     Flush(oneshot::Sender<()>),
+}
+
+#[derive(Clone, Copy)]
+enum Waiting {
+    Session(SessionId),
+    TakeOver(SessionId, u64),
+}
+
+impl Waiting {
+    fn shown(self, id: u32) -> Heard {
+        match self {
+            Waiting::Session(session) => Heard::Shown(session, id),
+            Waiting::TakeOver(session, request) => Heard::TakeOverShown(session, request, id),
+        }
+    }
+
+    fn failed(self, why: String) -> Heard {
+        match self {
+            Waiting::Session(session) => Heard::Failed(session, why),
+            Waiting::TakeOver(session, request) => Heard::TakeOverFailed(session, request, why),
+        }
+    }
 }
 
 struct DBusNotifications {
@@ -107,6 +130,12 @@ impl Notifications for DBusNotifications {
     fn show(&self, session: SessionId, notification: Notification) {
         // Fails only once the runtime is shutting down.
         let _ = self.requests.send(Request::Show(session, notification));
+    }
+
+    fn show_takeover(&self, session: SessionId, request: u64, notification: Notification) {
+        let _ = self
+            .requests
+            .send(Request::ShowTakeOver(session, request, notification));
     }
 
     fn send(&self, notification: Notification) {
@@ -159,10 +188,22 @@ async fn serve(
                 Some(Request::Show(session, notification)) => {
                     match send(&connection, &notification, true).await {
                         Ok(serial) => {
-                            hearing.waiting.insert(serial, session);
+                            hearing.waiting.insert(serial, Waiting::Session(session));
                         }
                         Err(why) => {
                             let _ = heard.send(Heard::Failed(session, why));
+                        }
+                    }
+                }
+                Some(Request::ShowTakeOver(session, req, notification)) => {
+                    match send(&connection, &notification, true).await {
+                        Ok(serial) => {
+                            hearing
+                                .waiting
+                                .insert(serial, Waiting::TakeOver(session, req));
+                        }
+                        Err(why) => {
+                            let _ = heard.send(Heard::TakeOverFailed(session, req, why));
                         }
                     }
                 }
@@ -185,8 +226,8 @@ async fn serve(
                 None => {
                     let why = "the session bus closed the connection".to_owned();
                     warn!("no more desktop notifications: {why}");
-                    for (_, session) in hearing.waiting.drain() {
-                        let _ = heard.send(Heard::Failed(session, why.clone()));
+                    for (_, waiting) in hearing.waiting.drain() {
+                        let _ = heard.send(waiting.failed(why.clone()));
                     }
                     return refuse(requests, heard, why).await;
                 }
@@ -205,6 +246,9 @@ async fn refuse(
         match request {
             Request::Show(session, _) => {
                 let _ = heard.send(Heard::Failed(session, why.clone()));
+            }
+            Request::ShowTakeOver(session, req, _) => {
+                let _ = heard.send(Heard::TakeOverFailed(session, req, why.clone()));
             }
             Request::Send(_) => {}
             Request::Flush(done) => {
@@ -309,7 +353,7 @@ async fn send(
 /// What the task knows to make sense of what it hears.
 struct Hearing {
     /// The calls waiting for their answer, by serial.
-    waiting: HashMap<NonZeroU32, SessionId>,
+    waiting: HashMap<NonZeroU32, Waiting>,
     /// The service's unique name: only its signals are the user's answers.
     service: Option<String>,
 }
@@ -350,19 +394,19 @@ impl Hearing {
                 }
             }
             Type::MethodReturn => {
-                let session = self.waiting.remove(&header.reply_serial()?)?;
+                let waiting = self.waiting.remove(&header.reply_serial()?)?;
                 Some(match message.body().deserialize::<u32>() {
-                    Ok(id) => Heard::Shown(session, id),
-                    Err(e) => Heard::Failed(session, format!("the service's answer is wrong: {e}")),
+                    Ok(id) => waiting.shown(id),
+                    Err(e) => waiting.failed(format!("the service's answer is wrong: {e}")),
                 })
             }
             Type::Error => {
-                let session = self.waiting.remove(&header.reply_serial()?)?;
+                let waiting = self.waiting.remove(&header.reply_serial()?)?;
                 let name = header
                     .error_name()
                     .map_or_else(String::new, |e| e.to_string());
                 let detail = message.body().deserialize::<String>().unwrap_or_default();
-                Some(Heard::Failed(session, format!("{name}: {detail}")))
+                Some(waiting.failed(format!("{name}: {detail}")))
             }
             _ => None,
         }

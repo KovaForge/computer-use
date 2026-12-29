@@ -94,7 +94,7 @@ fn update_leaves_daemon_running_when_an_agent_session_is_active_and_warns() {
     let mut shim = Shim::start(&lab.env);
     let init = shim.initialize();
     assert_eq!(init["serverInfo"]["name"], "hypr-computer");
-    // FORK PATCH: #1: a session starts with its first tool call.
+    // A session starts with its first tool call (#265).
     shim.screenshot();
 
     lab.publish("v1.0.1", &[], true, true);
@@ -137,6 +137,8 @@ fn update_with_restart_stops_daemon_even_when_an_agent_is_active() {
 
     let mut shim = Shim::start(&lab.env);
     let _ = shim.initialize();
+    // A session starts with its first tool call (#265).
+    shim.screenshot();
 
     lab.publish("v1.0.1", &[], true, true);
     let ran = run_installed_update(&lab, &["--restart"]);

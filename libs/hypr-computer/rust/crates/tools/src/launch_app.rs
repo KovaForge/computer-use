@@ -116,6 +116,7 @@ impl Tool for LaunchApp {
                     "additionalProperties": {"type": "string"},
                     "description": "Optional extra environment variables (KEY: VALUE) for the app. Sandbox, loader (LD_*), PATH, proxy, and HYPR_COMPUTER_* variables are refused. To try an app on a throwaway home, set HOME to an absolute path: the XDG_*_HOME directories then follow it, unless you set them here too. Setting only an XDG_*_HOME leaves the rest on the user's real home.",
                 },
+                "screenshot": args::screenshot_schema(),
             },
             "required": ["app"],
         });
@@ -123,7 +124,8 @@ impl Tool for LaunchApp {
             "launch_app",
             "Start an installed app on your screen. Returns once its window is \
              there: it fills the screen, in front of any other. The app, and \
-             everything it starts, ends with your session.",
+             everything it starts, ends with your session. Pass `screenshot: true` \
+             to include a screenshot after it opens.",
             schema,
         )
     }
@@ -132,12 +134,16 @@ impl Tool for LaunchApp {
         Effect::Launch
     }
 
+    fn takes_screenshot(&self) -> bool {
+        true
+    }
+
     /// FORK PATCH: #4: log only env variable keys, never their values.
     fn logged(&self, args: &Map<String, Value>) -> Map<String, Value> {
         let mut logged = Map::new();
         for (key, value) in args {
             let safe = match key.as_str() {
-                "app" | "args" => value.clone(),
+                "app" | "args" | "screenshot" => value.clone(),
                 "env" => match value.as_object() {
                     Some(map) => {
                         let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();

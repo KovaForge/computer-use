@@ -59,7 +59,7 @@ impl Tool for Controls {
             let find = args::optional_string(&args, "find")?;
             let role = args::optional_string(&args, "role")?;
             let limit = args::count(&args, "limit", DEFAULT_LIMIT, (1, 500))? as usize;
-            Ok(match screen.controls(find, role).await {
+            Ok(match screen.controls_limited(find, role, limit).await {
                 Ok(Some(list)) if list.is_empty() => {
                     ToolOutput::text("No matching accessibility controls found.")
                 }

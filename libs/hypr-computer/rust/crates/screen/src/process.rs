@@ -12,21 +12,22 @@ use std::time::{Duration, Instant};
 
 use domain::SessionId;
 use ports::{
-    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, InputGate, Launched,
-    OpenedPage, Png, PressedControl, Screen, ScreenError, ScreenProcess, Screens, UserInput,
-    ViewNotice, WebPage,
+    Action, AppCommand, BoxFuture, BrowserTab, Control, ControlTarget, CropPatch, DownloadInfo,
+    InputGate, Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError,
+    ScreenProcess, Screens, TabSelector, UserInput, ViewNotice, WaitCondition, WaitOutcome,
+    WebPage, WindowInfo,
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, OnceCell, watch};
+use tokio::sync::{Mutex, Notify, OnceCell, watch};
 use tokio::time::timeout;
 use tracing::warn;
 
 use crate::SIZE;
 use crate::a11y::A11yCache;
 use crate::apps::Apps;
-use crate::browser::Browser;
+use crate::browser::{Browser, TrackedDownload};
 use crate::bus::ScreenBus;
 use crate::protocol::{READY, Reply, Request, Status, USER_SOCKET};
 use crate::settle::parts;
@@ -57,6 +58,7 @@ pub struct ScreenProcesses {
     browser: Option<PathBuf>,
     proxy: SocketAddr,
     profiles: Option<PathBuf>,
+    downloads: Option<(PathBuf, String)>,
 }
 
 impl ScreenProcesses {
@@ -75,7 +77,16 @@ impl ScreenProcesses {
             browser,
             proxy,
             profiles,
+            downloads: None,
         }
+    }
+
+    /// Configures the persistent downloads root and daemon run identifier so
+    /// each session gets a private persistent folder `<root>/<run>.session-<n>`
+    /// that survives session teardown and is swept alongside log retention.
+    pub fn with_downloads(mut self, root: PathBuf, run: String) -> Self {
+        self.downloads = Some((root, run));
+        self
     }
 }
 
@@ -116,6 +127,10 @@ impl Screens for ScreenProcesses {
             let _ = child.wait().await;
             gone.send_replace(true);
         });
+        let downloads_dir = match &self.downloads {
+            Some((root, run)) => root.join(format!("{run}.session-{}", session.get())),
+            None => dir.join("downloads"),
+        };
         Ok(Arc::new(ScreenChild {
             pid,
             group,
@@ -135,6 +150,9 @@ impl Screens for ScreenProcesses {
             proxy: self.proxy,
             bus: OnceCell::new(),
             a11y: std::sync::Mutex::new(A11yCache::default()),
+            downloads_dir,
+            downloads: Arc::new(std::sync::Mutex::new(Vec::new())),
+            download_notify: Arc::new(Notify::new()),
         }))
     }
 }
@@ -179,6 +197,12 @@ pub(crate) struct ScreenChild {
     pub(crate) bus: OnceCell<ScreenBus>,
     /// Latest accessibility controls scan, for `press_control(id=...)`.
     pub(crate) a11y: std::sync::Mutex<A11yCache>,
+    /// Private persistent directory where this session's browser downloads land.
+    pub(crate) downloads_dir: PathBuf,
+    /// Browser downloads tracked during this session (survives browser exit).
+    pub(crate) downloads: Arc<std::sync::Mutex<Vec<TrackedDownload>>>,
+    /// Wakes `downloads(wait_ms)` whenever download state changes.
+    pub(crate) download_notify: Arc<Notify>,
 }
 
 pub(crate) struct Pipe {
@@ -190,6 +214,7 @@ pub(crate) struct Pipe {
 enum Answer {
     Png(Vec<u8>),
     Raw(Vec<u8>),
+    Json(Vec<u8>),
     Status(Status),
     Done(u64),
 }
@@ -237,7 +262,23 @@ impl Pipe {
                     .map_err(|e| ScreenError(format!("can't read from the screen: {e}")))?;
                 Ok(Ok(Answer::Raw(bytes)))
             }
+            (Request::GetClipboard, Some(Reply::Json(len))) if len <= MAX_REPLY => {
+                let mut bytes = vec![0; len];
+                self.stdout
+                    .read_exact(&mut bytes)
+                    .await
+                    .map_err(|e| ScreenError(format!("can't read from the screen: {e}")))?;
+                Ok(Ok(Answer::Json(bytes)))
+            }
             (Request::Status, Some(Reply::Status(status))) => Ok(Ok(Answer::Status(status))),
+            (Request::Windows, Some(Reply::Json(len))) if len <= MAX_REPLY => {
+                let mut bytes = vec![0; len];
+                self.stdout
+                    .read_exact(&mut bytes)
+                    .await
+                    .map_err(|e| ScreenError(format!("can't read from the screen: {e}")))?;
+                Ok(Ok(Answer::Json(bytes)))
+            }
             (
                 Request::Act(_)
                 | Request::Press(_)
@@ -245,9 +286,11 @@ impl Pipe {
                 | Request::Release(_)
                 | Request::KeyDown(_)
                 | Request::KeyUp(_)
+                | Request::FocusWindow(_)
                 | Request::View(_)
                 | Request::CloseView
-                | Request::ReleaseButtons,
+                | Request::ReleaseButtons
+                | Request::SetClipboard(_),
                 Some(Reply::Done(commits)),
             ) => Ok(Ok(Answer::Done(commits))),
             (_, Some(Reply::Error(why))) => Ok(Err(why)),
@@ -307,6 +350,109 @@ impl ScreenChild {
             Answer::Png(png) => Ok(png),
             _ => Err(mismatch()),
         }
+    }
+
+    async fn get_clipboard_text(&self) -> Result<Option<String>, ScreenError> {
+        match self
+            .ask_on(&mut *self.pipe.lock().await, &Request::GetClipboard)
+            .await?
+        {
+            Answer::Json(bytes) => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                    ScreenError(format!("the screen returned invalid clipboard JSON: {e}"))
+                })?;
+                match value.get("text") {
+                    Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+                    Some(serde_json::Value::Null) => Ok(None),
+                    _ => Err(ScreenError(
+                        "the screen returned malformed clipboard JSON".to_owned(),
+                    )),
+                }
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    async fn set_clipboard_text(&self, text: &str) -> Result<(), ScreenError> {
+        match self
+            .ask_on(
+                &mut *self.pipe.lock().await,
+                &Request::SetClipboard(text.to_owned()),
+            )
+            .await?
+        {
+            Answer::Done(_) => Ok(()),
+            _ => Err(mismatch()),
+        }
+    }
+
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>, ScreenError> {
+        let bytes = match self
+            .ask_on(&mut *self.pipe.lock().await, &Request::Windows)
+            .await?
+        {
+            Answer::Json(bytes) => bytes,
+            _ => return Err(mismatch()),
+        };
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| ScreenError(format!("the screen returned bad window json: {e}")))?;
+        let Some(entries) = value.as_array() else {
+            return Err(ScreenError(
+                "the screen's window list isn't a JSON array".to_owned(),
+            ));
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(id) = entry.get("id").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let app_id = entry
+                .get("app_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let title = entry
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let front = entry
+                .get("front")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let pid = entry
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok());
+            let app = pid.and_then(|pid| self.apps.of(pid));
+            out.push(WindowInfo {
+                id,
+                app_id,
+                app,
+                title,
+                front,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn focus_window_with_gate(
+        &self,
+        id: u64,
+        gate: &dyn InputGate,
+    ) -> Result<(), ScreenError> {
+        {
+            let mut pipe = self.pipe.lock().await;
+            match self.ask_on(&mut pipe, &Request::FocusWindow(id)).await? {
+                Answer::Done(_) => {}
+                _ => return Err(mismatch()),
+            }
+            self.wait_read(&mut pipe, gate).await?;
+        }
+        if let Ok(mut cache) = self.a11y.lock() {
+            *cache = A11yCache::default();
+        }
+        Ok(())
     }
 
     async fn crop_patch(&self, x: u32, y: u32, side: u32) -> Result<CropPatch, ScreenError> {
@@ -396,6 +542,19 @@ impl ScreenChild {
             Some(watch) => self.follow_navigation(watch, gate).await,
             None => Ok(()),
         }
+    }
+
+    /// Runs a sequence of input `actions` through `gate` and waits only for the
+    /// app to read them (skipping `settle` and navigation watch), used for
+    /// intermediate non-submitting `press_control` fills in a `batch`.
+    pub(crate) async fn act_batch_fast(
+        &self,
+        actions: Vec<Action>,
+        gate: &dyn InputGate,
+    ) -> Result<(), ScreenError> {
+        let mut pipe = self.pipe.lock().await;
+        self.send_parts(&mut pipe, actions, false, gate).await?;
+        self.wait_read(&mut pipe, gate).await
     }
 
     /// Does `actions`, asking `gate` before each input part (except release),
@@ -593,6 +752,10 @@ impl Screen for ScreenChild {
         Box::pin(self.act_fast(action, &Open))
     }
 
+    fn settles_actions(&self) -> bool {
+        true
+    }
+
     fn reference_crop(
         &self,
         x: u32,
@@ -610,8 +773,28 @@ impl Screen for ScreenChild {
         Box::pin(self.until_teardown(self.open_web_page(page, &Open)))
     }
 
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<BrowserTab>, ScreenError>> {
+        Box::pin(self.until_teardown(self.list_browser_tabs()))
+    }
+
+    fn switch_tab(
+        &self,
+        selector: TabSelector,
+        close: bool,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        Box::pin(self.until_teardown(self.switch_browser_tab(selector, close, &Open)))
+    }
+
     fn front_app(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async move { self.apps.of(self.status().await.ok()?.front?) })
+    }
+
+    fn windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, ScreenError>> {
+        Box::pin(self.list_windows())
+    }
+
+    fn focus_window(&self, id: u64) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(self.focus_window_with_gate(id, &Open))
     }
 
     fn controls(
@@ -619,11 +802,36 @@ impl Screen for ScreenChild {
         find: Option<String>,
         role: Option<String>,
     ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
-        Box::pin(self.list_controls(find, role))
+        Box::pin(self.list_controls(find, role, usize::MAX))
+    }
+
+    fn controls_limited(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        Box::pin(self.list_controls(find, role, limit))
     }
 
     fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
-        Box::pin(self.read_screen_text())
+        Box::pin(async move { self.read_screen_text(&ReadTextQuery::default()).await })
+    }
+
+    fn read_text_query<'a>(
+        &'a self,
+        query: &'a ReadTextQuery,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        Box::pin(self.read_screen_text(query))
+    }
+
+    fn read_clipboard(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        Box::pin(self.get_clipboard_text())
+    }
+
+    fn set_clipboard(&self, text: &str) -> BoxFuture<'_, Result<(), ScreenError>> {
+        let text = text.to_owned();
+        Box::pin(async move { self.set_clipboard_text(&text).await })
     }
 
     fn press_control(
@@ -632,7 +840,35 @@ impl Screen for ScreenChild {
         text: Option<String>,
         enter: bool,
     ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
-        Box::pin(self.press_a11y_control(target, text, enter, &Open))
+        Box::pin(self.press_a11y_control(target, text, enter, true, &Open))
+    }
+
+    fn press_control_fast(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(self.press_a11y_control(target, text, enter, false, &Open))
+    }
+
+    fn upload_files(
+        &self,
+        target: ControlTarget,
+        files: Vec<String>,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(self.upload_a11y_files(target, files, &Open))
+    }
+
+    fn downloads(&self, wait: Duration) -> BoxFuture<'_, Result<Vec<DownloadInfo>, ScreenError>> {
+        Box::pin(self.list_downloads(wait, &Open))
+    }
+
+    fn wait_for(
+        &self,
+        condition: WaitCondition,
+    ) -> BoxFuture<'_, Result<WaitOutcome, ScreenError>> {
+        Box::pin(self.until_teardown(self.wait_for_condition(condition, &Open)))
     }
 }
 
@@ -746,6 +982,18 @@ impl ScreenProcess for ScreenChild {
         })
     }
 
+    fn switch_tab_gated(
+        &self,
+        selector: TabSelector,
+        close: bool,
+        gate: Arc<dyn InputGate>,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        Box::pin(async move {
+            self.until_teardown(self.switch_browser_tab(selector, close, gate.as_ref()))
+                .await
+        })
+    }
+
     fn press_control_gated<'a>(
         &'a self,
         target: ControlTarget,
@@ -753,7 +1001,50 @@ impl ScreenProcess for ScreenChild {
         enter: bool,
         gate: &'a dyn InputGate,
     ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
-        Box::pin(self.press_a11y_control(target, text, enter, gate))
+        Box::pin(self.press_a11y_control(target, text, enter, true, gate))
+    }
+
+    fn press_control_fast_gated<'a>(
+        &'a self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
+        Box::pin(self.press_a11y_control(target, text, enter, false, gate))
+    }
+
+    fn upload_files_gated<'a>(
+        &'a self,
+        target: ControlTarget,
+        files: Vec<String>,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
+        Box::pin(self.upload_a11y_files(target, files, gate))
+    }
+
+    fn downloads_gated<'a>(
+        &'a self,
+        wait: Duration,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<Vec<DownloadInfo>, ScreenError>> {
+        Box::pin(self.list_downloads(wait, gate))
+    }
+
+    fn wait_for_gated<'a>(
+        &'a self,
+        condition: WaitCondition,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<WaitOutcome, ScreenError>> {
+        Box::pin(self.until_teardown(self.wait_for_condition(condition, gate)))
+    }
+
+    fn focus_window_gated<'a>(
+        &'a self,
+        id: u64,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<(), ScreenError>> {
+        Box::pin(self.focus_window_with_gate(id, gate))
     }
 
     fn user_input(&self) -> BoxFuture<'_, Option<UserInput>> {
@@ -796,6 +1087,9 @@ impl ScreenProcess for ScreenChild {
             {
                 warn!("can't remove {}: {e}", self.dir.display());
             }
+            // Keep downloaded files after session teardown; only prune the
+            // persistent session downloads directory if nothing was downloaded.
+            let _ = fs::remove_dir(&self.downloads_dir);
         })
     }
 }

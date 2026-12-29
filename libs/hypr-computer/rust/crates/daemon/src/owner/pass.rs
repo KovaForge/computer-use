@@ -8,15 +8,16 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use domain::SessionId;
 use domain::limits::{Refusal as LimitRefusal, normalize_site};
 use domain::profiles::ProfileName;
 use domain::stop::{Effect, Event};
 use ports::{
-    Action, AppCommand, BoxFuture, Control, ControlTarget, CropPatch, InputGate, Launched,
-    OpenedPage, Png, PressedControl, Screen, ScreenError, ScreenProcess, WebPage,
+    Action, AppCommand, BoxFuture, BrowserTab, Control, ControlTarget, CropPatch, DownloadInfo,
+    InputGate, Launched, OpenedPage, Png, PressedControl, ReadTextQuery, Screen, ScreenError,
+    ScreenProcess, TabSelector, WaitCondition, WaitOutcome, WebPage, WindowInfo,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -191,6 +192,10 @@ impl Screen for Pass {
         })
     }
 
+    fn settles_actions(&self) -> bool {
+        self.screen.settles_actions()
+    }
+
     fn reference_crop(
         &self,
         x: u32,
@@ -258,6 +263,53 @@ impl Screen for Pass {
         self.screen.front_app()
     }
 
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<BrowserTab>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.tabs().await
+        })
+    }
+
+    fn switch_tab(
+        &self,
+        selector: TabSelector,
+        close: bool,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            let gate = Arc::new(Stop(self.stop.clone()));
+            self.unless_stopped(async move { screen.switch_tab_gated(selector, close, gate).await })
+                .await
+        })
+    }
+
+    fn windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.windows().await
+        })
+    }
+
+    fn focus_window(&self, id: u64) -> BoxFuture<'_, Result<(), ScreenError>> {
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let focused = self.screen.focus_window_gated(id, self).await;
+            self.abort().await;
+            focused
+        })
+    }
+
     fn controls(
         &self,
         find: Option<String>,
@@ -271,12 +323,62 @@ impl Screen for Pass {
         })
     }
 
+    fn controls_limited(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.controls_limited(find, role, limit).await
+        })
+    }
+
     fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
         Box::pin(async move {
             if self.is_stopped() {
                 return Err(self.refused());
             }
             self.screen.read_text().await
+        })
+    }
+
+    fn read_text_query<'a>(
+        &'a self,
+        query: &'a ReadTextQuery,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            self.screen.read_text_query(query).await
+        })
+    }
+
+    fn read_clipboard(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            self.unless_stopped(async move { screen.read_clipboard().await })
+                .await
+        })
+    }
+
+    fn set_clipboard(&self, text: &str) -> BoxFuture<'_, Result<(), ScreenError>> {
+        let text = text.to_owned();
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            self.unless_stopped(async move { screen.set_clipboard(&text).await })
+                .await
         })
     }
 
@@ -297,6 +399,71 @@ impl Screen for Pass {
                 .await;
             self.abort().await;
             pressed
+        })
+    }
+
+    fn press_control_fast(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let pressed = self
+                .screen
+                .press_control_fast_gated(target, text, enter, self)
+                .await;
+            self.abort().await;
+            pressed
+        })
+    }
+
+    fn upload_files(
+        &self,
+        target: ControlTarget,
+        files: Vec<String>,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        Box::pin(async move {
+            if !self.ask(false).await {
+                self.abort().await;
+                return Err(self.refused());
+            }
+            let uploaded = self.screen.upload_files_gated(target, files, self).await;
+            self.abort().await;
+            uploaded
+        })
+    }
+
+    fn downloads(&self, wait: Duration) -> BoxFuture<'_, Result<Vec<DownloadInfo>, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            let gate = Arc::new(Stop(self.stop.clone()));
+            self.unless_stopped(async move { screen.downloads_gated(wait, gate.as_ref()).await })
+                .await
+        })
+    }
+
+    fn wait_for(
+        &self,
+        condition: WaitCondition,
+    ) -> BoxFuture<'_, Result<WaitOutcome, ScreenError>> {
+        Box::pin(async move {
+            if self.is_stopped() {
+                return Err(self.refused());
+            }
+            let screen = self.screen.clone();
+            let gate = Arc::new(Stop(self.stop.clone()));
+            self.unless_stopped(
+                async move { screen.wait_for_gated(condition, gate.as_ref()).await },
+            )
+            .await
         })
     }
 

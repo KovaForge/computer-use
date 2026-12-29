@@ -108,17 +108,12 @@ impl Hyprland {
             .collect()
     }
 
-    async fn ask(&self, request: String) -> Result<(), DesktopError> {
-        match self.reply(&request).await?.trim() {
-            "ok" => Ok(()),
-            refused => Err(DesktopError(format!(
-                "Hyprland refused {request:?}: {refused}"
-            ))),
-        }
+    /// What Hyprland answers `request` with (also used by FORK PATCH #2).
+    pub(crate) async fn reply(&self, request: &str) -> Result<String, DesktopError> {
+        self.query(request).await
     }
 
-    /// FORK PATCH: #2: what Hyprland answers `request` with.
-    pub(crate) async fn reply(&self, request: &str) -> Result<String, DesktopError> {
+    async fn query(&self, request: &str) -> Result<String, DesktopError> {
         let asked = async {
             let (socket, stream) = self.connect().await;
             let answer = async {
@@ -135,6 +130,16 @@ impl Hyprland {
             Ok((_, Ok(reply))) => Ok(reply),
             Ok((socket, Err(e))) => Err(unanswered(&socket, &e)),
             Err(e) => Err(unanswered(&self.socket(&self.known()), &e)),
+        }
+    }
+
+    async fn ask(&self, request: String) -> Result<(), DesktopError> {
+        let reply = self.query(&request).await?;
+        match reply.trim() {
+            "ok" => Ok(()),
+            refused => Err(DesktopError(format!(
+                "Hyprland refused {request:?}: {refused}"
+            ))),
         }
     }
 
@@ -174,9 +179,305 @@ impl Desktop for Hyprland {
         })
     }
 
+    fn focus_view(&self, title: &str) -> BoxFuture<'_, Result<String, DesktopError>> {
+        let title = title.to_owned();
+        Box::pin(async move {
+            let place = self.show_views().await?;
+            if let Ok(clients) = self.query("j/clients").await
+                && let Some(address) = find_view_address(&clients, &title)
+            {
+                let _ = self
+                    .ask(format!(
+                        "/dispatch hl.dsp.focus({{window = \"address:{address}\"}})"
+                    ))
+                    .await;
+            }
+            Ok(place)
+        })
+    }
+
     fn notify(&self, message: String) -> BoxFuture<'_, Result<(), DesktopError>> {
         // Icon 1 (info), the theme's colour; the rest of the line is the text.
         let message = message.replace('\n', " ");
         Box::pin(self.ask(format!("/notify 1 {NOTICE_MS} 0 {message}")))
+    }
+}
+
+/// Maximum nesting depth accepted while scanning `j/clients` JSON.
+const MAX_JSON_DEPTH: usize = 32;
+
+/// Finds the Hyprland window address (`0x...`) of a mapped live view window
+/// (`class == APP_ID`, `title == expected_title`) in the `j/clients` JSON array.
+fn find_view_address(clients_json: &str, expected_title: &str) -> Option<String> {
+    let mut cur = JsonCursor::new(clients_json);
+    cur.skip_ws();
+    cur.eat_byte(b'[')?;
+    cur.skip_ws();
+    if cur.peek() == Some(b']') {
+        return None;
+    }
+    loop {
+        cur.skip_ws();
+        if cur.peek() == Some(b'{') {
+            if let Some(addr) = cur.scan_client_object(expected_title)? {
+                return Some(addr);
+            }
+        } else {
+            cur.skip_value(0)?;
+        }
+        cur.skip_ws();
+        match cur.next_byte()? {
+            b',' => continue,
+            b']' => return None,
+            _ => return None,
+        }
+    }
+}
+
+fn is_valid_hex_address(addr: &str) -> bool {
+    addr.strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn eat_byte(&mut self, expected: u8) -> Option<()> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    /// Scans one client JSON object; returns `Some(Some(addr))` if it matches
+    /// the live view, `Some(None)` if it doesn't, or `None` on malformed JSON.
+    fn scan_client_object(&mut self, expected_title: &str) -> Option<Option<String>> {
+        self.eat_byte(b'{')?;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(None);
+        }
+        let mut address: Option<String> = None;
+        let mut class: Option<String> = None;
+        let mut title: Option<String> = None;
+        let mut mapped: Option<bool> = None;
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            self.eat_byte(b':')?;
+            self.skip_ws();
+            match key.as_str() {
+                "address" if self.peek() == Some(b'"') => address = Some(self.parse_string()?),
+                "class" if self.peek() == Some(b'"') => class = Some(self.parse_string()?),
+                "title" if self.peek() == Some(b'"') => title = Some(self.parse_string()?),
+                "mapped" if matches!(self.peek(), Some(b't' | b'f')) => {
+                    mapped = Some(self.parse_bool()?);
+                }
+                _ => self.skip_value(1)?,
+            }
+            self.skip_ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b'}' => break,
+                _ => return None,
+            }
+        }
+        let matched = class.as_deref() == Some(APP_ID)
+            && title.as_deref() == Some(expected_title)
+            && mapped != Some(false);
+        if matched
+            && let Some(addr) = address
+            && is_valid_hex_address(&addr)
+        {
+            return Some(Some(addr));
+        }
+        Some(None)
+    }
+
+    fn parse_bool(&mut self) -> Option<bool> {
+        let rest = self.bytes.get(self.pos..)?;
+        if rest.starts_with(b"true") {
+            self.pos += 4;
+            Some(true)
+        } else if rest.starts_with(b"false") {
+            self.pos += 5;
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.eat_byte(b'"')?;
+        let mut out = String::new();
+        while let Some(b) = self.next_byte() {
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = self.next_byte()?;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                self.eat_byte(b'\\')?;
+                                self.eat_byte(b'u')?;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let scalar = 0x10000
+                                    + ((u32::from(code) - 0xD800) << 10)
+                                    + (u32::from(low) - 0xDC00);
+                                out.push(char::from_u32(scalar)?);
+                            } else {
+                                out.push(char::from_u32(u32::from(code))?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                b if b < 0x20 => return None,
+                b if b < 0x80 => out.push(b as char),
+                _ => {
+                    let start = self.pos - 1;
+                    let tail = self.bytes.get(start..)?;
+                    let rest = std::str::from_utf8(tail).ok()?;
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    self.pos = start + ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let mut val: u16 = 0;
+        for _ in 0..4 {
+            let b = self.next_byte()?;
+            let digit = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return None,
+            };
+            val = (val << 4) | digit;
+        }
+        Some(val)
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                let _ = self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_ws();
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    self.eat_byte(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.next_byte()? {
+                        b',' => continue,
+                        b'}' => return Some(()),
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.next_byte()? {
+                        b',' => continue,
+                        b']' => return Some(()),
+                        _ => return None,
+                    }
+                }
+            }
+            b't' => {
+                let _ = self.parse_bool()?;
+                Some(())
+            }
+            b'f' => {
+                let _ = self.parse_bool()?;
+                Some(())
+            }
+            b'n' => {
+                if self.bytes.get(self.pos..)?.starts_with(b"null") {
+                    self.pos += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                while matches!(
+                    self.peek(),
+                    Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                ) {
+                    self.pos += 1;
+                }
+                Some(())
+            }
+            _ => None,
+        }
     }
 }

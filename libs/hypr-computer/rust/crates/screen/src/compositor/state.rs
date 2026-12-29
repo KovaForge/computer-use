@@ -28,6 +28,7 @@ use smithay::wayland::xdg_activation::XdgActivationState;
 pub mod text_input;
 
 use crate::backend::Backend;
+use crate::clipboard::Clipboard;
 use crate::keymap::Keymap;
 use crate::overlay::AgentOverlay;
 use crate::reading::Reading;
@@ -68,6 +69,8 @@ pub struct State {
     /// counts as new. Only `shown` is on the screen.
     pub windows: Vec<Window>,
     pub shown: Option<Window>,
+    /// Next monotonic id assigned to newly mapped app windows (starts at 1).
+    pub next_window_id: u64,
     /// New windows that haven't made their first commit: not on the screen
     /// until they are vetted (`vaults.rs`).
     pub pending: Vec<ToplevelSurface>,
@@ -98,6 +101,7 @@ pub struct State {
     pub dmabuf_state: DmabufState,
     pub seat_state: SeatState<State>,
     pub data_device_state: DataDeviceState,
+    pub clipboard: Clipboard,
     pub seat: Seat<State>,
     pub xdg_activation_state: XdgActivationState,
     /// The keyboard's keymap, to look keys up in.
@@ -152,6 +156,7 @@ impl State {
             dmabuf_state: DmabufState::new(),
             seat_state,
             data_device_state: DataDeviceState::new::<State>(&display),
+            clipboard: Clipboard::default(),
             seat,
             xdg_activation_state: XdgActivationState::new::<State>(&display),
             text_input: TextInputState::new(&display),
@@ -174,6 +179,7 @@ impl State {
             output,
             windows: Vec::new(),
             shown: None,
+            next_window_id: 1,
             pending: Vec::new(),
             refused: 0,
             popups: PopupManager::default(),

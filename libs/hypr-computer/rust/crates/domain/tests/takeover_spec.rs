@@ -7,7 +7,7 @@
 //! from a `TakenOver` to the next `Given`.
 #![forbid(unsafe_code)]
 
-use domain::takeover::{Call, Control, Effect, Event, Key, TakeOvers};
+use domain::takeover::{Call, Control, Effect, Event, Key, Request, TakeOvers};
 use proptest::prelude::*;
 
 type Id = u32;
@@ -27,9 +27,13 @@ enum Kind {
     OtherKey,
     Take,
     Give,
+    RequestTakeOver,
+    CancelRequest,
+    TimeoutRequest,
+    StopRequest,
 }
 
-const KINDS: [Kind; 10] = [
+const KINDS: [Kind; 14] = [
     Kind::Connect,
     Kind::Disconnect,
     Kind::ToolCall,
@@ -40,6 +44,10 @@ const KINDS: [Kind; 10] = [
     Kind::OtherKey,
     Kind::Take,
     Kind::Give,
+    Kind::RequestTakeOver,
+    Kind::CancelRequest,
+    Kind::TimeoutRequest,
+    Kind::StopRequest,
 ];
 
 /// One slot of the world.
@@ -65,7 +73,11 @@ fn about(event: Event<Id>) -> Option<Id> {
         | Event::Click(k)
         | Event::Pointer(k)
         | Event::Key(k, _)
-        | Event::Take(k) => Some(k),
+        | Event::Take(k)
+        | Event::RequestTakeOver(k)
+        | Event::CancelRequest(k)
+        | Event::TimeoutRequest(k)
+        | Event::StopRequest(k) => Some(k),
         Event::Give => None,
     }
 }
@@ -77,7 +89,11 @@ fn names(effect: Effect<Id>) -> Id {
         | Effect::Resume(k)
         | Effect::Forward(k)
         | Effect::TakenOver(k)
-        | Effect::Given(k) => k,
+        | Effect::Given(k)
+        | Effect::RequestDone(k)
+        | Effect::RequestDeclined(k)
+        | Effect::RequestTimedOut(k)
+        | Effect::RequestStopped(k) => k,
     }
 }
 
@@ -134,6 +150,7 @@ fn escape_twice_hands_back(t: &TakeOvers<Id>, id: Id) -> Result<(), TestCaseErro
     if before.control != Control::User {
         return Ok(());
     }
+    let before_req = t.request(id);
     let mut t = t.clone();
     let first = t.step(Event::Key(id, Key::Escape));
     let effects = if first.contains(&Effect::Given(id)) {
@@ -151,6 +168,9 @@ fn escape_twice_hands_back(t: &TakeOvers<Id>, id: Id) -> Result<(), TestCaseErro
     if before.call == Call::Waiting {
         want.push(Effect::Resume(id));
     }
+    if before_req == Some(Request::Active) {
+        want.push(Effect::RequestDone(id));
+    }
     let mut got = effects.clone();
     got.sort_by_key(|e| format!("{e:?}"));
     want.sort_by_key(|e| format!("{e:?}"));
@@ -165,6 +185,11 @@ fn escape_twice_hands_back(t: &TakeOvers<Id>, id: Id) -> Result<(), TestCaseErro
         None,
         "Escape twice left a take-over, from {:?}",
         before
+    );
+    prop_assert_ne!(
+        t.request(id),
+        Some(Request::Active),
+        "ActiveRequestHasUserControl: Escape twice left request Active"
     );
     Ok(())
 }
@@ -200,6 +225,10 @@ proptest! {
                 Kind::OtherKey => Event::Key(target, Key::Other),
                 Kind::Take => Event::Take(target),
                 Kind::Give => Event::Give,
+                Kind::RequestTakeOver => Event::RequestTakeOver(target),
+                Kind::CancelRequest => Event::CancelRequest(target),
+                Kind::TimeoutRequest => Event::TimeoutRequest(target),
+                Kind::StopRequest => Event::StopRequest(target),
             };
 
             let before = t.clone();
@@ -227,7 +256,12 @@ proptest! {
                         s.joined = true;
                     }
                     Effect::Given(_) => s.joined = false,
-                    Effect::Admit(_) | Effect::Forward(_) => {}
+                    Effect::Admit(_)
+                    | Effect::Forward(_)
+                    | Effect::RequestDone(_)
+                    | Effect::RequestDeclined(_)
+                    | Effect::RequestTimedOut(_)
+                    | Effect::RequestStopped(_) => {}
                 }
             }
             if let Event::Disconnect(id) = event
@@ -243,7 +277,10 @@ proptest! {
                 let own = about(event) == Some(k);
                 let handed_back = taken_before == Some(k)
                     && matches!(event, Event::Click(_) | Event::Take(_) | Event::Give)
-                    && matches!(effect, Effect::Given(_) | Effect::Resume(_));
+                    && matches!(
+                        effect,
+                        Effect::Given(_) | Effect::Resume(_) | Effect::RequestDone(_)
+                    );
                 prop_assert!(own || handed_back, "an effect for another session: {:?} gave {:?}", event, effects);
             }
             // Each effect answers an event it may answer.
@@ -253,20 +290,25 @@ proptest! {
                     Effect::Resume(_) | Effect::Given(_) => hands_back(event),
                     Effect::Forward(_) => matches!(event, Event::Click(_) | Event::Pointer(_) | Event::Key(..)),
                     Effect::TakenOver(_) => matches!(event, Event::Click(_) | Event::Take(_) | Event::Finish(_)),
+                    Effect::RequestDone(_) => hands_back(event) && !matches!(event, Event::Disconnect(_)),
+                    Effect::RequestDeclined(_) => matches!(event, Event::CancelRequest(_)),
+                    Effect::RequestTimedOut(_) => matches!(event, Event::TimeoutRequest(_)),
+                    Effect::RequestStopped(_) => matches!(event, Event::StopRequest(_)),
                 };
                 prop_assert!(fits, "an effect that doesn't answer its event: {:?} gave {:?}", event, effects);
             }
 
-            // The agent's call: run when the agent drives the screen, held otherwise; one at a time.
+            // The agent's call: run when the agent drives the screen, held otherwise; one at a time,
+            // and never while a takeover request is in progress.
             if let Event::ToolCall(id) = event
                 && let Some(was) = before.get(id)
             {
-                let want = match (was.call, was.control) {
-                    (Call::Idle, Control::Agent) => vec![Effect::Admit(id)],
-                    (Call::Idle, _) => vec![Effect::Wait(id)],
+                let want = match (was.call, was.control, before.request(id)) {
+                    (Call::Idle, Control::Agent, Some(Request::None)) => vec![Effect::Admit(id)],
+                    (Call::Idle, Control::Taking | Control::User, Some(Request::None)) => vec![Effect::Wait(id)],
                     _ => vec![],
                 };
-                prop_assert_eq!(&effects, &want, "AgentAndUserNeverInterleave: a call in {:?}", was);
+                prop_assert_eq!(&effects, &want, "AgentAndUserNeverInterleave: a call in {:?} (req {:?})", was, before.request(id));
             }
             for &effect in &effects {
                 match effect {
@@ -313,6 +355,11 @@ proptest! {
                     "WaitingOnlyWhileTakenOver: held {} but {:?}, after {:?}", s.waiting, now, event);
                 prop_assert_eq!(s.joined, now.control == Control::User,
                     "ClipboardOnlyDuringTakeOver: clipboards joined {} with {:?}, after {:?}", s.joined, now, event);
+                let req = t.request(id).unwrap_or(Request::None);
+                prop_assert!(req != Request::Active || now.control == Control::User,
+                    "ActiveRequestHasUserControl: req {:?} with {:?}, after {:?}", req, now, event);
+                prop_assert!(req == Request::None || now.call == Call::Idle,
+                    "NoInputDuringRequest: req {:?} with {:?}, after {:?}", req, now, event);
                 take_over_takes_effect(&t, id)?;
                 escape_twice_hands_back(&t, id)?;
             }
@@ -324,6 +371,7 @@ proptest! {
             for s in &world {
                 if s.open.is_none() {
                     prop_assert_eq!(t.get(s.last), None, "a gone session is still known after {:?}", event);
+                    prop_assert_eq!(t.request(s.last), None, "a gone session still has request after {:?}", event);
                 }
             }
             if let Event::Disconnect(id) = event
@@ -360,6 +408,7 @@ proptest! {
                     && matches!(event, Event::Click(_) | Event::Take(_) | Event::Give);
                 if !mine && !handed_back {
                     prop_assert_eq!(t.get(other), before.get(other), "SessionsAreIndependent: {:?} changed session {}", event, other);
+                    prop_assert_eq!(t.request(other), before.request(other), "SessionsAreIndependent: {:?} changed session {} request", event, other);
                 }
             }
         }

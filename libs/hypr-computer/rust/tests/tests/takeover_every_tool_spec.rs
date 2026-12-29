@@ -43,7 +43,7 @@ fn tool_names(w: &World) -> Vec<String> {
 /// looked at).
 fn arguments(w: &World, tool: &str) -> Value {
     match tool {
-        "screenshot" => json!({}),
+        "screenshot" | "downloads" => json!({}),
         "click" | "move" | "scroll" | "mouse_down" => json!({"x": 300, "y": 300}),
         "type" => json!({"text": "hello"}),
         "key" => json!({"keys": "a"}),
@@ -53,12 +53,17 @@ fn arguments(w: &World, tool: &str) -> Value {
             "args": ["--log", w.desk.env.path("launched.log").display().to_string()],
         }),
         "open_url" => json!({"url": "http://127.0.0.1:9/"}),
+        "tab" => json!({"id": 1}),
         // #138: its steps are required; with none it can't run after the hand-back.
         "batch" => json!({"steps": [{"action": "move", "x": 300, "y": 300}]}),
         // #192: it saves the steps the tools before it recorded.
         "save_workflow" => json!({"name": "saved", "description": "Does what the tools did."}),
         // A workflow `save_move_workflow` made before the first call.
         "run_workflow" | "forget_workflow" => json!({"name": REPLAYED}),
+        "wait_for" => json!({"text_gone": "__nonexistent__", "timeout_ms": 500}),
+        "request_takeover" => json!({"reason": "Need help signing in", "screenshot": false}),
+        "windows" => json!({}),
+        "focus_window" => json!({"id": 1}),
         _ => json!({}),
     }
 }
@@ -153,6 +158,24 @@ fn during_a_take_over_every_tool_waits_and_runs_after_give() {
                 "open_url, which waited, never ran after the hand-back"
             );
             continue;
+        }
+        if tool == "request_takeover" {
+            // Now that the initial take-over ended, `request_takeover` starts
+            // waiting for the user to take over and hand back.
+            assert!(
+                spec30::wait_until(TIMEOUT, || {
+                    let out = w.hypr_computer(&["status"]);
+                    String::from_utf8_lossy(&out.stdout).contains("waiting for takeover")
+                }),
+                "request_takeover never entered waiting state after the initial give"
+            );
+            let take = w.hypr_computer(&["take", &agent.name]);
+            assert!(
+                take.status.success(),
+                "hypr-computer take failed: {}",
+                String::from_utf8_lossy(&take.stderr)
+            );
+            w.user_gives();
         }
         let reply = agent.finish(id, Duration::from_secs(30));
         assert!(

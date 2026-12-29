@@ -39,6 +39,21 @@ fn the_tools_say_whether_they_only_read() {
         "screenshot only reads the screen: tools/list must say readOnlyHint: true; it says {}",
         find("screenshot")
     );
+    assert!(
+        only_reads(&find("downloads")),
+        "downloads only reads tracked downloads: tools/list must say readOnlyHint: true; it says {}",
+        find("downloads")
+    );
+    assert!(
+        only_reads(&find("read_clipboard")),
+        "read_clipboard only reads the screen clipboard: tools/list must say readOnlyHint: true; it says {}",
+        find("read_clipboard")
+    );
+    assert!(
+        only_reads(&find("tabs")),
+        "tabs only reads open browser tabs: tools/list must say readOnlyHint: true; it says {}",
+        find("tabs")
+    );
     for name in [
         "click",
         "move",
@@ -48,6 +63,7 @@ fn the_tools_say_whether_they_only_read() {
         "drag",
         "launch_app",
         "open_url",
+        "tab",
     ] {
         assert!(
             !only_reads(&find(name)),

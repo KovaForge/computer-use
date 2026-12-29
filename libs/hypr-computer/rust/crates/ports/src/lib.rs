@@ -156,12 +156,127 @@ pub struct WebPage {
     pub url: String,
     /// In a private window, which has none of the session's cookies.
     pub private: bool,
+    /// Open in a new tab in the same browser context instead of navigating
+    /// the current tab.
+    pub new_tab: bool,
     /// The saved profile the browser starts on, if it isn't running yet;
     /// `None`: a fresh one. The daemon fixes it per session.
     pub profile: Option<ProfileName>,
     /// The saved profile's lock, for the browser to inherit: the daemon's
     /// copy, given with `profile`.
     pub lock: Option<Arc<OwnedFd>>,
+}
+
+/// One open tab in the screen's browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserTab {
+    /// 1-based stable tab id for this listing.
+    pub id: usize,
+    /// The tab's current page title.
+    pub title: String,
+    /// The tab's current URL (with embedded credentials and secret query
+    /// parameters redacted).
+    pub url: String,
+    /// Whether this tab is currently active.
+    pub active: bool,
+    /// Whether this tab belongs to the browser's private (incognito) context.
+    pub private: bool,
+}
+
+impl BrowserTab {
+    /// Strips any embedded `userinfo@` from `url`'s authority and redacts
+    /// values of sensitive query/fragment parameters so credentials and tokens
+    /// are never echoed to agents or logs.
+    pub fn redact_url(url: &str) -> String {
+        let stripped = strip_userinfo(url);
+        let (before_hash, fragment) = match stripped.split_once('#') {
+            Some((head, frag)) => (head, Some(frag)),
+            None => (stripped.as_str(), None),
+        };
+        let redacted_head = match before_hash.split_once('?') {
+            Some((base, query)) => format!("{base}?{}", redact_kv_pairs(query)),
+            None => before_hash.to_owned(),
+        };
+        match fragment {
+            Some(frag) if frag.contains('=') => {
+                format!("{redacted_head}#{}", redact_kv_pairs(frag))
+            }
+            Some(frag) => format!("{redacted_head}#{frag}"),
+            None => redacted_head,
+        }
+    }
+}
+
+fn strip_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let auth_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(auth_end);
+    match authority.rsplit_once('@') {
+        Some((_, host_port)) => format!("{scheme}://{host_port}{suffix}"),
+        None => url.to_owned(),
+    }
+}
+
+fn redact_kv_pairs(pairs: &str) -> String {
+    pairs
+        .split('&')
+        .map(|part| match part.split_once('=') {
+            Some((key, _)) if is_sensitive_param(key) => format!("{key}=[REDACTED]"),
+            _ => part.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn is_sensitive_param(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "id_token"
+            | "refresh_token"
+            | "auth"
+            | "auth_token"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "pass"
+            | "session"
+            | "session_id"
+            | "sessionid"
+            | "sid"
+            | "sig"
+            | "signature"
+            | "jwt"
+            | "bearer"
+            | "credential"
+            | "credentials"
+            | "private_key"
+            | "x-amz-security-token"
+            | "x-amz-signature"
+            | "x-amz-credential"
+    ) || lower.ends_with("_token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_password")
+        || lower.ends_with("_api_key")
+}
+
+/// How to select an open browser tab for [`Screen::switch_tab`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabSelector {
+    /// 1-based tab id from [`Screen::tabs`].
+    Id(usize),
+    /// Case-insensitive substring matching a tab's title or URL.
+    Match(String),
 }
 
 /// A page the screen's browser opened, as it ended up.
@@ -208,6 +323,188 @@ pub enum ControlTarget {
 pub struct PressedControl {
     /// Short human-readable description for the agent.
     pub summary: String,
+    /// Unambiguous accessible name of the activated control, when
+    /// `press_control(name=...)` would uniquely resolve to it. Used by
+    /// workflow recording to replace volatile `id`s with a durable name.
+    pub canonical_name: Option<String>,
+}
+
+/// Search and pagination options for [`Screen::read_text_query`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadTextQuery {
+    /// Case-insensitive substring filter over lines.
+    pub find: Option<String>,
+    /// Surrounding lines to include around each `find` match (`0..=10`).
+    pub context: usize,
+    /// Character offset into the text (`0` = start).
+    pub offset: usize,
+    /// Maximum characters to return.
+    pub max_chars: usize,
+}
+
+impl ReadTextQuery {
+    pub const DEFAULT_CONTEXT: usize = 2;
+    pub const MAX_CONTEXT: usize = 10;
+    pub const DEFAULT_MAX_CHARS: usize = 16_000;
+    pub const MIN_MAX_CHARS: usize = 500;
+    pub const MAX_MAX_CHARS: usize = 32_000;
+}
+
+impl Default for ReadTextQuery {
+    fn default() -> Self {
+        Self {
+            find: None,
+            context: Self::DEFAULT_CONTEXT,
+            offset: 0,
+            max_chars: Self::DEFAULT_MAX_CHARS,
+        }
+    }
+}
+
+/// Filters and/or paginates `full_text` according to `query`, safely on UTF-8
+/// character boundaries.
+///
+/// - When `query.find` is non-empty, performs a case-insensitive substring
+///   match over lines, returning matching lines plus up to `query.context`
+///   surrounding lines on each side (merging overlapping or adjacent ranges
+///   and separating disjoint ranges with `---`), or `No lines matching "..."`.
+/// - Slices by `query.offset` and `query.max_chars` (counted in Unicode scalar
+///   values), appending `[showing chars X..Y of Z; pass find or offset to read more]`
+///   only when clipped.
+/// - Preserves `full_text` verbatim when called with default options on text
+///   that fits within `max_chars`.
+pub fn apply_read_text_query(full_text: &str, query: &ReadTextQuery) -> String {
+    let body = if let Some(needle) = query.find.as_deref().filter(|s| !s.trim().is_empty()) {
+        let lines: Vec<&str> = full_text.lines().collect();
+        let needle_lc = needle.to_lowercase();
+        let context = query.context.min(ReadTextQuery::MAX_CONTEXT);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if line.to_lowercase().contains(&needle_lc) {
+                let start = idx.saturating_sub(context);
+                let end = idx
+                    .saturating_add(context)
+                    .saturating_add(1)
+                    .min(lines.len());
+                if let Some(last) = ranges.last_mut()
+                    && start <= last.1
+                {
+                    last.1 = last.1.max(end);
+                } else {
+                    ranges.push((start, end));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return format!("No lines matching {needle:?}.");
+        }
+        let mut out = String::new();
+        for (block_idx, (start, end)) in ranges.into_iter().enumerate() {
+            if block_idx > 0 {
+                out.push_str("\n---\n");
+            }
+            if let Some(slice) = lines.get(start..end) {
+                for (line_idx, line) in slice.iter().enumerate() {
+                    if line_idx > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(line);
+                }
+            }
+        }
+        out
+    } else {
+        full_text.to_owned()
+    };
+
+    slice_with_footer(&body, query.offset, query.max_chars)
+}
+
+fn slice_with_footer(text: &str, offset: usize, max_chars: usize) -> String {
+    let mut total_chars = 0usize;
+    let mut start_byte = None;
+    let mut end_byte = None;
+    let end_target = offset.saturating_add(max_chars);
+
+    for (byte_idx, _) in text.char_indices() {
+        if total_chars == offset {
+            start_byte = Some(byte_idx);
+        }
+        if total_chars == end_target {
+            end_byte = Some(byte_idx);
+        }
+        total_chars += 1;
+    }
+
+    let start = offset.min(total_chars);
+    let end = end_target.min(total_chars);
+    let start_byte = start_byte.unwrap_or(text.len());
+    let end_byte = end_byte.unwrap_or(text.len());
+    let slice = text.get(start_byte..end_byte).unwrap_or("");
+
+    if start == 0 && end == total_chars {
+        return slice.to_owned();
+    }
+
+    let footer = format!(
+        "[showing chars {start}..{end} of {total_chars}; pass find or offset to read more]"
+    );
+    if slice.is_empty() {
+        footer
+    } else {
+        format!("{slice}\n{footer}")
+    }
+}
+
+/// State of a tracked browser download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadState {
+    InProgress,
+    Completed,
+    Canceled,
+}
+
+impl DownloadState {
+    pub fn word(self) -> &'static str {
+        match self {
+            DownloadState::InProgress => "in_progress",
+            DownloadState::Completed => "completed",
+            DownloadState::Canceled => "canceled",
+        }
+    }
+}
+
+/// One browser download tracked in this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadInfo {
+    /// Suggested filename from the server or URL.
+    pub filename: String,
+    /// Current download state.
+    pub state: DownloadState,
+    /// Bytes received so far (or final file size when completed).
+    pub received_bytes: u64,
+    /// Total expected bytes, if reported by the browser.
+    pub total_bytes: Option<u64>,
+    /// Readable local path on disk once completed.
+    pub path: Option<String>,
+    /// Redacted source URL (userinfo and query stripped), if available.
+    pub url: Option<String>,
+}
+
+/// One open top-level window on the agent's screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Stable monotonic window id assigned by the compositor (starts at 1).
+    pub id: u64,
+    /// The Wayland `xdg_toplevel` `app_id`, if the app set one.
+    pub app_id: String,
+    /// The program name used for app-limit checks (e.g. `"browser"` or `"foot"`),
+    /// matching [`Screen::front_app`].
+    pub app: Option<String>,
+    /// The Wayland `xdg_toplevel` title, if the app set one.
+    pub title: String,
+    /// Whether this window is currently in front on the screen.
+    pub front: bool,
 }
 
 /// A square 8-bit RGBA crop read directly from a screen's framebuffer.
@@ -216,6 +513,51 @@ pub struct CropPatch {
     pub left: u32,
     pub top: u32,
     pub rgba: Vec<u8>,
+}
+
+/// What [`Screen::wait_for`] waits for on the agent's screen.
+///
+/// At least one condition is set; when several are set, all must hold
+/// simultaneously for the wait to match.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitCondition {
+    /// Wait until visible accessibility text contains this substring (case-insensitive).
+    pub text: Option<String>,
+    /// Wait until visible accessibility text no longer contains this substring (case-insensitive).
+    pub text_gone: Option<String>,
+    /// Wait until an interactive accessibility control matches this name/value substring (case-insensitive).
+    pub control: Option<String>,
+    /// Wait until no interactive accessibility control matches this name/value substring (case-insensitive).
+    pub control_gone: Option<String>,
+    /// Wait until the active browser tab's URL contains this substring (case-insensitive).
+    pub url_contains: Option<String>,
+    /// Wait until the compositor draws a new frame or the front window changes.
+    pub screen_change: bool,
+    /// Maximum wait duration in milliseconds.
+    pub timeout_ms: u32,
+}
+
+impl WaitCondition {
+    /// Whether at least one condition is configured.
+    pub fn has_condition(&self) -> bool {
+        self.text.is_some()
+            || self.text_gone.is_some()
+            || self.control.is_some()
+            || self.control_gone.is_some()
+            || self.url_contains.is_some()
+            || self.screen_change
+    }
+}
+
+/// What happened when [`Screen::wait_for`] finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitOutcome {
+    /// `true` if all requested conditions matched before `timeout_ms`; `false` on timeout.
+    pub matched: bool,
+    /// Elapsed wall-clock time in milliseconds.
+    pub elapsed_ms: u64,
+    /// Concise human-readable description of the condition(s) matched or waited for.
+    pub detail: String,
 }
 
 /// An agent's screen, as its tools see it.
@@ -231,6 +573,13 @@ pub trait Screen: Send + Sync {
     /// intermediate steps of a `batch` before the final settle.
     fn act_fast(&self, action: Action) -> BoxFuture<'_, Result<(), ScreenError>> {
         self.act(action)
+    }
+    /// Whether this screen's action methods (`act`, `press_control`,
+    /// `open_page`, `launch`) already wait for the app and compositor to
+    /// settle before returning. When `true`, `run_workflow` skips its
+    /// redundant post-step PNG polling loop.
+    fn settles_actions(&self) -> bool {
+        false
     }
     /// Reads a `side`×`side` 8-bit RGBA patch centred on `(x, y)` (clamped
     /// inside the screen), returning `((left, top), rgba)`; `Ok(None)` falls
@@ -257,6 +606,21 @@ pub trait Screen: Send + Sync {
         let _ = page;
         Box::pin(async { Err(ScreenError("this screen has no browser".to_owned())) })
     }
+    /// Lists the open tabs in this screen's browser in stable 1-based order.
+    /// Returns an empty list when no browser is running or no tabs are open.
+    fn tabs(&self) -> BoxFuture<'_, Result<Vec<BrowserTab>, ScreenError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Switches to (or closes, when `close` is true) the browser tab matching
+    /// `selector`, returning that tab's details.
+    fn switch_tab(
+        &self,
+        selector: TabSelector,
+        close: bool,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        let _ = (selector, close);
+        Box::pin(async { Err(ScreenError("no browser is running".to_owned())) })
+    }
     /// The app whose window is in front: the file name of the program
     /// [`Screen::launch`] started, if that process made the window, or
     /// `domain::limits::BROWSER` for the browser's; for a window any other
@@ -265,6 +629,20 @@ pub trait Screen: Send + Sync {
     /// whose process is gone.
     fn front_app(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
+    }
+    /// Lists open top-level windows on this screen, oldest first (with the
+    /// front window marked `front: true`).
+    fn windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, ScreenError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Brings the open window with `id` to the front and gives it focus.
+    fn focus_window(&self, id: u64) -> BoxFuture<'_, Result<(), ScreenError>> {
+        let _ = id;
+        Box::pin(async {
+            Err(ScreenError(
+                "this screen does not support switching windows".to_owned(),
+            ))
+        })
     }
     /// Lists interactive accessibility controls of the front window on this
     /// screen; `Ok(None)` when the front app exposes no accessibility tree.
@@ -276,10 +654,50 @@ pub trait Screen: Send + Sync {
         let _ = (find, role);
         Box::pin(async { Ok(None) })
     }
+    /// Like [`Screen::controls`], hinting that the caller will display at most
+    /// `limit` matched controls (so coordinate resolution need not exceed it).
+    fn controls_limited(
+        &self,
+        find: Option<String>,
+        role: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<Control>>, ScreenError>> {
+        let _ = limit;
+        self.controls(find, role)
+    }
     /// Reads visible text of the front window via accessibility; `Ok(None)`
     /// when the front app exposes no accessibility tree.
     fn read_text(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
         Box::pin(async { Ok(None) })
+    }
+    /// Reads visible text of the front window filtered and/or paginated by
+    /// `query`; `Ok(None)` when the front app exposes no accessibility tree.
+    fn read_text_query<'a>(
+        &'a self,
+        query: &'a ReadTextQuery,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        Box::pin(async move {
+            Ok(self
+                .read_text()
+                .await?
+                .map(|text| apply_read_text_query(&text, query)))
+        })
+    }
+    /// Reads UTF-8 text from this screen's isolated clipboard; `Ok(None)` when
+    /// empty or when no plain-text selection is present. Never reads the
+    /// user's desktop clipboard.
+    fn read_clipboard(&self) -> BoxFuture<'_, Result<Option<String>, ScreenError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Sets UTF-8 text on this screen's isolated clipboard (empty string clears
+    /// it). Never modifies the user's desktop clipboard.
+    fn set_clipboard(&self, text: &str) -> BoxFuture<'_, Result<(), ScreenError>> {
+        let _ = text;
+        Box::pin(async {
+            Err(ScreenError(
+                "this screen does not support setting the clipboard".to_owned(),
+            ))
+        })
     }
     /// Presses or fills an accessibility control of the front window.
     fn press_control(
@@ -292,6 +710,48 @@ pub trait Screen: Send + Sync {
         Box::pin(async {
             Err(ScreenError(
                 "this screen has no accessibility tree".to_owned(),
+            ))
+        })
+    }
+    /// Like [`Screen::press_control`], skipping post-action settle and
+    /// navigation watches for intermediate non-submitting text fills in a
+    /// `batch`.
+    fn press_control_fast(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        self.press_control(target, text, enter)
+    }
+    /// Sets local file paths on a browser `<input type="file">` control.
+    fn upload_files(
+        &self,
+        target: ControlTarget,
+        files: Vec<String>,
+    ) -> BoxFuture<'_, Result<PressedControl, ScreenError>> {
+        let _ = (target, files);
+        Box::pin(async {
+            Err(ScreenError(
+                "this screen does not support direct file upload".to_owned(),
+            ))
+        })
+    }
+    /// Lists browser downloads tracked in this session, optionally waiting up
+    /// to `wait` for any in-flight downloads to finish.
+    fn downloads(&self, wait: Duration) -> BoxFuture<'_, Result<Vec<DownloadInfo>, ScreenError>> {
+        let _ = wait;
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Waits until `condition` holds on this screen, or until its timeout elapses.
+    fn wait_for(
+        &self,
+        condition: WaitCondition,
+    ) -> BoxFuture<'_, Result<WaitOutcome, ScreenError>> {
+        let _ = condition;
+        Box::pin(async {
+            Err(ScreenError(
+                "this screen does not support waiting for conditions".to_owned(),
             ))
         })
     }
@@ -409,6 +869,17 @@ pub trait ScreenProcess: Screen {
         page: WebPage,
         gate: Arc<dyn InputGate>,
     ) -> BoxFuture<'_, Result<OpenedPage, ScreenError>>;
+    /// `Screen::switch_tab`, stopping promptly when `gate` says the call was
+    /// stopped.
+    fn switch_tab_gated(
+        &self,
+        selector: TabSelector,
+        close: bool,
+        gate: Arc<dyn InputGate>,
+    ) -> BoxFuture<'_, Result<BrowserTab, ScreenError>> {
+        let _ = gate;
+        self.switch_tab(selector, close)
+    }
     /// `Screen::press_control`, asking `gate` before any injected input so a
     /// stop interrupts mid-flight fills or clicks.
     fn press_control_gated<'a>(
@@ -420,6 +891,57 @@ pub trait ScreenProcess: Screen {
     ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
         let _ = gate;
         self.press_control(target, text, enter)
+    }
+    /// `Screen::press_control_fast`, asking `gate` before any injected input so
+    /// a stop interrupts mid-flight fills or clicks.
+    fn press_control_fast_gated<'a>(
+        &'a self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
+        self.press_control_gated(target, text, enter, gate)
+    }
+    /// `Screen::upload_files`, asking `gate` before mutating the file input.
+    fn upload_files_gated<'a>(
+        &'a self,
+        target: ControlTarget,
+        files: Vec<String>,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<PressedControl, ScreenError>> {
+        let _ = gate;
+        self.upload_files(target, files)
+    }
+    /// `Screen::downloads`, stopping any wait promptly once `gate` says the
+    /// call was stopped.
+    fn downloads_gated<'a>(
+        &'a self,
+        wait: Duration,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<Vec<DownloadInfo>, ScreenError>> {
+        let _ = gate;
+        self.downloads(wait)
+    }
+    /// `Screen::wait_for`, checking `gate` on every tick so a user stop
+    /// cancels the wait immediately.
+    fn wait_for_gated<'a>(
+        &'a self,
+        condition: WaitCondition,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<WaitOutcome, ScreenError>> {
+        let _ = gate;
+        self.wait_for(condition)
+    }
+    /// `Screen::focus_window`, stopping promptly if `gate` says the call was
+    /// stopped while waiting for the newly focused app to process focus.
+    fn focus_window_gated<'a>(
+        &'a self,
+        id: u64,
+        gate: &'a dyn InputGate,
+    ) -> BoxFuture<'a, Result<(), ScreenError>> {
+        let _ = gate;
+        self.focus_window(id)
     }
     /// `Effect::Teardown`: kills the screen and everything it started, waits
     /// until they are gone, and removes the files they leave. Needs nothing
@@ -447,6 +969,12 @@ pub trait Desktop: Send + Sync {
     /// Takes the user to the views. Returns where they are, in words for
     /// the user, such as "workspace 10".
     fn show_views(&self) -> BoxFuture<'_, Result<String, DesktopError>>;
+    /// Takes the user to the views and focuses the live view titled `title`,
+    /// when the desktop can find it (otherwise behaves like [`Desktop::show_views`]).
+    fn focus_view(&self, title: &str) -> BoxFuture<'_, Result<String, DesktopError>> {
+        let _ = title;
+        self.show_views()
+    }
     /// Shows `message` in the desktop's own notice, which goes away by
     /// itself: for when the notification service can't show one.
     fn notify(&self, message: String) -> BoxFuture<'_, Result<(), DesktopError>>;
@@ -510,6 +1038,19 @@ pub struct Notification {
     pub replaces: Option<u32>,
 }
 
+/// What became of an agent's request for the user to take over its screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakeOverOutcome {
+    /// The user took over the screen and handed control back.
+    HandedBack,
+    /// The user clicked Cancel to decline the takeover request.
+    Declined,
+    /// The user didn't take over before the timeout elapsed.
+    TimedOut,
+    /// The user stopped the agent while waiting.
+    Stopped,
+}
+
 /// What the notification service did, in the order it did it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Heard {
@@ -517,6 +1058,10 @@ pub enum Heard {
     Shown(SessionId, u32),
     /// It didn't, and why: no session bus, no service on it, or an error.
     Failed(SessionId, String),
+    /// It showed the takeover-request notification `(session, request)` with this id.
+    TakeOverShown(SessionId, u64, u32),
+    /// Showing the takeover-request notification `(session, request)` failed.
+    TakeOverFailed(SessionId, u64, String),
     /// The user pressed the button with this key on notification `id`,
     /// whichever app's it is.
     Action(u32, String),
@@ -533,6 +1078,13 @@ pub trait Notifications: Send + Sync {
     /// Asks the service to show the session's notification. Its answer,
     /// whenever it comes, is heard as `Shown` or `Failed`.
     fn show(&self, session: SessionId, notification: Notification);
+    /// Asks the service to show a takeover-request notification for `session`
+    /// (keyed by monotonic `request`). Its answer is heard as
+    /// `Heard::TakeOverShown` or `Heard::TakeOverFailed`.
+    fn show_takeover(&self, session: SessionId, request: u64, notification: Notification) {
+        let _ = (session, request);
+        self.send(notification);
+    }
     /// Shows `notification`, needing no answer.
     fn send(&self, notification: Notification);
     /// Resolves once everything asked for so far has been sent.

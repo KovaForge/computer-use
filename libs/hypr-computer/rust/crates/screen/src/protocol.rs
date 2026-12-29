@@ -109,8 +109,12 @@ pub enum Request {
     },
     /// The apps' windows, oldest first (one an app brought back to the front
     /// counts as new), as a JSON array of
-    /// `{"app_id": .., "title": ..}`.
+    /// `{"id": .., "app_id": .., "title": .., "front": .., "pid": ..}`.
     Windows,
+    /// Brings the window with this id to the front and gives it focus.
+    /// Answered with [`Reply::Done`], or [`Reply::Error`] if no open window
+    /// has that id.
+    FocusWindow(u64),
     /// Open the live view, a window with this title on the user's desktop.
     /// Answered with [`Reply::Done`]; opening it again changes nothing.
     View(String),
@@ -120,6 +124,14 @@ pub enum Request {
     CloseView,
     /// FORK PATCH: #3: release any pointer buttons the agent left held down.
     ReleaseButtons,
+    /// Read plain UTF-8 text from this screen's isolated clipboard (never the
+    /// user's desktop clipboard), answered with [`Reply::Json`]
+    /// `{"text": string | null}`.
+    GetClipboard,
+    /// Set plain UTF-8 text on this screen's isolated clipboard (empty clears
+    /// it; never bridges to the user's desktop clipboard), answered with
+    /// [`Reply::Done`].
+    SetClipboard(String),
 }
 
 impl Request {
@@ -181,9 +193,12 @@ impl Request {
             Request::KeyUp(combo) => format!("keyup {}\n", escape(combo)),
             Request::Crop { left, top, side } => format!("crop {left} {top} {side}\n"),
             Request::Windows => "windows\n".to_owned(),
+            Request::FocusWindow(id) => format!("focus-window {id}\n"),
             Request::View(title) => format!("view {}\n", escape(title)),
             Request::CloseView => "close-view\n".to_owned(),
             Request::ReleaseButtons => "release-buttons\n".to_owned(),
+            Request::GetClipboard => "get-clipboard\n".to_owned(),
+            Request::SetClipboard(text) => format!("set-clipboard {}\n", escape(text)),
         }
     }
 
@@ -275,9 +290,12 @@ impl Request {
                 }
             }
             ("windows", "") => Some(Request::Windows),
+            ("focus-window", _) => rest.parse().ok().map(Request::FocusWindow),
             ("view", _) => unescape(rest).map(Request::View),
             ("close-view", "") => Some(Request::CloseView),
             ("release-buttons", "") => Some(Request::ReleaseButtons),
+            ("get-clipboard", "") => Some(Request::GetClipboard),
+            ("set-clipboard", _) => unescape(rest).map(Request::SetClipboard),
             _ => None,
         }
     }

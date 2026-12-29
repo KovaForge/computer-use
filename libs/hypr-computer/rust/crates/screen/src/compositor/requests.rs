@@ -7,6 +7,7 @@ use ports::Action;
 use screen::protocol::{Reply, Request, Status};
 use smithay::reexports::calloop::channel::Sender;
 
+use crate::clipboard::ClipboardRead;
 use crate::state::State;
 
 /// A request, or the line that wasn't one.
@@ -133,6 +134,7 @@ pub fn answer(state: &mut State, request: Incoming, out: &mut impl Write) -> io:
             out.write_all(Reply::Json(json.len()).line().as_bytes())?;
             out.write_all(&json)?;
         }
+        Ok(Request::FocusWindow(id)) => give(state, out, |state| state.focus_window(id))?,
         Ok(Request::View(title)) => {
             // Not input: the app has nothing new to read.
             let reply = match state.open_view(&title) {
@@ -154,6 +156,24 @@ pub fn answer(state: &mut State, request: Incoming, out: &mut impl Write) -> io:
                     Ok(())
                 })?;
             }
+        }
+        Ok(Request::GetClipboard) => match state.begin_get_clipboard() {
+            ClipboardRead::Ready(json) => {
+                out.write_all(Reply::Json(json.len()).line().as_bytes())?;
+                out.write_all(&json)?;
+            }
+            ClipboardRead::Pending => return Ok(()),
+            ClipboardRead::Error(why) => {
+                out.write_all(Reply::Error(why).line().as_bytes())?;
+            }
+        },
+        Ok(Request::SetClipboard(text)) => {
+            // Not pointer/keyboard input: the app has nothing new to ack.
+            let reply = match state.set_agent_clipboard(text) {
+                Ok(()) => Reply::Done(state.commits),
+                Err(why) => Reply::Error(why),
+            };
+            out.write_all(reply.line().as_bytes())?;
         }
         Err(line) => {
             let why = format!("unknown request {line:?}");

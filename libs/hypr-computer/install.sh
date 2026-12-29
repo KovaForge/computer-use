@@ -18,7 +18,9 @@
 #   --clients=LIST   comma list of clients to register: claude,codex,opencode,gemini,antigravity,cursor
 #                    default: each of those whose config folder exists; "none" to skip.
 #                    A client already registered is always pointed at this install.
-#   --ref=TAG        install this release instead of the latest
+#   --channel=CH     release channel to install and track: stable (default), rc, or edge
+#   --pre            alias for --channel=rc (newest of release candidates or stable)
+#   --ref=TAG        install this release instead of a channel (cannot combine with --channel/--pre)
 #   --update         update an existing install (what `hypr-computer update` runs):
 #                    implies --yes and --clients=none
 #   --restart        stop a running daemon after an update even if agent sessions are connected
@@ -31,18 +33,26 @@ set -euo pipefail
 # rewrites this very file, so it must be fully parsed before anything runs.
 main() {
 RELEASES="${HYPR_COMPUTER_RELEASES:-https://github.com/malik-na/hypr-computer/releases}"
+RELEASES_API="${HYPR_COMPUTER_RELEASES_API:-https://api.github.com/repos/malik-na/hypr-computer/releases?per_page=30}"
 DOCS="https://github.com/malik-na/hypr-computer/blob/main/docs/clients.md"
 LIB="$HOME/.local/lib/hypr-computer"
+case "${XDG_CONFIG_HOME:-}" in
+  /*) CONFIG_DIR="$XDG_CONFIG_HOME/hypr-computer" ;;
+  *) CONFIG_DIR="$HOME/.config/hypr-computer" ;;
+esac
+CHANNEL_FILE="$CONFIG_DIR/channel"
 UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 BIN="$HOME/.local/bin"
 # Where v0.8 (Python) lived; the saved browser profiles live in it too.
 OLD="$HOME/.local/share/hypr-computer"
 BINARIES=(hypr-computer hypr-computer-daemon hypr-computer-shim hypr-computer-screen)
 ALL_CLIENTS=(claude codex opencode gemini antigravity cursor)
-YES=0 DRY=0 CLIENTS="auto" UPDATE=0 RESTART=0 REF="" FROM="" UNINSTALL=0 INSTALLING=()
-for arg in "$@"; do
+YES=0 DRY=0 CLIENTS="auto" UPDATE=0 RESTART=0 REF="" CHANNEL="" CHANNEL_EXPLICIT=0 FROM="" UNINSTALL=0 INSTALLING=()
+while [ $# -gt 0 ]; do
+  arg=$1
+  shift
   # Options that only make sense for an install.
-  case "$arg" in --clients=*|--update|--restart|--ref=*|--dir=*|--from=*) INSTALLING+=("$arg") ;; esac
+  case "$arg" in --clients=*|--update|--restart|--ref=*|--channel=*|--channel|--pre|--dir=*|--from=*) INSTALLING+=("$arg") ;; esac
   case "$arg" in
     --uninstall) UNINSTALL=1 ;;
     --yes|-y) YES=1 ;;
@@ -52,6 +62,15 @@ for arg in "$@"; do
     --update) UPDATE=1 YES=1 ;;
     --restart) RESTART=1 ;;
     --ref=*) REF="${arg#*=}" ;;
+    --channel=*) set_channel "${arg#*=}" ;;
+    --channel)
+      if [ $# -eq 0 ]; then
+        echo "--channel requires a value: stable, rc, or edge" >&2; exit 2
+      fi
+      set_channel "$1"
+      shift
+      ;;
+    --pre) set_channel "rc" ;;
     # From v0.8's installer handing over: its folder, and what it replaced
     # there (the commit it had checked out, or prev-dir: it is in <dir>.prev).
     --dir=*) OLD="${arg#*=}" ;;
@@ -62,6 +81,9 @@ for arg in "$@"; do
 done
 if [ "$UNINSTALL" = 1 ] && [ "${#INSTALLING[@]}" -gt 0 ]; then
   echo "--uninstall takes only --yes and --dry-run, not ${INSTALLING[*]}" >&2; exit 2
+fi
+if [ "$CHANNEL_EXPLICIT" = 1 ] && [ -n "$REF" ]; then
+  echo "cannot combine --channel/--pre with --ref" >&2; exit 2
 fi
 [ "$UPDATE" = 1 ] && [ "$CLIENTS" = auto ] && CLIENTS=none
 
@@ -76,6 +98,20 @@ PYTHON=0
 # v0.8 fetched the release whose installer this is: install its binaries.
 if [ -n "$FROM" ] && [ -z "$REF" ]; then
   REF=$(sed -n 's/.*"version": *"\([^"]*\)".*/v\1/p' "$OLD/.claude-plugin/plugin.json" 2>/dev/null | head -1 || true)
+fi
+
+# Resolve effective channel when no explicit --ref or --channel/--pre was passed.
+if [ -z "$REF" ] && [ "$CHANNEL_EXPLICIT" = 0 ]; then
+  if [ "$UPDATE" = 1 ] && [ -f "$CHANNEL_FILE" ]; then
+    saved_ch=$(tr -d '[:space:]' <"$CHANNEL_FILE" 2>/dev/null || true)
+    case "$saved_ch" in
+      stable|rc|edge) CHANNEL="$saved_ch" ;;
+      "") CHANNEL="stable" ;;
+      *) warn "ignoring unrecognized channel '$saved_ch' in $CHANNEL_FILE; using stable"; CHANNEL="stable" ;;
+    esac
+  else
+    CHANNEL="stable"
+  fi
 fi
 
 # From here to the end, any way out but success puts back what was there:
@@ -103,11 +139,19 @@ command -v systemctl >/dev/null || handback "hypr-computer's daemon starts throu
 [ "$CLIENTS" = "none" ] && CLIENTS=""
 
 ASSET="hypr-computer-linux-$ARCH.tar.gz"
-if [ -n "$REF" ]; then URL="$RELEASES/download/$REF/$ASSET"; else URL="$RELEASES/latest/download/$ASSET"; fi
+if [ -n "$REF" ]; then
+  TARGET_DESC="$REF"
+else
+  case "$CHANNEL" in
+    stable) TARGET_DESC="the latest release" ;;
+    rc) TARGET_DESC="the latest rc release (rc channel)" ;;
+    edge) TARGET_DESC="the latest edge build (edge channel)" ;;
+  esac
+fi
 
 if [ -z "$FROM" ]; then
   printf '\n\033[1m%s\033[0m\n' "hypr-computer will:"
-  info "1. download ${REF:-the latest release} for $ARCH into $LIB"
+  info "1. download $TARGET_DESC for $ARCH into $LIB"
   info "2. enable the systemd user socket hypr-computer.socket (no sudo)"
   info "3. run a self-check (it clicks nothing and types no text); if it fails, put back what was there"
   info "4. register the MCP server with: ${CLIENTS:-no clients}, and point any registered one at it"
@@ -121,16 +165,38 @@ if [ -z "$FROM" ]; then
   fi
 fi
 
-step "Downloading ${REF:-the latest release}"
+if [ -n "$REF" ]; then
+  URL="$RELEASES/download/$REF/$ASSET"
+  DOWNLOAD_LABEL="$REF"
+else
+  case "$CHANNEL" in
+    stable)
+      URL="$RELEASES/latest/download/$ASSET"
+      DOWNLOAD_LABEL="the latest release"
+      ;;
+    rc|edge)
+      step "Checking releases for $CHANNEL channel"
+      curl -fsSL -H "Accept: application/vnd.github+json" "$RELEASES_API" -o "$TMP/releases.json" \
+        || handback "can't query releases from $RELEASES_API"
+      CHANNEL_TAG=$(pick_channel_tag "$CHANNEL" "$TMP/releases.json")
+      [ -n "$CHANNEL_TAG" ] || handback "no release found for channel $CHANNEL from $RELEASES_API"
+      URL="$RELEASES/download/$CHANNEL_TAG/$ASSET"
+      DOWNLOAD_LABEL="$CHANNEL_TAG ($CHANNEL channel)"
+      ;;
+  esac
+fi
+
+step "Downloading $DOWNLOAD_LABEL"
 curl -fsSL "$URL" -o "$TMP/$ASSET" || handback "can't download $URL"
 mkdir "$TMP/new"
 tar xzf "$TMP/$ASSET" -C "$TMP/new" || handback "$ASSET isn't a release archive"
 for f in "${BINARIES[@]}" install.sh; do
   [ -f "$TMP/new/$f" ] || handback "$ASSET has no $f; please report it at https://github.com/malik-na/hypr-computer/issues"
 done
-info "$("$TMP/new/hypr-computer" version 2>/dev/null || echo "an unknown version") for $ARCH"
+info "$(XDG_CONFIG_HOME="$TMP/no-cfg" "$TMP/new/hypr-computer" version 2>/dev/null || echo "an unknown version") for $ARCH"
 
 if [ "$UPDATE" = 1 ] && [ "$PYTHON" = 0 ] && same_files "$TMP/new"; then
+  save_channel
   info "already up to date ($("$LIB/hypr-computer" version 2>/dev/null))"
   if [ "$RESTART" = 1 ] && systemctl --user is-active --quiet hypr-computer.service >/dev/null 2>&1; then
     DAEMON_RUNNING=1
@@ -142,6 +208,7 @@ fi
 step "Installing in $LIB"
 remember
 install_files "$TMP/new"
+save_channel
 install_units
 
 step "Self-check"
@@ -214,6 +281,232 @@ info() { printf '    %s\n' "$*"; }
 warn() { printf '    \033[33m%s\033[0m\n' "$*"; }
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
+# Validates and records an explicit --channel/--pre selection.
+set_channel() {
+  local ch=$1
+  case "$ch" in
+    stable|rc|edge) ;;
+    *) echo "unknown channel '$ch': expected stable, rc, or edge" >&2; exit 2 ;;
+  esac
+  if [ "$CHANNEL_EXPLICIT" = 1 ] && [ "$CHANNEL" != "$ch" ]; then
+    echo "conflicting channel options: '$CHANNEL' and '$ch'" >&2; exit 2
+  fi
+  CHANNEL="$ch"
+  CHANNEL_EXPLICIT=1
+}
+
+# Persists an explicitly selected release channel atomically.
+save_channel() {
+  [ "$CHANNEL_EXPLICIT" = 1 ] || return 0
+  local tmp="$CONFIG_DIR/.channel.hypr-computer-new"
+  mkdir -p "$CONFIG_DIR" || die "can't create $CONFIG_DIR"
+  printf '%s\n' "$CHANNEL" >"$tmp" || { rm -f "$tmp"; die "can't write $CHANNEL_FILE"; }
+  chmod 0644 "$tmp" && mv -f "$tmp" "$CHANNEL_FILE" || { rm -f "$tmp"; die "can't write $CHANNEL_FILE"; }
+}
+
+# Parses GitHub Releases JSON in `$2` for channel `$1` (`rc` or `edge`) using
+# pure POSIX awk and prints the best non-draft tag:
+# - `rc`: highest SemVer stable or `vX.Y.Z-rc.N` tag (ignoring `edge` / `edge-*`)
+# - `edge`: highest numeric run in `edge-<run>-<sha>`, falling back to legacy `edge`
+pick_channel_tag() {
+  LC_ALL=C awk -v channel="$1" '
+    function valid_num(x) {
+      return (x ~ /^(0|[1-9][0-9]*)$/)
+    }
+    function cmp_num(a, b) {
+      if (length(a) != length(b)) return (length(a) > length(b)) ? 1 : -1
+      if (a == b) return 0
+      return (a > b) ? 1 : -1
+    }
+    function parse_ver(raw, out,   t, p, bld, pre, core, c, n, pr, k, bn, bp) {
+      if (raw == "") return 0
+      t = raw
+      if (substr(t, 1, 1) == "v") t = substr(t, 2)
+      p = index(t, "+")
+      if (p > 0) {
+        bld = substr(t, p + 1)
+        if (bld == "") return 0
+        bn = split(bld, bp, ".")
+        for (k = 1; k <= bn; k++) {
+          if (bp[k] == "" || bp[k] !~ /^[0-9A-Za-z-]+$/) return 0
+        }
+        t = substr(t, 1, p - 1)
+      }
+      p = index(t, "-")
+      if (p > 0) {
+        pre = substr(t, p + 1)
+        core = substr(t, 1, p - 1)
+        if (pre == "") return 0
+      } else {
+        pre = ""
+        core = t
+      }
+      if (split(core, c, ".") != 3) return 0
+      if (!valid_num(c[1]) || !valid_num(c[2]) || !valid_num(c[3])) return 0
+      if (pre != "") {
+        n = split(pre, pr, ".")
+        if (n != 2 || pr[1] != "rc" || !valid_num(pr[2])) return 0
+      }
+      out["maj"] = c[1]; out["min"] = c[2]; out["pat"] = c[3]; out["pre"] = pre
+      return 1
+    }
+    function cmp_ver(a, b,   r, ap, bp, na, nb, lim, k, anum, bnum) {
+      r = cmp_num(a["maj"], b["maj"]); if (r != 0) return r
+      r = cmp_num(a["min"], b["min"]); if (r != 0) return r
+      r = cmp_num(a["pat"], b["pat"]); if (r != 0) return r
+      if (a["pre"] == "" && b["pre"] == "") return 0
+      if (a["pre"] == "") return 1
+      if (b["pre"] == "") return -1
+      na = split(a["pre"], ap, ".")
+      nb = split(b["pre"], bp, ".")
+      lim = (na < nb) ? na : nb
+      for (k = 1; k <= lim; k++) {
+        anum = (ap[k] ~ /^[0-9]+$/)
+        bnum = (bp[k] ~ /^[0-9]+$/)
+        if (anum && bnum) {
+          r = cmp_num(ap[k], bp[k]); if (r != 0) return r
+        } else if (anum) {
+          return -1
+        } else if (bnum) {
+          return 1
+        } else if (ap[k] != bp[k]) {
+          return (ap[k] > bp[k]) ? 1 : -1
+        }
+      }
+      if (na != nb) return (na > nb) ? 1 : -1
+      return 0
+    }
+    function parse_edge(raw, out,   p) {
+      if (raw == "edge") {
+        out["kind"] = 0
+        out["run"] = "0"
+        return 1
+      }
+      if (raw !~ /^edge-[0-9]+-[0-9a-fA-F]+$/) return 0
+      if (split(raw, p, "-") != 3) return 0
+      sub(/^0+/, "", p[2])
+      if (p[2] == "") p[2] = "0"
+      out["kind"] = 1
+      out["run"] = p[2]
+      return 1
+    }
+    function cmp_edge(a, b) {
+      if (a["kind"] != b["kind"]) return (a["kind"] > b["kind"]) ? 1 : -1
+      return cmp_num(a["run"], b["run"])
+    }
+    function consider(tag,   v) {
+      if (channel == "edge") {
+        if (!parse_edge(tag, v)) return
+        if (!have_best || cmp_edge(v, best) > 0) {
+          best["kind"] = v["kind"]; best["run"] = v["run"]
+          best_tag = tag
+          have_best = 1
+        }
+      } else if (channel == "rc") {
+        if (!parse_ver(tag, v)) return
+        if (!have_best || cmp_ver(v, best) > 0) {
+          best["maj"] = v["maj"]; best["min"] = v["min"]; best["pat"] = v["pat"]; best["pre"] = v["pre"]
+          best_tag = tag
+          have_best = 1
+        }
+      }
+    }
+    function read_str(   res, ch, esc) {
+      pos++
+      res = ""
+      esc = 0
+      while (pos <= len) {
+        ch = substr(buf, pos, 1)
+        pos++
+        if (esc) {
+          if (ch == "n") res = res "\n"
+          else if (ch == "r") res = res "\r"
+          else if (ch == "t") res = res "\t"
+          else res = res ch
+          esc = 0
+        } else if (ch == "\\") {
+          esc = 1
+        } else if (ch == "\"") {
+          return res
+        } else {
+          res = res ch
+        }
+      }
+      return res
+    }
+    { buf = buf $0 "\n" }
+    END {
+      len = length(buf)
+      pos = 1
+      depth = 0; bdepth = 0
+      expect = ""; cur_key = ""; tag = ""; draft = 0
+      have_best = 0; best_tag = ""
+      while (pos <= len) {
+        ch = substr(buf, pos, 1)
+        if (ch ~ /[ \t\r\n]/) { pos++; continue }
+        if (depth == 1 && bdepth == 1) {
+          if (ch == "}") {
+            depth = 0
+            if (!draft && tag != "") consider(tag)
+            pos++
+          } else if (expect == "key" && ch == "\"") {
+            cur_key = read_str()
+            expect = "colon"
+          } else if (expect == "colon" && ch == ":") {
+            expect = "val"
+            pos++
+          } else if (expect == "val") {
+            if (ch == "\"") {
+              val = read_str()
+              if (cur_key == "tag_name") tag = val
+              expect = "comma"
+            } else if (ch == "{") {
+              depth++; pos++
+            } else if (ch == "[") {
+              bdepth++; pos++
+            } else {
+              tok = ""
+              while (pos <= len) {
+                ch = substr(buf, pos, 1)
+                if (ch ~ /[],} \t\r\n]/) break
+                tok = tok ch
+                pos++
+              }
+              if (cur_key == "draft" && tok == "true") draft = 1
+              expect = "comma"
+            }
+          } else if (expect == "comma" && ch == ",") {
+            expect = "key"
+            pos++
+          } else {
+            pos++
+          }
+        } else {
+          if (ch == "\"") {
+            read_str()
+          } else if (ch == "[") {
+            bdepth++; pos++
+          } else if (ch == "]") {
+            bdepth--; pos++
+            if (depth == 1 && bdepth == 1) expect = "comma"
+          } else if (ch == "{") {
+            depth++; pos++
+            if (depth == 1 && bdepth == 1) {
+              tag = ""; draft = 0; cur_key = ""; expect = "key"
+            }
+          } else if (ch == "}") {
+            depth--; pos++
+            if (depth == 1 && bdepth == 1) expect = "comma"
+          } else {
+            pos++
+          }
+        }
+      }
+      if (have_best) print best_tag
+    }
+  ' "$2"
+}
+
 # Removes the install: the socket and service, their units, the runtime dir,
 # $LIB, the command's link and every client's hypr-computer server. Keeps the
 # user's data: saved browser profiles, the action log, settings.
@@ -249,6 +542,7 @@ uninstall() {
   { [ "$enabled" = 1 ] || [ "${#units[@]}" -gt 0 ]; } && plan+=("stop and disable hypr-computer.socket and hypr-computer.service, and remove their units")
   [ -e "$runtime" ] && plan+=("$runtime")
   [ -e "$LIB" ] && plan+=("$LIB")
+  [ -e "$CHANNEL_FILE" ] && plan+=("$CHANNEL_FILE")
   [ "$ours" = 1 ] && plan+=("$link")
   if [ "${#skill_links[@]}" -gt 0 ]; then
     for f in "${skill_links[@]}"; do plan+=("$f"); done
@@ -299,6 +593,14 @@ uninstall() {
     rm -rf "$f" 2>/dev/null || true
     if [ -e "$f" ]; then left+=("$f"); else info "removed $f"; fi
   done
+  if [ -e "$CHANNEL_FILE" ]; then
+    if rm -f "$CHANNEL_FILE" 2>/dev/null; then
+      info "removed $CHANNEL_FILE"
+      rmdir "$CONFIG_DIR" 2>/dev/null || true
+    else
+      left+=("$CHANNEL_FILE")
+    fi
+  fi
   if [ "$ours" = 1 ]; then rm -f "$link" && info "removed $link"; fi
   if [ "${#skill_links[@]}" -gt 0 ]; then
     for f in "${skill_links[@]}"; do
@@ -400,6 +702,11 @@ detect() {
 same_files() {
   local f
   for f in "${BINARIES[@]}" install.sh; do cmp -s "$1/$f" "$LIB/$f" || return 1; done
+  if [ -f "$1/build-version" ]; then
+    [ -f "$LIB/build-version" ] && cmp -s "$1/build-version" "$LIB/build-version" || return 1
+  else
+    [ ! -e "$LIB/build-version" ] || return 1
+  fi
   [ -f "$LIB/skills/hypr-computer/SKILL.md" ] || return 1
 }
 
@@ -412,9 +719,26 @@ remember() {
   mkdir -p "$TMP/before"
   KEPT=() MADE=() REMEMBERED=new
   SKILL_HAD=0 SKILL_MADE_LINKS=() SKILL_MADE_DIRS=()
+  BUILD_VERSION_HAD=0
+  CHANNEL_HAD=0 CHANNEL_MADE_DIRS=()
   if [ -f "$LIB/skills/hypr-computer/SKILL.md" ]; then
     cp -p "$LIB/skills/hypr-computer/SKILL.md" "$TMP/before/SKILL.md"
     SKILL_HAD=1
+  fi
+  if [ -f "$LIB/build-version" ]; then
+    cp -p "$LIB/build-version" "$TMP/before/build-version"
+    BUILD_VERSION_HAD=1
+  fi
+  if [ "$CHANNEL_EXPLICIT" = 1 ]; then
+    if [ -f "$CHANNEL_FILE" ]; then
+      cp -p "$CHANNEL_FILE" "$TMP/before/channel"
+      CHANNEL_HAD=1
+    fi
+    d="$CONFIG_DIR"
+    while [ ! -e "$d" ] && [ "$d" != "$HOME" ] && [ "$d" != / ]; do
+      CHANNEL_MADE_DIRS+=("$d")
+      d=$(dirname "$d")
+    done
   fi
   for f in "${BINARIES[@]/#/$LIB/}" "$LIB/install.sh" "$UNITS/hypr-computer.socket" "$UNITS/hypr-computer.service"; do
     KEPT+=("$f")
@@ -460,6 +784,26 @@ roll_back() {
   # A copy cut short.
   rm -f "$LIB"/.*.hypr-computer-new
   rm -f "$LIB/skills/hypr-computer/.SKILL.md.hypr-computer-new"
+  if [ "${BUILD_VERSION_HAD:-0}" = 1 ]; then
+    mkdir -p "$LIB"
+    put_back "$TMP/before/build-version" "$LIB/build-version"
+  else
+    rm -f "$LIB/build-version"
+  fi
+  if [ "${CHANNEL_EXPLICIT:-0}" = 1 ]; then
+    rm -f "$CONFIG_DIR/.channel.hypr-computer-new"
+    if [ "${CHANNEL_HAD:-0}" = 1 ]; then
+      mkdir -p "$CONFIG_DIR"
+      put_back "$TMP/before/channel" "$CHANNEL_FILE"
+    else
+      rm -f "$CHANNEL_FILE" || warn "can't remove $CHANNEL_FILE"
+      if [ "${#CHANNEL_MADE_DIRS[@]}" -gt 0 ]; then
+        for d in "${CHANNEL_MADE_DIRS[@]}"; do
+          rmdir "$d" 2>/dev/null || true
+        done
+      fi
+    fi
+  fi
   if [ "${SKILL_HAD:-0}" = 1 ]; then
     mkdir -p "$LIB/skills/hypr-computer"
     put_back "$TMP/before/SKILL.md" "$LIB/skills/hypr-computer/SKILL.md"
@@ -556,6 +900,13 @@ install_files() {
     cp "$from/$f" "$tmp" || die "can't put $f in $LIB"
     chmod "$mode" "$tmp" && mv -f "$tmp" "$LIB/$f" || die "can't put $f in $LIB"
   done
+  if [ -f "$from/build-version" ]; then
+    tmp="$LIB/.build-version.hypr-computer-new"
+    cp "$from/build-version" "$tmp" || die "can't put build-version in $LIB"
+    chmod 0644 "$tmp" && mv -f "$tmp" "$LIB/build-version" || die "can't put build-version in $LIB"
+  elif [ -e "$LIB/build-version" ]; then
+    rm -f "$LIB/build-version" || die "can't remove stale build-version in $LIB"
+  fi
   info "${BINARIES[*]} and install.sh"
 }
 

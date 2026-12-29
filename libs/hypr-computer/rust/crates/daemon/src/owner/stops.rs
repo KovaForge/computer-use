@@ -109,13 +109,18 @@ impl State {
     /// call ended: it ends now, unless a later call is in progress.
     pub(super) fn dropped(&mut self, id: SessionId, call: u64) {
         let now = self.clock.now();
-        if let Some(live) = self.sessions.data_mut(id) {
+        let has_req = if let Some(live) = self.sessions.data_mut(id) {
             if live.calls != call {
                 return;
             }
             live.last_activity = now;
+            live.takeover_request.is_some()
         } else {
             return;
+        };
+        if has_req {
+            let effects = self.takeovers.step(takeover::Event::StopRequest(id));
+            self.take_over_effects(effects);
         }
         for event in [Event::Release, Event::Finish, Event::Abort] {
             for effect in self.stops.step(event(id)) {

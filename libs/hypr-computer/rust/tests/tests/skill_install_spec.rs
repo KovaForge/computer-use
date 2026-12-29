@@ -65,6 +65,15 @@ fn skill_print_outputs_embedded_skill_md_with_all_tools() {
         "controls",
         "read_screen",
         "press_control",
+        "release_screen",
+        "downloads",
+        "wait_for",
+        "request_takeover",
+        "read_clipboard",
+        "tabs",
+        "tab",
+        "windows",
+        "focus_window",
         "batch",
     ] {
         assert!(

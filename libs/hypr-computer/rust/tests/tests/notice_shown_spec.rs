@@ -152,7 +152,7 @@ fn the_notice_names_the_agent_so_it_waits_for_the_agent_to_say_its_name() {
     );
 
     agent.introduce("gamma");
-    // FORK PATCH: #1: the session, and its notice, start with its first tool call.
+    // The session, and its notice, start with its first tool call.
     let _ = agent.screenshot_result();
     let (_, notice) = world.notice_of(&agent);
     assert!(

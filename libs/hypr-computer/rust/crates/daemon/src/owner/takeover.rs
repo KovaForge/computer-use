@@ -6,17 +6,19 @@
 //! taken over or not, and a call waiting on a take-over is refused when its
 //! agent is stopped. A stop doesn't hand the screen back: the user keeps it.
 
+use std::time::Duration;
+
 use domain::SessionId;
 use domain::control::Reply;
 use domain::stop::{self, Run};
-use domain::takeover::{Call, Effect, Event, Key};
+use domain::takeover::{Call, Effect, Event, Key, Request};
 use domain::view::{ViewState, title};
-use ports::{UserInput, ViewNotice};
+use ports::{TakeOverOutcome, UserInput, ViewNotice};
 use tokio::sync::oneshot;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::stops::stopped;
-use super::{PendingCall, State};
+use super::{Msg, News, PendingCall, State, TakeOverRequest};
 
 /// What the first call let through after a take-over tells the agent: the
 /// one that waited, or, if a stop refused that one, the next.
@@ -98,6 +100,156 @@ impl State {
         self.take_over_effects(effects);
     }
 
+    /// Handles `request_takeover` from an admitted tool call on session `id`.
+    pub(super) fn request_takeover(
+        &mut self,
+        id: SessionId,
+        reason: String,
+        timeout: Duration,
+        reply: oneshot::Sender<Result<TakeOverOutcome, String>>,
+    ) {
+        if self.stops.get(id).is_some_and(|s| s.run != Run::Running) {
+            let _ = reply.send(Ok(TakeOverOutcome::Stopped));
+            return;
+        }
+        match self.views.get(id) {
+            Some(ViewState::Open | ViewState::Opening) => {
+                self.reopen_closed_view(id);
+            }
+            Some(ViewState::Waiting) => {
+                let _ = reply.send(Err(
+                    "Cannot request takeover: no live-view slot is open for this session."
+                        .to_owned(),
+                ));
+                return;
+            }
+            _ => {
+                let why = self
+                    .sessions
+                    .data(id)
+                    .and_then(|live| live.view_failed.clone())
+                    .unwrap_or_else(|| "no live view is available on this desktop".to_owned());
+                let _ = reply.send(Err(format!(
+                    "Cannot request takeover: this session has no live view ({why})."
+                )));
+                return;
+            }
+        }
+        // `request_takeover` gives no screen input while waiting: end its
+        // `Running` slot in `TakeOvers` so the user can take over immediately.
+        let finish_effects = self.takeovers.step(Event::Finish(id));
+        self.take_over_effects(finish_effects);
+        let req_effects = self.takeovers.step(Event::RequestTakeOver(id));
+        self.take_over_effects(req_effects);
+
+        match self.takeovers.request(id) {
+            Some(Request::Pending) => {
+                self.next_takeover_req = self.next_takeover_req.wrapping_add(1);
+                let req_id = self.next_takeover_req;
+                let effective = self.takeover_timeout_override.unwrap_or(timeout);
+                let deadline = self.clock.now() + effective;
+                if let Some(live) = self.sessions.data_mut(id) {
+                    live.takeover_request = Some(TakeOverRequest {
+                        req_id,
+                        reason: reason.clone(),
+                        deadline,
+                        reply,
+                    });
+                }
+                info!("{id}: waiting for user takeover ({reason})");
+                self.takeover_notice_connect(id, req_id, &reason);
+            }
+            Some(Request::Active) => {
+                // User already took over in a race just before this request reached the owner.
+                self.next_takeover_req = self.next_takeover_req.wrapping_add(1);
+                let req_id = self.next_takeover_req;
+                let deadline = self.clock.now() + timeout;
+                if let Some(live) = self.sessions.data_mut(id) {
+                    live.takeover_request = Some(TakeOverRequest {
+                        req_id,
+                        reason,
+                        deadline,
+                        reply,
+                    });
+                }
+                info!("{id}: joined active user takeover");
+            }
+            _ => {
+                let _ = reply.send(Err("Cannot request takeover right now.".to_owned()));
+            }
+        }
+    }
+
+    /// Expires any pending takeover request whose timeout has elapsed.
+    pub(super) fn expire_takeover_requests(&mut self) {
+        let now = self.clock.now();
+        let expired: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(id, live)| {
+                live.takeover_request
+                    .as_ref()
+                    .is_some_and(|req| now >= req.deadline)
+                    && self.takeovers.request(*id) == Some(Request::Pending)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for id in expired {
+            info!("{id}: takeover request timed out");
+            let effects = self.takeovers.step(Event::TimeoutRequest(id));
+            self.take_over_effects(effects);
+        }
+    }
+
+    /// Aborts a pending takeover request if the session's live view fails to open.
+    pub(super) fn abort_takeover_request_on_view_fail(&mut self, id: SessionId, why: &str) {
+        if let Some(req) = self
+            .sessions
+            .data_mut(id)
+            .and_then(|live| live.takeover_request.take())
+        {
+            self.takeover_notice_end(id, req.req_id, "Takeover unavailable");
+            let _ = self.takeovers.step(Event::StopRequest(id));
+            let _ = req.reply.send(Err(format!(
+                "Cannot request takeover: this session has no live view ({why})."
+            )));
+        }
+    }
+
+    /// Brings the user to the views workspace (reopening the view if closed)
+    /// and focuses session `id`'s live view when they click "Take over" on a
+    /// takeover notification.
+    pub(super) fn show_view_for_takeover(&mut self, id: SessionId) {
+        let view_title = self.title(id);
+        let reopen = self.sessions.data_mut(id).and_then(|live| {
+            let was_closed = std::mem::take(&mut live.view_closed);
+            if !was_closed {
+                return None;
+            }
+            Some((title(live.name.as_deref()?, id), live.screen.clone()?))
+        });
+        let desktop = self.desktop.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            if let Some((reopen_title, screen)) = reopen {
+                let reopened = match desktop.place_views().await {
+                    Ok(()) => screen
+                        .open_view(reopen_title)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Err(why) = reopened {
+                    warn!("{id}: couldn't reopen live view for takeover: {why}");
+                    let _ = tx.send(Msg::Screen(id, News::ViewReopenFailed));
+                }
+            }
+            if let Err(e) = desktop.focus_view(&view_title).await {
+                warn!("{id}: couldn't show live views for takeover: {e}");
+            }
+        });
+    }
+
     /// Does what the take-over's effects say, but `Admit`, `Wait` and
     /// `Forward`, which the caller answers.
     pub(super) fn take_over_effects(&mut self, effects: Vec<Effect<SessionId>>) {
@@ -105,10 +257,14 @@ impl State {
             match effect {
                 Effect::TakenOver(id) => {
                     info!("{id}: the user took over its screen");
-                    if let Some(live) = self.sessions.data_mut(id) {
+                    let pending_req = self.sessions.data_mut(id).and_then(|live| {
                         live.taken_over = true;
-                    }
+                        live.takeover_request.as_ref().map(|req| req.req_id)
+                    });
                     self.tell(id, ViewNotice::TakenOver);
+                    if let Some(req_id) = pending_req {
+                        self.takeover_notice_end(id, req_id, "Takeover active");
+                    }
                 }
                 Effect::Given(id) => {
                     info!("{id}: the user handed its screen back");
@@ -117,6 +273,53 @@ impl State {
                         live.last_activity = now;
                     }
                     self.tell(id, ViewNotice::Given);
+                }
+                Effect::RequestDone(id) => {
+                    info!("{id}: takeover request completed on handback");
+                    let req = self.sessions.data_mut(id).and_then(|live| {
+                        live.taken_over = false;
+                        live.takeover_request.take()
+                    });
+                    if let Some(req) = req {
+                        let req_id = req.req_id;
+                        let _ = req.reply.send(Ok(TakeOverOutcome::HandedBack));
+                        self.takeover_notice_end(id, req_id, "Takeover ended");
+                    }
+                }
+                Effect::RequestDeclined(id) => {
+                    info!("{id}: user declined takeover request");
+                    let req = self
+                        .sessions
+                        .data_mut(id)
+                        .and_then(|live| live.takeover_request.take());
+                    if let Some(req) = req {
+                        let req_id = req.req_id;
+                        let _ = req.reply.send(Ok(TakeOverOutcome::Declined));
+                        self.takeover_notice_end(id, req_id, "Takeover declined");
+                    }
+                }
+                Effect::RequestTimedOut(id) => {
+                    let req = self
+                        .sessions
+                        .data_mut(id)
+                        .and_then(|live| live.takeover_request.take());
+                    if let Some(req) = req {
+                        let req_id = req.req_id;
+                        let _ = req.reply.send(Ok(TakeOverOutcome::TimedOut));
+                        self.takeover_notice_end(id, req_id, "Takeover timed out");
+                    }
+                }
+                Effect::RequestStopped(id) => {
+                    info!("{id}: takeover request aborted by stop");
+                    let req = self
+                        .sessions
+                        .data_mut(id)
+                        .and_then(|live| live.takeover_request.take());
+                    if let Some(req) = req {
+                        let req_id = req.req_id;
+                        let _ = req.reply.send(Ok(TakeOverOutcome::Stopped));
+                        self.takeover_notice_end(id, req_id, "Takeover stopped");
+                    }
                 }
                 Effect::Resume(id) => self.resume(id),
                 Effect::Admit(_) | Effect::Wait(_) | Effect::Forward(_) => {}
@@ -169,6 +372,15 @@ impl State {
                 for call in live.starting_waiters.drain(..) {
                     let _ = call.reply.send(Err(stopped()));
                 }
+            }
+            if stop.is_some_and(|s| s.run != Run::Running)
+                && self
+                    .sessions
+                    .data(id)
+                    .is_some_and(|live| live.takeover_request.is_some())
+            {
+                let effects = self.takeovers.step(Event::StopRequest(id));
+                self.take_over_effects(effects);
             }
             let running = self
                 .takeovers

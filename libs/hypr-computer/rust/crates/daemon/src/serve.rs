@@ -232,7 +232,7 @@ async fn session(
     _exe_guard: Option<ExeGuard>,
 ) {
     let connection = stop.child_token();
-    // FORK PATCH: #1: the session opens with the first tool call, not here.
+    // The session opens with the first tool call, not here. (FORK PATCH: #8 caller)
     let gate = Arc::new(owner.gate(connection.clone(), &log).called_by(caller));
     let ended = CancellationToken::new();
     let server = SessionServer::new(gate.clone(), catalog, ended.clone());

@@ -286,7 +286,9 @@ async fn replay(
                 guard.with_screenshot(error).await
             });
         }
-        settle::wait(screen, settle).await;
+        if !screen.settles_actions() {
+            settle::wait(screen, settle).await;
+        }
     }
     let done = format!("done: {n} step{}", if n == 1 { "" } else { "s" });
     Ok(guard.with_screenshot(ToolOutput::text(done)).await)

@@ -30,19 +30,21 @@ CONSTANTS
     AdmitWhileTaking,           \* bug switch, see ToolCall.          FALSE in the correct design
     EscapeForgetsWaitingCall,   \* bug switch, see EscapeTwice.       FALSE in the correct design
     ClipboardKeptOnHandBack,    \* bug switch, see HandBack.          FALSE in the correct design
-    EndKeepsTakeOver            \* bug switch, see Disconnect.        FALSE in the correct design
+    EndKeepsTakeOver,           \* bug switch, see Disconnect.        FALSE in the correct design
+    HandBackForgetsRequest      \* bug switch, see HandBack.          FALSE in the correct design
 
 ASSUME \A b \in {TakeOverMidCall, AdmitWhileTaking, EscapeForgetsWaitingCall, ClipboardKeptOnHandBack,
-                 EndKeepsTakeOver} : b \in BOOLEAN
+                 EndKeepsTakeOver, HandBackForgetsRequest} : b \in BOOLEAN
 
 VARIABLES
     session,    \* daemon: "Absent" (no session in this slot), or "Open": connected, its screen ready
     control,    \* daemon: who drives the screen.  "Agent", "Taking" or "User"
     call,       \* daemon: the agent's tool call.  "Idle", "Waiting" or "Running"
+    request,    \* daemon: the agent's request_takeover.  "None", "Pending" or "Active"
     clip,       \* world:  the screen's clipboard is joined to the user's
     resumed     \* model only: how many times the agent's current call was let go on after waiting
 
-vars == <<session, control, call, clip, resumed>>
+vars == <<session, control, call, request, clip, resumed>>
 
 \* "Agent":  the view is watch-only, and the agent's calls run.
 \* "Taking": the user clicked in while one of the agent's calls was giving input.  That call runs to its end; the
@@ -55,10 +57,16 @@ ControlStates == {"Agent", "Taking", "User"}
 \* "Running": a call that was let through: it may give the screen input until it ends.
 CallStates == {"Idle", "Waiting", "Running"}
 
+\* "None":    no takeover request in progress.
+\* "Pending": the agent asked the user to take over and waits for a response (take over, cancel, timeout, stop).
+\* "Active":  the user took over in response to the request; the agent waits for the user to hand back.
+RequestStates == {"None", "Pending", "Active"}
+
 TypeOK ==
     /\ session \in [Sessions -> {"Absent", "Open"}]
     /\ control \in [Sessions -> ControlStates]
     /\ call    \in [Sessions -> CallStates]
+    /\ request \in [Sessions -> RequestStates]
     /\ clip    \in [Sessions -> BOOLEAN]
     /\ resumed \in [Sessions -> Nat]
 
@@ -66,6 +74,7 @@ Init ==
     /\ session = [s \in Sessions |-> "Absent"]
     /\ control = [s \in Sessions |-> "Agent"]
     /\ call    = [s \in Sessions |-> "Idle"]
+    /\ request = [s \in Sessions |-> "None"]
     /\ clip    = [s \in Sessions |-> FALSE]
     /\ resumed = [s \in Sessions |-> 0]
 
@@ -79,6 +88,7 @@ Connect(s) ==
     /\ session' = [session EXCEPT ![s] = "Open"]
     /\ control' = [control EXCEPT ![s] = "Agent"]
     /\ call'    = [call EXCEPT ![s] = "Idle"]
+    /\ request' = [request EXCEPT ![s] = "None"]
     /\ clip'    = [clip EXCEPT ![s] = FALSE]
     /\ resumed' = [resumed EXCEPT ![s] = 0]
 
@@ -95,6 +105,7 @@ Disconnect(s) ==
     /\ session' = [session EXCEPT ![s] = "Absent"]
     /\ control' = [control EXCEPT ![s] = IF EndKeepsTakeOver THEN @ ELSE "Agent"]
     /\ call'    = [call EXCEPT ![s] = "Idle"]
+    /\ request' = [request EXCEPT ![s] = "None"]
     /\ clip'    = [clip EXCEPT ![s] = FALSE]
     /\ resumed' = [resumed EXCEPT ![s] = 0]
 
@@ -110,16 +121,28 @@ MustWait(s) ==
 ToolCall(s) ==
     /\ session[s] = "Open"
     /\ call[s] = "Idle"
+    /\ request[s] = "None"
     /\ call'    = [call EXCEPT ![s] = IF MustWait(s) THEN "Waiting" ELSE "Running"]
     /\ resumed' = [resumed EXCEPT ![s] = 0]
-    /\ UNCHANGED <<session, control, clip>>
+    /\ UNCHANGED <<session, control, request, clip>>
 
 \* The running call has given all its input and answered the agent.  If the user clicked in meanwhile, the user
 \* has the screen now (Granted).
 Finish(s) ==
     /\ call[s] = "Running"
     /\ call' = [call EXCEPT ![s] = "Idle"]
-    /\ UNCHANGED <<session, control, clip, resumed>>
+    /\ UNCHANGED <<session, control, request, clip, resumed>>
+
+\* The agent calls `request_takeover`: asks the user to take over its screen and waits.  Control never changes
+\* here (`OnlyTheUserTakesOver`).  If the user already took over in a race just before the request arrived, the
+\* request joins that takeover directly as "Active".
+RequestTakeOver(s) ==
+    /\ session[s] = "Open"
+    /\ control[s] \in {"Agent", "User"}
+    /\ call[s] = "Idle"
+    /\ request[s] = "None"
+    /\ request' = [request EXCEPT ![s] = IF control[s] = "User" THEN "Active" ELSE "Pending"]
+    /\ UNCHANGED <<session, control, call, clip, resumed>>
 
 \* BUG SWITCH TakeOverMidCall.
 \* Correct: a click into the view while one of the agent's calls is giving input (a drag, long text) takes over
@@ -127,16 +150,17 @@ Finish(s) ==
 \* Bug:     the click takes over at once.  The user's pointer and keys reach the screen between the inputs of the
 \*          agent's drag or text: the two mix, and the agent's drag lands wherever the user moved.
 \*
-\* The user clicks into the view, or runs `hypr-computer take <agent>`.  Another screen taken over is handed back
-\* first: that is its HandBack, a step of its own before this one.  The click itself is given to no one.
+\* The user clicks into the view, clicks "Take over" on the notification, or runs `hypr-computer take <agent>`.
+\* Another screen taken over is handed back first: that is its HandBack, a step of its own before this one.
 TakeOver(s) ==
     /\ session[s] = "Open"
     /\ TakenOver = {}
     /\ IF call[s] = "Running" /\ ~TakeOverMidCall
        THEN /\ control' = [control EXCEPT ![s] = "Taking"]
-            /\ UNCHANGED clip
+            /\ UNCHANGED <<clip, request>>
        ELSE /\ control' = [control EXCEPT ![s] = "User"]
             /\ clip'    = [clip EXCEPT ![s] = TRUE]
+            /\ request' = [request EXCEPT ![s] = IF @ = "Pending" THEN "Active" ELSE @]
     /\ UNCHANGED <<session, call, resumed>>
 
 \* The call in progress is over: the user has the screen.  The banner shows and the clipboards are joined.
@@ -145,17 +169,20 @@ Granted(s) ==
     /\ call[s] # "Running"
     /\ control' = [control EXCEPT ![s] = "User"]
     /\ clip'    = [clip EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<session, call, resumed>>
+    /\ UNCHANGED <<session, call, request, resumed>>
 
-\* BUG SWITCH ClipboardKeptOnHandBack.
-\* Correct: handing back parts the clipboards, however it is done.
-\* Bug:     the clipboards stay joined after the hand-back, so the agent's apps read whatever the user copies
-\*          next: a password, a 2FA code.
+\* BUG SWITCHES ClipboardKeptOnHandBack and HandBackForgetsRequest.
+\* ClipboardKeptOnHandBack: the clipboards stay joined after the hand-back, so the agent's apps read whatever
+\*          the user copies next: a password, a 2FA code.
+\* HandBackForgetsRequest: handing back wakes a waiting regular call but leaves an active `request_takeover`
+\*          stuck in "Active", so the agent waits forever after the user hands back.
 \*
 \* The screen goes back to the agent.  A call that waited runs now, in the same step: once, and only if `wake`.
+\* An active takeover request completes in the same step, after the clipboards part.
 HandBack(s, wake) ==
     /\ control' = [control EXCEPT ![s] = "Agent"]
     /\ clip'    = [clip EXCEPT ![s] = IF ClipboardKeptOnHandBack THEN @ ELSE FALSE]
+    /\ request' = [request EXCEPT ![s] = IF @ = "Active" /\ ~HandBackForgetsRequest THEN "None" ELSE @]
     /\ IF call[s] = "Waiting" /\ wake
        THEN /\ call'    = [call EXCEPT ![s] = "Running"]
             /\ resumed' = [resumed EXCEPT ![s] = @ + 1]
@@ -179,15 +206,41 @@ Give(s) ==
     /\ control[s] # "Agent"
     /\ HandBack(s, TRUE)
 
+\* The user clicked Cancel on the takeover notification while the request was still pending.
+DeclineRequest(s) ==
+    /\ session[s] = "Open"
+    /\ request[s] = "Pending"
+    /\ request' = [request EXCEPT ![s] = "None"]
+    /\ UNCHANGED <<session, control, call, clip, resumed>>
+
+\* The takeover request timed out before the user took over.
+TimeoutRequest(s) ==
+    /\ session[s] = "Open"
+    /\ request[s] = "Pending"
+    /\ request' = [request EXCEPT ![s] = "None"]
+    /\ UNCHANGED <<session, control, call, clip, resumed>>
+
+\* `hypr-computer stop` aborts a pending or active takeover request immediately without taking control away
+\* from the user (if the user already has the screen, they keep it until they hand back).
+StopRequest(s) ==
+    /\ session[s] = "Open"
+    /\ request[s] \in {"Pending", "Active"}
+    /\ request' = [request EXCEPT ![s] = "None"]
+    /\ UNCHANGED <<session, control, call, clip, resumed>>
+
 SessionNext(s) ==
     \/ Connect(s)
     \/ Disconnect(s)
     \/ ToolCall(s)
     \/ Finish(s)
+    \/ RequestTakeOver(s)
     \/ TakeOver(s)
     \/ Granted(s)
     \/ EscapeTwice(s)
     \/ Give(s)
+    \/ DeclineRequest(s)
+    \/ TimeoutRequest(s)
+    \/ StopRequest(s)
 
 Next == \E s \in Sessions : SessionNext(s)
 
@@ -235,12 +288,20 @@ ClipboardOnlyDuringTakeOver ==
 OneTakeOverAtATime ==
     Cardinality(TakenOver) <= 1
 
-\* A session that ended, during a take-over or not, leaves nothing behind: no take-over, no call, no clipboard.
+\* A session that ended, during a take-over or not, leaves nothing behind: no take-over, no call, no request, no clipboard.
 EndedSessionLeavesNothing ==
-    \A s \in Sessions : session[s] = "Absent" => control[s] = "Agent" /\ call[s] = "Idle" /\ ~clip[s]
+    \A s \in Sessions : session[s] = "Absent" => control[s] = "Agent" /\ call[s] = "Idle" /\ request[s] = "None" /\ ~clip[s]
+
+\* An active takeover request exists only while the user actually holds the screen; handing back always completes it.
+ActiveRequestHasUserControl ==
+    \A s \in Sessions : request[s] = "Active" => control[s] = "User"
+
+\* While a takeover request is pending or active, no regular agent tool call is running or waiting on the screen.
+NoInputDuringRequest ==
+    \A s \in Sessions : request[s] # "None" => call[s] = "Idle"
 
 \* A step of one session never changes another.
-Slot(s) == <<session[s], control[s], call[s], clip[s], resumed[s]>>
+Slot(s) == <<session[s], control[s], call[s], request[s], clip[s], resumed[s]>>
 
 SessionsAreIndependent ==
     [][\A s, t \in Sessions : (s # t /\ Slot(s)' # Slot(s)) => Slot(t)' = Slot(t)]_vars

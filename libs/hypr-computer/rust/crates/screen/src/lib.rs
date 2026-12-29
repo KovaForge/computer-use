@@ -19,6 +19,7 @@ pub mod protocol;
 mod settle;
 mod strays;
 mod user;
+mod wait;
 
 pub use apps::start_time;
 pub use process::ScreenProcesses;

@@ -234,11 +234,14 @@ impl State {
     }
 
     /// The daemon's request, answered now, or once the user hands back.
-    /// Opening the view never waits: the user may have closed it. (The
-    /// daemon asks one thing at a time, so it comes with nothing deferred.)
+    /// Opening the view never waits: the user may have closed it. Any request
+    /// arriving while an asynchronous clipboard read is pending waits too so
+    /// replies on stdout stay strictly in order.
     pub fn request(&mut self, request: Incoming) {
         let view = matches!(request, Ok(Request::View(_) | Request::CloseView));
-        if !view && (self.user.has_screen || !self.user.deferred.is_empty() || self.reading_user())
+        if self.clipboard_read_pending()
+            || (!view
+                && (self.user.has_screen || !self.user.deferred.is_empty() || self.reading_user()))
         {
             self.user.deferred.push_back(request);
             return;
@@ -258,13 +261,14 @@ impl State {
     /// the screen as the user left it. Asked again on every turn of the
     /// event loop.
     pub fn answer_deferred(&mut self) {
-        if self.user.has_screen || self.user.deferred.is_empty() {
+        if self.user.has_screen || self.user.deferred.is_empty() || self.clipboard_read_pending() {
             return;
         }
         if self.reading_user() {
             return;
         }
         while !self.user.has_screen
+            && !self.clipboard_read_pending()
             && let Some(request) = self.user.deferred.pop_front()
         {
             self.answer(request);

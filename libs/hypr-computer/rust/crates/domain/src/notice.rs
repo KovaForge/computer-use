@@ -40,6 +40,10 @@ pub enum Answer {
     Ok,
     /// Pressed Stop.
     Stop,
+    /// Pressed Take over on a takeover-request notice.
+    TakeOver,
+    /// Pressed Cancel on a takeover-request notice.
+    Cancel,
     /// Closed it.
     Closed,
 }
@@ -72,6 +76,10 @@ pub enum Effect<K, N> {
     Done(K, N),
     /// Stop the session, as `hypr-computer stop <agent>` does.
     Stop(K),
+    /// Show live views and take over the session's screen.
+    TakeOver(K),
+    /// Decline the session's pending takeover request.
+    Cancel(K),
 }
 
 /// The notice of every session the daemon still has something to do for.
@@ -124,6 +132,12 @@ impl<K: Copy + Ord, N: Copy + Ord> Notices<K, N> {
             (Event::Timeout(_), Notice::Asking) => (Some(Notice::Late), Some(Effect::Host(k))),
             (Event::Answer(_, Answer::Stop), Notice::Shown(_)) => {
                 (Some(Notice::Answered), Some(Effect::Stop(k)))
+            }
+            (Event::Answer(_, Answer::TakeOver), Notice::Shown(_)) => {
+                (Some(Notice::Answered), Some(Effect::TakeOver(k)))
+            }
+            (Event::Answer(_, Answer::Cancel), Notice::Shown(_)) => {
+                (Some(Notice::Answered), Some(Effect::Cancel(k)))
             }
             (Event::Answer(_, Answer::Ok | Answer::Closed), Notice::Shown(_)) => {
                 (Some(Notice::Answered), None)

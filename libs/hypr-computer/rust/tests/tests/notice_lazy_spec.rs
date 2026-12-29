@@ -1,8 +1,7 @@
-//! FORK PATCH: #1: an agent that connects, initialises and lists tools, but
-//! never calls one, is invisible: it gets no session, no screen, no notice and
-//! no "done" (OpenBot's health probes start agents like that every five
-//! minutes). Its first tool call starts the session, and from then on the
-//! notice is as specs/Notice.tla says.
+//! An agent that connects, initialises and lists tools, but never calls one,
+//! is invisible: it gets no session, no screen, no notice and no "done"
+//! (#264 / #265). Its first tool call starts the session, and from then on the
+//! notice follows specs/Notice.tla.
 #![forbid(unsafe_code)]
 
 #[path = "../spec29/mod.rs"]

@@ -27,12 +27,13 @@ const ANSWER_TIME: Duration = Duration::from_secs(30);
 
 const COMMANDS: &str = "usage: hypr-computer <command>
 
-  update [ARGS]    install the latest release; if it fails its self-check, the
-                   version you have now is put back (ARGS: install.sh's, e.g. --ref=v1.0.1)
+  update [ARGS]    install the latest release on your channel (stable, rc, or edge);
+                   if it fails its self-check, the version you have now is put back
+                   (ARGS: --channel=stable|rc|edge, --pre, --ref=TAG, --restart, --dry-run)
   check            check that this install works (it clicks nothing, types nothing)
   uninstall [ARGS] remove this install and every agent's registration of it; your
                    saved browser profiles, settings and logs stay (ARGS: --yes, --dry-run)
-  version          print this version
+  version          print this version (and channel when not on stable)
 
   watch            show the agents' screens (workspace 10)
   stop             stop every agent, and every one that starts, until resume
@@ -76,7 +77,7 @@ fn main() -> ExitCode {
         }
         [word] if word == "check" => return check::run(),
         [word] if word == "version" => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
+            println!("{}", display_version());
             return ExitCode::SUCCESS;
         }
         [word, rest @ ..] if word == "update" => {
@@ -155,4 +156,25 @@ fn ask(command: Command) -> Result<Reply, String> {
 fn fail(message: &str) -> ExitCode {
     eprintln!("{message}");
     ExitCode::FAILURE
+}
+
+fn display_version() -> String {
+    let build_version = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+            exe.parent().map(paths::build_version_file)
+        })
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let saved_channel = paths::channel_file(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .and_then(|path| std::fs::read_to_string(path).ok())
+    .and_then(|text| domain::channel::Channel::parse_saved(&text));
+    domain::channel::format_version(
+        env!("CARGO_PKG_VERSION"),
+        build_version.as_deref(),
+        saved_channel,
+    )
 }

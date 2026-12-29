@@ -28,7 +28,13 @@ enum Service {
 }
 
 const SERVICES: [Service; 3] = [Service::Up, Service::Down, Service::Hung];
-const ANSWERS: [Answer; 3] = [Answer::Ok, Answer::Stop, Answer::Closed];
+const ANSWERS: [Answer; 5] = [
+    Answer::Ok,
+    Answer::Stop,
+    Answer::TakeOver,
+    Answer::Cancel,
+    Answer::Closed,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Conn {
@@ -121,7 +127,12 @@ fn slot(id: Id) -> Option<usize> {
 
 fn named(effect: Effect<Id, Note>) -> Id {
     match effect {
-        Effect::Show(k) | Effect::Host(k) | Effect::Done(k, _) | Effect::Stop(k) => k,
+        Effect::Show(k)
+        | Effect::Host(k)
+        | Effect::Done(k, _)
+        | Effect::Stop(k)
+        | Effect::TakeOver(k)
+        | Effect::Cancel(k) => k,
     }
 }
 
@@ -229,15 +240,41 @@ proptest! {
                         prop_assert_eq!(was, world[j].note.map(Notice::Shown), "Stop on a notice that isn't shown");
                         prop_assert_eq!(world[j].conn, Conn::Open, "StopOnlyLive: stopped a session that isn't open");
                     }
+                    Effect::TakeOver(_) => {
+                        // TakeOverOnlyItsOwn, TakeOverOnlyLive.
+                        let own = matches!(event, Event::Answer(note, Answer::TakeOver) if Some(note) == world[j].note);
+                        prop_assert!(own, "TakeOverOnlyItsOwn: session {} taken over on {:?}", id_of(j), event);
+                        prop_assert_eq!(was, world[j].note.map(Notice::Shown), "TakeOver on a notice that isn't shown");
+                        prop_assert_eq!(world[j].conn, Conn::Open, "TakeOverOnlyLive: took over a session that isn't open");
+                    }
+                    Effect::Cancel(_) => {
+                        // CancelOnlyItsOwn, CancelOnlyLive.
+                        let own = matches!(event, Event::Answer(note, Answer::Cancel) if Some(note) == world[j].note);
+                        prop_assert!(own, "CancelOnlyItsOwn: session {} cancelled on {:?}", id_of(j), event);
+                        prop_assert_eq!(was, world[j].note.map(Notice::Shown), "Cancel on a notice that isn't shown");
+                        prop_assert_eq!(world[j].conn, Conn::Open, "CancelOnlyLive: cancelled a session that isn't open");
+                    }
                 }
             }
 
-            // StopTakesEffect: Stop on an open session's notice, shown to the daemon, stops it at once.
+            // StopTakesEffect / TakeOverActionTakesEffect / CancelActionTakesEffect.
             if let Event::Answer(note, Answer::Stop) = event
                 && let Some(j) = (0..SESSIONS).find(|&j| note_of(j) == note)
                 && before.get(id_of(j)) == Some(Notice::Shown(note))
             {
                 prop_assert_eq!(&effects, &vec![Effect::Stop(id_of(j))], "StopTakesEffect");
+            }
+            if let Event::Answer(note, Answer::TakeOver) = event
+                && let Some(j) = (0..SESSIONS).find(|&j| note_of(j) == note)
+                && before.get(id_of(j)) == Some(Notice::Shown(note))
+            {
+                prop_assert_eq!(&effects, &vec![Effect::TakeOver(id_of(j))], "TakeOverActionTakesEffect");
+            }
+            if let Event::Answer(note, Answer::Cancel) = event
+                && let Some(j) = (0..SESSIONS).find(|&j| note_of(j) == note)
+                && before.get(id_of(j)) == Some(Notice::Shown(note))
+            {
+                prop_assert_eq!(&effects, &vec![Effect::Cancel(id_of(j))], "CancelActionTakesEffect");
             }
             // OK and closing stop nothing.
             if let Event::Answer(_, Answer::Ok | Answer::Closed) = event {

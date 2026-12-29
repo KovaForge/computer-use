@@ -10,7 +10,7 @@ use crate::registry::{CallError, Guard, Tool, ToolOutput, ToolSpec};
 pub struct Batch;
 
 /// The tools a step can be.
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 9] = [
     "click",
     "move",
     "type",
@@ -18,6 +18,8 @@ const ACTIONS: [&str; 7] = [
     "scroll",
     "drag",
     "press_control",
+    "wait_for",
+    "focus_window",
 ];
 
 /// The most steps one batch takes.
@@ -46,7 +48,8 @@ impl Tool for Batch {
                                     the tool, and its other members are that tool's own \
                                     arguments, e.g. {\"action\": \"click\", \"x\": 640, \"y\": \
                                     400}, {\"action\": \"type\", \"text\": \"Ada\"}, \
-                                    {\"action\": \"press_control\", \"name\": \"Save\"}.",
+                                    {\"action\": \"press_control\", \"name\": \"Save\"}, \
+                                    {\"action\": \"wait_for\", \"text\": \"Saved\"}.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -62,11 +65,13 @@ impl Tool for Batch {
         ToolSpec::new(
             "batch",
             "Do several actions on your screen in one call, in order: click, move, \
-             type, key, scroll, drag or press_control, each step with its tool's own \
-             arguments. Use it whenever you know the next steps without looking in \
-             between: filling in a form, typing then pressing a key, or going through \
-             a menu. Stops at the first step that fails and says which. Ends with a \
-             screenshot after the last step (`screenshot: false` leaves it out).",
+             type, key, scroll, drag, press_control, wait_for or focus_window, each step \
+             with its tool's own arguments. Use it whenever you know the next steps without \
+             looking in between: filling in a form, typing then pressing a key, \
+             waiting for an async UI update before the next step, switching windows, \
+             or going through a menu. Stops at the first step that fails (or a wait_for \
+             that times out) and says which. Ends with a screenshot after the last step \
+             (`screenshot: false` leaves it out).",
             schema,
         )
     }
@@ -94,8 +99,15 @@ impl Tool for Batch {
             while let Some((idx, step)) = iter.next() {
                 let n = idx + 1;
                 let fast = match iter.peek().map(|(_, next)| next.action) {
-                    Some(next) if matches!(step.action, "drag" | "move") => next != "press_control",
+                    Some(next) if matches!(step.action, "drag" | "move") => {
+                        !matches!(next, "press_control" | "wait_for" | "focus_window")
+                    }
                     Some("key") if step.action == "key" && !may_navigate_key(&step.args) => true,
+                    Some(_)
+                        if step.action == "press_control" && is_fast_press_control(&step.args) =>
+                    {
+                        true
+                    }
                     _ => false,
                 };
                 let output = match if fast {
@@ -108,7 +120,9 @@ impl Tool for Batch {
                 };
                 let text = output.joined_text().replace('\n', " ");
                 lines.push(format!("Step {n} ({}): {text}", step.action));
-                if output.is_error {
+                let failed = output.is_error
+                    || (step.action == "wait_for" && crate::wait_for::timed_out(&text));
+                if failed {
                     let left = total - n;
                     if left > 0 {
                         let (plural, verb) = if left == 1 {
@@ -164,6 +178,14 @@ fn logged_step(step: &Value) -> Value {
         logged.extend(tool.logged(&step.args));
     }
     Value::Object(logged)
+}
+
+/// Whether a `press_control` step is a non-submitting text fill (`text` is a
+/// string and `enter` is not `true`), so an intermediate step in a `batch` can
+/// skip post-step settle and navigation watches.
+fn is_fast_press_control(args: &Map<String, Value>) -> bool {
+    args.get("text").is_some_and(Value::is_string)
+        && args.get("enter").and_then(Value::as_bool) != Some(true)
 }
 
 /// Whether a `key` step may submit a form, switch focus, or trigger navigation
@@ -241,6 +263,23 @@ async fn check(guard: &Guard<'_>, n: usize, step: &Step) -> Result<(), CallError
     {
         return Err(invalid(format!(
             "step {n} (press_control): pass `id` or `name` to pick a control"
+        )));
+    }
+    if step.action == "wait_for" {
+        return crate::wait_for::parse_condition(&step.args)
+            .map(|_| ())
+            .map_err(|e| match e {
+                CallError::InvalidArguments(why) => invalid(format!("step {n} (wait_for): {why}")),
+                other => other,
+            });
+    }
+    if step.action == "focus_window"
+        && step.args.get("id").is_none_or(Value::is_null)
+        && step.args.get("app").is_none_or(Value::is_null)
+        && step.args.get("title").is_none_or(Value::is_null)
+    {
+        return Err(invalid(format!(
+            "step {n} (focus_window): pass `id`, `app`, or `title` to pick a window"
         )));
     }
     match tool.call(&Nothing, step.args.clone()).await {

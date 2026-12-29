@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use domain::limits::is_browser;
 use ports::{
-    Action, Button, Control, ControlTarget, InputGate, Point, PressedControl, ScreenError,
+    Action, Button, Control, ControlTarget, InputGate, Point, PressedControl, ReadTextQuery,
+    ScreenError, apply_read_text_query,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -37,8 +38,9 @@ const MAX_CDP_SCAN_NODES: usize = 5000;
 const MAX_ATSPI_NODES: usize = 1500;
 const MAX_DEPTH: usize = 32;
 const MAX_VALUE_CHARS: usize = 160;
-const MAX_READ_BYTES: usize = 16 * 1024;
-const MAX_CDP_BOUNDS: usize = 80;
+const MAX_COLLECT_BYTES: usize = 256 * 1024;
+const MAX_CDP_BOUNDS: usize = MAX_NODES;
+const CDP_BOUNDS_CONCURRENCY: usize = 16;
 
 // AT-SPI2 state bits & role codes (atspi-constants.h).
 const STATE_ACTIVE: u32 = 1;
@@ -119,6 +121,19 @@ struct CachedControl {
     control: Control,
     enabled: bool,
     backend: ControlBackend,
+}
+
+struct PressOptions {
+    text: Option<String>,
+    enter: bool,
+    fast: bool,
+}
+
+struct AtSpiTarget {
+    bus: String,
+    path: OwnedObjectPath,
+    has_action: bool,
+    has_editable: bool,
 }
 
 #[derive(Clone)]
@@ -264,6 +279,7 @@ impl ScreenChild {
         &self,
         find: Option<String>,
         role: Option<String>,
+        limit: usize,
     ) -> Result<Option<Vec<Control>>, ScreenError> {
         let Some((front_pid, tab_session, devtools, mut entries)) = self.scan_controls().await?
         else {
@@ -289,27 +305,36 @@ impl ScreenChild {
             .map(|(idx, _)| idx)
             .collect();
 
-        // Populate CDP screen coordinates AFTER filtering so we don't waste up
-        // to 80 CDP round trips on discarded nodes and filtered matches past #80
-        // always get live `@x,y` bounds.
+        // Populate CDP screen coordinates AFTER filtering so we don't waste
+        // CDP round trips on discarded nodes or controls past `limit`, while
+        // resolving all displayed matches concurrently up to MAX_CDP_BOUNDS.
         if let Some(devtools) = &devtools {
-            for &idx in matched_indices.iter().take(MAX_CDP_BOUNDS) {
-                if let Some(entry) = entries.get_mut(idx)
-                    && let ControlBackend::Cdp {
-                        session,
-                        backend_node_id,
-                        viewport,
-                        in_child_frame,
-                    } = &entry.backend
-                {
-                    entry.control.center = cdp_node_center(
-                        devtools,
-                        session,
-                        *backend_node_id,
-                        *viewport,
-                        *in_child_frame,
-                    )
-                    .await;
+            let bounds_limit = limit.min(MAX_CDP_BOUNDS);
+            let targets: Vec<CdpBoundTarget> = matched_indices
+                .iter()
+                .take(bounds_limit)
+                .filter_map(|&idx| {
+                    let entry = entries.get(idx)?;
+                    match &entry.backend {
+                        ControlBackend::Cdp {
+                            session,
+                            backend_node_id,
+                            viewport,
+                            in_child_frame,
+                        } => Some(CdpBoundTarget {
+                            idx,
+                            session: session.clone(),
+                            backend_node_id: *backend_node_id,
+                            viewport: *viewport,
+                            in_child_frame: *in_child_frame,
+                        }),
+                        ControlBackend::AtSpi { .. } => None,
+                    }
+                })
+                .collect();
+            for (idx, center) in resolve_cdp_centers(devtools, targets).await {
+                if let Some(entry) = entries.get_mut(idx) {
+                    entry.control.center = center;
                 }
             }
         }
@@ -326,12 +351,22 @@ impl ScreenChild {
         Ok(Some(filtered))
     }
 
-    pub(crate) async fn read_screen_text(&self) -> Result<Option<String>, ScreenError> {
+    /// Lists interactive accessibility controls of the front window without
+    /// resolving per-control CDP screen bounds (fast path for `wait_for`).
+    pub(crate) async fn controls_snapshot(&self) -> Result<Option<Vec<Control>>, ScreenError> {
+        let Some((_, _, _, entries)) = self.scan_controls().await? else {
+            return Ok(None);
+        };
+        Ok(Some(entries.into_iter().map(|e| e.control).collect()))
+    }
+
+    /// Reads the full, unclipped visible accessibility text of the front window.
+    pub(crate) async fn read_screen_full_text(&self) -> Result<Option<String>, ScreenError> {
         if let Some((devtools, tab)) = self.front_browser_tab().await?
             && let Some(snap) = self.cdp_ax_snapshot(&devtools, &tab).await
         {
             let lines = cdp_read_text_from_snapshot(&snap);
-            return Ok(format_lines(lines));
+            return Ok(collect_full_text(lines));
         }
         let Some((conn, app_bus, app_path)) = self.front_accessible().await? else {
             return Ok(None);
@@ -339,17 +374,25 @@ impl ScreenChild {
         let lines = timeout(WALK_TIMEOUT, collect_text(&conn, app_bus, app_path))
             .await
             .unwrap_or_default();
-        Ok(format_lines(lines))
+        Ok(collect_full_text(lines))
     }
 
-    pub(crate) async fn press_a11y_control(
+    pub(crate) async fn read_screen_text(
+        &self,
+        query: &ReadTextQuery,
+    ) -> Result<Option<String>, ScreenError> {
+        Ok(self
+            .read_screen_full_text()
+            .await?
+            .map(|text| apply_read_text_query(&text, query)))
+    }
+
+    async fn resolve_a11y_target(
         &self,
         target: ControlTarget,
-        text: Option<String>,
-        enter: bool,
         gate: &dyn InputGate,
-    ) -> Result<PressedControl, ScreenError> {
-        let chosen = match target {
+    ) -> Result<(CachedControl, Option<String>), ScreenError> {
+        match target {
             ControlTarget::Id(id) => {
                 // Sync active browser tab and fail fast if a JS dialog is open
                 // or renderer crashed (also clears stale cached IDs on tab change).
@@ -360,14 +403,19 @@ impl ScreenChild {
                     .ok()
                     .and_then(|c| {
                         (c.front_pid == current_front)
-                            .then(|| c.entries.iter().find(|e| e.control.id == id).cloned())
+                            .then(|| {
+                                let chosen =
+                                    c.entries.iter().find(|e| e.control.id == id).cloned()?;
+                                let canonical = canonical_control_name(&c.entries, &chosen);
+                                Some((chosen, canonical))
+                            })
                             .flatten()
                     })
                     .ok_or_else(|| {
                         ScreenError(format!(
                             "no control #{id} for the current front window; call `controls` first"
                         ))
-                    })?
+                    })
             }
             ControlTarget::Name(query) => {
                 let Some((front_pid, tab_session, _, entries)) = self.scan_controls().await? else {
@@ -380,14 +428,26 @@ impl ScreenChild {
                     return Err(ScreenError("the input was stopped".to_owned()));
                 }
                 let matched = match_by_name(&entries, &query)?;
+                let canonical = canonical_control_name(&entries, &matched);
                 if let Ok(mut cache) = self.a11y.lock() {
                     cache.front_pid = front_pid;
                     cache.tab_session = tab_session;
                     cache.entries = entries;
                 }
-                matched
+                Ok((matched, canonical))
             }
-        };
+        }
+    }
+
+    pub(crate) async fn press_a11y_control(
+        &self,
+        target: ControlTarget,
+        text: Option<String>,
+        enter: bool,
+        settle: bool,
+        gate: &dyn InputGate,
+    ) -> Result<PressedControl, ScreenError> {
+        let (chosen, canonical_name) = self.resolve_a11y_target(target, gate).await?;
 
         if !chosen.enabled {
             return Err(ScreenError(format!(
@@ -416,6 +476,14 @@ impl ScreenChild {
             return Err(secret_err(&chosen.control));
         }
 
+        // Only intermediate non-submitting text fills may skip post-step settle
+        // and navigation watches; clicks and Enter submissions always settle.
+        let options = PressOptions {
+            fast: !settle && text.is_some() && !enter,
+            text,
+            enter,
+        };
+
         let res = match chosen.backend {
             ControlBackend::Cdp {
                 session,
@@ -428,8 +496,7 @@ impl ScreenChild {
                     &session,
                     backend_node_id,
                     viewport,
-                    text,
-                    enter,
+                    options,
                     gate,
                 )
                 .await
@@ -442,12 +509,13 @@ impl ScreenChild {
             } => {
                 self.press_atspi_control(
                     &chosen.control,
-                    &bus,
-                    &path,
-                    has_action,
-                    has_editable,
-                    text,
-                    enter,
+                    &AtSpiTarget {
+                        bus,
+                        path,
+                        has_action,
+                        has_editable,
+                    },
+                    options,
                     gate,
                 )
                 .await
@@ -455,20 +523,58 @@ impl ScreenChild {
         };
         // Pressing/filling may mutate the DOM even without a full navigation.
         self.clear_ax_snapshot();
-        res
+        res.map(|summary| PressedControl {
+            summary,
+            canonical_name,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn press_cdp_control(
+    pub(crate) async fn upload_a11y_files(
+        &self,
+        target: ControlTarget,
+        files: Vec<String>,
+        gate: &dyn InputGate,
+    ) -> Result<PressedControl, ScreenError> {
+        let (chosen, canonical_name) = self.resolve_a11y_target(target, gate).await?;
+        if !chosen.enabled {
+            return Err(ScreenError(format!(
+                "control #{} ({} {:?}) is disabled",
+                chosen.control.id, chosen.control.role, chosen.control.name
+            )));
+        }
+        if chosen.control.secret {
+            return Err(secret_err(&chosen.control));
+        }
+        let res = match chosen.backend {
+            ControlBackend::Cdp {
+                session,
+                backend_node_id,
+                ..
+            } => {
+                self.upload_cdp_files(&chosen.control, &session, backend_node_id, files, gate)
+                    .await
+            }
+            ControlBackend::AtSpi { .. } => Err(ScreenError(
+                "`files` upload is only supported on browser `<input type=\"file\">` controls; \
+                 for native apps, click the button to open the file chooser"
+                    .to_owned(),
+            )),
+        };
+        self.clear_ax_snapshot();
+        res.map(|summary| PressedControl {
+            summary,
+            canonical_name,
+        })
+    }
+
+    async fn upload_cdp_files(
         &self,
         control: &Control,
         session: &str,
         backend_node_id: i64,
-        viewport: PageViewport,
-        text: Option<String>,
-        enter: bool,
+        files: Vec<String>,
         gate: &dyn InputGate,
-    ) -> Result<PressedControl, ScreenError> {
+    ) -> Result<String, ScreenError> {
         let Some((devtools, tab)) = self.front_browser_tab().await? else {
             return Err(ScreenError(
                 "the browser is no longer the front window; call `controls` again".to_owned(),
@@ -479,7 +585,89 @@ impl ScreenChild {
                 "the active browser tab changed; call `controls` again".to_owned(),
             ));
         }
-        if text.is_some() {
+        match cdp_check_password_node(&devtools, session, backend_node_id).await? {
+            PasswordCheck::Gone => return Err(stale_control_err(control.id)),
+            PasswordCheck::Password => return Err(secret_err(control)),
+            PasswordCheck::Regular => {}
+        }
+        let (target_bid, multiple) =
+            match cdp_check_file_input(&devtools, session, backend_node_id).await {
+                FileInputCheck::Gone => return Err(stale_control_err(control.id)),
+                FileInputCheck::NotFileInput => {
+                    return Err(ScreenError(format!(
+                        "control #{} ({} {:?}) is not a file input (<input type=\"file\">)",
+                        control.id, control.role, control.name
+                    )));
+                }
+                FileInputCheck::Ready {
+                    backend_node_id,
+                    multiple,
+                } => (backend_node_id, multiple),
+            };
+        if files.len() > 1 && !multiple {
+            return Err(ScreenError(format!(
+                "control #{} ({:?}) only accepts a single file (no `multiple` attribute), \
+                 but {} files were given",
+                control.id,
+                control.name,
+                files.len()
+            )));
+        }
+
+        require_gate(gate).await?;
+        let watch = self.watch_navigation().await;
+        let before = self.status().await?.commits;
+        devtools
+            .call(
+                "DOM.setFileInputFiles",
+                json!({"backendNodeId": target_bid, "files": files}),
+                Some(session),
+            )
+            .await?;
+        let _ = self.settled_since(before, gate).await;
+        if let Some(watch) = watch {
+            let _ = self.follow_navigation(watch, gate).await;
+        }
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p)
+                    .to_owned()
+            })
+            .collect();
+        let noun = if names.len() == 1 { "file" } else { "files" };
+        Ok(format!(
+            "Uploaded {} {noun} ({:?}) to {} {:?} (#{}).",
+            names.len(),
+            names.join(", "),
+            control.role,
+            control.name,
+            control.id
+        ))
+    }
+    async fn press_cdp_control(
+        &self,
+        control: &Control,
+        session: &str,
+        backend_node_id: i64,
+        viewport: PageViewport,
+        options: PressOptions,
+        gate: &dyn InputGate,
+    ) -> Result<String, ScreenError> {
+        let Some((devtools, tab)) = self.front_browser_tab().await? else {
+            return Err(ScreenError(
+                "the browser is no longer the front window; call `controls` again".to_owned(),
+            ));
+        };
+        if tab.session != session {
+            return Err(ScreenError(
+                "the active browser tab changed; call `controls` again".to_owned(),
+            ));
+        }
+        if options.text.is_some() {
             match cdp_check_password_node(&devtools, session, backend_node_id).await? {
                 PasswordCheck::Gone => return Err(stale_control_err(control.id)),
                 PasswordCheck::Password => return Err(secret_err(control)),
@@ -490,44 +678,69 @@ impl ScreenChild {
         require_gate(gate).await?;
 
         if control.role == "slider"
-            && let Some(new_text) = text.as_deref()
+            && let Some(new_text) = options.text.as_deref()
         {
-            let watch = self.watch_navigation().await;
-            let before = self.status().await?.commits;
+            let watch = if options.fast {
+                None
+            } else {
+                self.watch_navigation().await
+            };
+            let before = if options.fast {
+                None
+            } else {
+                Some(self.status().await?.commits)
+            };
             let summary =
                 cdp_set_slider_value(&devtools, session, backend_node_id, control, new_text)
                     .await?;
-            let _ = self.settled_since(before, gate).await;
+            if let Some(before) = before {
+                let _ = self.settled_since(before, gate).await;
+            }
             if let Some(watch) = watch {
                 let _ = self.follow_navigation(watch, gate).await;
             }
-            return Ok(PressedControl { summary });
+            return Ok(summary);
         }
 
         // Handle `<option>` selection or filling a `<select>` without leaving a
         // dangling native dropdown popup open.
         if matches!(control.role.as_str(), "combo box" | "list item") {
-            match cdp_inspect_select_or_option(&devtools, session, backend_node_id, text.as_deref())
-                .await
+            match cdp_inspect_select_or_option(
+                &devtools,
+                session,
+                backend_node_id,
+                options.text.as_deref(),
+            )
+            .await
             {
                 SelectAction::Gone => return Err(stale_control_err(control.id)),
                 SelectAction::Error(msg) => return Err(ScreenError(msg)),
                 SelectAction::ReadyToApply => {
-                    let watch = self.watch_navigation().await;
-                    let before = self.status().await?.commits;
+                    let watch = if options.fast {
+                        None
+                    } else {
+                        self.watch_navigation().await
+                    };
+                    let before = if options.fast {
+                        None
+                    } else {
+                        Some(self.status().await?.commits)
+                    };
                     let summary = cdp_apply_select_or_option(
                         &devtools,
                         session,
                         backend_node_id,
                         control,
-                        text.as_deref(),
+                        options.text.as_deref(),
                     )
                     .await?;
-                    let _ = self.settled_since(before, gate).await;
+                    if let Some(before) = before {
+                        let _ = self.settled_since(before, gate).await;
+                    }
                     if let Some(watch) = watch {
                         let _ = self.follow_navigation(watch, gate).await;
                     }
-                    return Ok(PressedControl { summary });
+                    return Ok(summary);
                 }
                 SelectAction::NotSelect => {}
             }
@@ -538,13 +751,10 @@ impl ScreenChild {
         // across same-origin iframes). Never fall back to stale cached coordinates.
         let target = cdp_prepare_target(&devtools, session, backend_node_id, viewport).await;
 
-        if let Some(new_text) = text {
-            match target {
+        if let Some(new_text) = options.text {
+            let actions = match target {
                 TargetStatus::Gone => return Err(stale_control_err(control.id)),
-                TargetStatus::Ready(at) => {
-                    self.act_batch_and_settle(fill_actions(Some(at), &new_text, enter), gate)
-                        .await?;
-                }
+                TargetStatus::Ready(at) => fill_actions(Some(at), &new_text, options.enter),
                 TargetStatus::Occluded | TargetStatus::NoBounds => {
                     require_gate(gate).await?;
                     devtools
@@ -560,20 +770,26 @@ impl ScreenChild {
                                 control.id, control.name
                             ))
                         })?;
-                    self.act_batch_and_settle(fill_actions(None, &new_text, enter), gate)
-                        .await?;
+                    fill_actions(None, &new_text, options.enter)
                 }
+            };
+            if options.fast {
+                self.act_batch_fast(actions, gate).await?;
+            } else {
+                self.act_batch_and_settle(actions, gate).await?;
             }
-            let suffix = if enter { " and pressed Return" } else { "" };
-            return Ok(PressedControl {
-                summary: format!(
-                    "Filled {} {:?} (#{}, {} chars){suffix}.",
-                    control.role,
-                    control.name,
-                    control.id,
-                    new_text.chars().count()
-                ),
-            });
+            let suffix = if options.enter {
+                " and pressed Return"
+            } else {
+                ""
+            };
+            return Ok(format!(
+                "Filled {} {:?} (#{}, {} chars){suffix}.",
+                control.role,
+                control.name,
+                control.id,
+                new_text.chars().count()
+            ));
         }
 
         match target {
@@ -588,12 +804,10 @@ impl ScreenChild {
                     gate,
                 )
                 .await?;
-                Ok(PressedControl {
-                    summary: format!(
-                        "Clicked {} {:?} (#{}) at ({}, {}).",
-                        control.role, control.name, control.id, at.x, at.y
-                    ),
-                })
+                Ok(format!(
+                    "Clicked {} {:?} (#{}) at ({}, {}).",
+                    control.role, control.name, control.id, at.x, at.y
+                ))
             }
             TargetStatus::Occluded | TargetStatus::NoBounds => {
                 require_gate(gate).await?;
@@ -614,31 +828,26 @@ impl ScreenChild {
                 if let Some(watch) = watch {
                     let _ = self.follow_navigation(watch, gate).await;
                 }
-                Ok(PressedControl {
-                    summary: format!(
-                        "Pressed {} {:?} (#{}) via browser.",
-                        control.role, control.name, control.id
-                    ),
-                })
+                Ok(format!(
+                    "Pressed {} {:?} (#{}) via browser.",
+                    control.role, control.name, control.id
+                ))
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn press_atspi_control(
         &self,
         control: &Control,
-        bus: &str,
-        path: &OwnedObjectPath,
-        has_action: bool,
-        has_editable: bool,
-        text: Option<String>,
-        enter: bool,
+        target: &AtSpiTarget,
+        options: PressOptions,
         gate: &dyn InputGate,
-    ) -> Result<PressedControl, ScreenError> {
+    ) -> Result<String, ScreenError> {
         let conn = self.connect_a11y().await?;
+        let bus = target.bus.as_str();
+        let path = &target.path;
 
-        if let Some(new_text) = text {
+        if let Some(new_text) = options.text {
             if let Some(conn) = &conn
                 && dbus_call(conn, bus, path.as_str(), ACCESSIBLE_IFACE, "GetRole")
                     .await
@@ -648,17 +857,23 @@ impl ScreenChild {
             {
                 return Err(secret_err(control));
             }
-            let before = self.status().await?.commits;
+            let before = if options.fast {
+                None
+            } else {
+                Some(self.status().await?.commits)
+            };
             let mut via_a11y = false;
-            if has_editable && let Some(conn) = &conn {
+            if target.has_editable
+                && let Some(conn) = &conn
+            {
                 require_gate(gate).await?;
                 via_a11y = set_editable_text(conn, bus, path, &new_text).await;
             }
             if via_a11y {
-                if enter {
+                if options.enter {
                     self.act_and_settle(Action::Key("Return".to_owned()), gate)
                         .await?;
-                } else {
+                } else if let Some(before) = before {
                     let _ = self.settled_since(before, gate).await;
                 }
             } else {
@@ -668,37 +883,43 @@ impl ScreenChild {
                         control.id, control.name
                     )));
                 };
-                self.act_batch_and_settle(fill_actions(Some(at), &new_text, enter), gate)
-                    .await?;
+                let actions = fill_actions(Some(at), &new_text, options.enter);
+                if options.fast {
+                    self.act_batch_fast(actions, gate).await?;
+                } else {
+                    self.act_batch_and_settle(actions, gate).await?;
+                }
             }
             let via = if via_a11y {
                 "via AT-SPI"
             } else {
                 "via click and typing"
             };
-            let suffix = if enter { " and pressed Return" } else { "" };
-            return Ok(PressedControl {
-                summary: format!(
-                    "Filled {} {:?} (#{}, {} chars) {via}{suffix}.",
-                    control.role,
-                    control.name,
-                    control.id,
-                    new_text.chars().count()
-                ),
-            });
+            let suffix = if options.enter {
+                " and pressed Return"
+            } else {
+                ""
+            };
+            return Ok(format!(
+                "Filled {} {:?} (#{}, {} chars) {via}{suffix}.",
+                control.role,
+                control.name,
+                control.id,
+                new_text.chars().count()
+            ));
         }
 
         let before = self.status().await?.commits;
-        if has_action && let Some(conn) = &conn {
+        if target.has_action
+            && let Some(conn) = &conn
+        {
             require_gate(gate).await?;
             if do_action_zero(conn, bus, path).await {
                 let _ = self.settled_since(before, gate).await;
-                return Ok(PressedControl {
-                    summary: format!(
-                        "Pressed {} {:?} (#{}) via AT-SPI.",
-                        control.role, control.name, control.id
-                    ),
-                });
+                return Ok(format!(
+                    "Pressed {} {:?} (#{}) via AT-SPI.",
+                    control.role, control.name, control.id
+                ));
             }
         }
         let Some(at) = control.center else {
@@ -716,12 +937,10 @@ impl ScreenChild {
             gate,
         )
         .await?;
-        Ok(PressedControl {
-            summary: format!(
-                "Clicked {} {:?} (#{}) at ({}, {}).",
-                control.role, control.name, control.id, at.x, at.y
-            ),
-        })
+        Ok(format!(
+            "Clicked {} {:?} (#{}) at ({}, {}).",
+            control.role, control.name, control.id, at.x, at.y
+        ))
     }
 
     async fn front_browser_tab(&self) -> Result<Option<(Arc<DevTools>, Tab)>, ScreenError> {
@@ -1138,6 +1357,150 @@ return 'regular';
     }
 }
 
+enum FileInputCheck {
+    Gone,
+    NotFileInput,
+    Ready {
+        backend_node_id: i64,
+        multiple: bool,
+    },
+}
+
+fn describe_node_file_input(node: &Value) -> Option<(i64, bool)> {
+    let tag = node["nodeName"].as_str()?;
+    if !tag.eq_ignore_ascii_case("INPUT") {
+        return None;
+    }
+    let attrs = node["attributes"].as_array()?;
+    let mut is_file = false;
+    let mut multiple = false;
+    for [k, v] in attrs.as_chunks::<2>().0 {
+        let key = k.as_str().unwrap_or_default();
+        let val = v.as_str().unwrap_or_default();
+        if key.eq_ignore_ascii_case("type") && val.eq_ignore_ascii_case("file") {
+            is_file = true;
+        }
+        if key.eq_ignore_ascii_case("multiple") {
+            multiple = true;
+        }
+    }
+    if !is_file {
+        return None;
+    }
+    let bid = node["backendNodeId"].as_i64()?;
+    Some((bid, multiple))
+}
+
+async fn cdp_check_file_input(
+    devtools: &DevTools,
+    session: &str,
+    backend_node_id: i64,
+) -> FileInputCheck {
+    let described = match timeout(
+        Duration::from_secs(1),
+        devtools.call(
+            "DOM.describeNode",
+            json!({"backendNodeId": backend_node_id}),
+            Some(session),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            let msg = e.0.to_lowercase();
+            if msg.contains("no node with given id") || msg.contains("could not find node") {
+                return FileInputCheck::Gone;
+            }
+            return FileInputCheck::NotFileInput;
+        }
+        Err(_) => return FileInputCheck::NotFileInput,
+    };
+    if let Some((bid, multiple)) = describe_node_file_input(&described["node"]) {
+        return FileInputCheck::Ready {
+            backend_node_id: bid,
+            multiple,
+        };
+    }
+
+    // Some Chromium builds expose the inner UA shadow button of `<input type="file">`:
+    // inspect the shadow root host and accept it if it is `<input type="file">`.
+    let Ok(Ok(resolved)) = timeout(
+        Duration::from_secs(1),
+        devtools.call(
+            "DOM.resolveNode",
+            json!({"backendNodeId": backend_node_id}),
+            Some(session),
+        ),
+    )
+    .await
+    else {
+        return FileInputCheck::NotFileInput;
+    };
+    let Some(object_id) = resolved["object"]["objectId"].as_str() else {
+        return FileInputCheck::Gone;
+    };
+    const HOST_JS: &str = r#"function(){
+if(!this||this.isConnected===false)return null;
+const r=this.getRootNode&&this.getRootNode();
+const h=r&&r.host;
+if(h&&String(h.tagName||'').toUpperCase()==='INPUT'&&String(h.type||'').toLowerCase()==='file')return h;
+return null;
+}"#;
+    let host_res = timeout(
+        Duration::from_secs(1),
+        devtools.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": HOST_JS,
+                "returnByValue": false
+            }),
+            Some(session),
+        ),
+    )
+    .await;
+    let _ = devtools
+        .call(
+            "Runtime.releaseObject",
+            json!({"objectId": object_id}),
+            Some(session),
+        )
+        .await;
+    let Ok(Ok(host_val)) = host_res else {
+        return FileInputCheck::NotFileInput;
+    };
+    let Some(host_oid) = host_val["result"]["objectId"].as_str() else {
+        return FileInputCheck::NotFileInput;
+    };
+    let host_desc = timeout(
+        Duration::from_secs(1),
+        devtools.call(
+            "DOM.describeNode",
+            json!({"objectId": host_oid}),
+            Some(session),
+        ),
+    )
+    .await;
+    let _ = devtools
+        .call(
+            "Runtime.releaseObject",
+            json!({"objectId": host_oid}),
+            Some(session),
+        )
+        .await;
+    match host_desc {
+        Ok(Ok(v)) => match describe_node_file_input(&v["node"]) {
+            Some((bid, multiple)) => FileInputCheck::Ready {
+                backend_node_id: bid,
+                multiple,
+            },
+            None => FileInputCheck::NotFileInput,
+        },
+        _ => FileInputCheck::NotFileInput,
+    }
+}
+
 enum SelectAction {
     Gone,
     NotSelect,
@@ -1456,6 +1819,82 @@ async fn cdp_dom_click(devtools: &DevTools, session: &str, backend_node_id: i64)
     .await
     .and_then(|v| v.as_bool())
     .unwrap_or(false)
+}
+
+struct CdpBoundTarget {
+    idx: usize,
+    session: String,
+    backend_node_id: i64,
+    viewport: PageViewport,
+    in_child_frame: bool,
+}
+
+async fn resolve_cdp_centers(
+    devtools: &Arc<DevTools>,
+    targets: Vec<CdpBoundTarget>,
+) -> Vec<(usize, Option<Point>)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(targets.len());
+    let mut pending = targets.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+    let deadline = tokio::time::Instant::now() + WALK_TIMEOUT;
+
+    let spawn_one = |set: &mut tokio::task::JoinSet<(usize, Option<Point>)>,
+                     devtools: &Arc<DevTools>,
+                     target: CdpBoundTarget| {
+        let devtools = Arc::clone(devtools);
+        set.spawn(async move {
+            let center = cdp_node_center(
+                &devtools,
+                &target.session,
+                target.backend_node_id,
+                target.viewport,
+                target.in_child_frame,
+            )
+            .await;
+            (target.idx, center)
+        });
+    };
+
+    for target in pending.by_ref().take(CDP_BOUNDS_CONCURRENCY) {
+        if devtools.closed() {
+            break;
+        }
+        spawn_one(&mut set, devtools, target);
+    }
+
+    while !set.is_empty() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            set.abort_all();
+            break;
+        }
+        match timeout(remaining, set.join_next()).await {
+            Ok(Some(Ok((idx, center)))) => {
+                out.push((idx, center));
+                if !devtools.closed()
+                    && let Some(next) = pending.next()
+                {
+                    spawn_one(&mut set, devtools, next);
+                }
+            }
+            Ok(Some(Err(_))) => {
+                if !devtools.closed()
+                    && let Some(next) = pending.next()
+                {
+                    spawn_one(&mut set, devtools, next);
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    out
 }
 
 async fn cdp_node_center(
@@ -1918,6 +2357,7 @@ fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
     let pw_labels = &snap.pw_labels;
     let mut lines: Vec<String> = Vec::new();
     let mut seen_backend_ids = HashSet::new();
+    let mut total_bytes = 0usize;
     for frame in snap.trees.iter() {
         let Some(root) = frame.nodes.first() else {
             continue;
@@ -1927,9 +2367,14 @@ fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
             .iter()
             .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
             .collect();
-        let mut stack = vec![root];
+        let active_modal = cdp_topmost_active_modal(root, &by_id);
+        let scan_root = active_modal.unwrap_or(root);
+        let mut stack = vec![scan_root];
         let mut seen_nodes = HashSet::new();
         while let Some(node) = stack.pop() {
+            if total_bytes >= MAX_COLLECT_BYTES {
+                break;
+            }
             let Some(nid) = node["nodeId"].as_str().filter(|id| seen_nodes.insert(*id)) else {
                 continue;
             };
@@ -1960,6 +2405,7 @@ fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
                         .is_none_or(|bid| seen_backend_ids.insert(bid));
                     if !name.is_empty() && !name.chars().all(|c| c == '•') {
                         if unique && lines.last().map(String::as_str) != Some(name.as_str()) {
+                            total_bytes = total_bytes.saturating_add(name.len() + 1);
                             lines.push(name);
                         }
                         if is_self_labeled {
@@ -1975,6 +2421,13 @@ fn cdp_read_text_from_snapshot(snap: &CachedAxSnapshot) -> Vec<String> {
                     }
                 }
             }
+        }
+        if total_bytes >= MAX_COLLECT_BYTES {
+            break;
+        }
+        if !frame.is_child && active_modal.is_some() {
+            // An active modal dialog in the main document occludes background child frames.
+            break;
         }
     }
     lines
@@ -2376,7 +2829,7 @@ async fn collect_text(
 // Shared Matching, Formatting & D-Bus Helpers
 // ---------------------------------------------------------------------------
 
-fn normalize_ws(s: &str) -> String {
+pub(crate) fn normalize_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut pending_space = false;
     for ch in s.chars() {
@@ -2423,22 +2876,51 @@ fn role_matches(control_role: &str, filter: &str) -> bool {
     )
 }
 
-fn format_lines(lines: Vec<String>) -> Option<String> {
+fn collect_full_text(lines: Vec<String>) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
     let mut out = String::new();
     for line in lines {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        if out.len() + line.len() > MAX_READ_BYTES {
-            out.push_str("… (truncated)");
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + line.len() > MAX_COLLECT_BYTES {
+            let budget = MAX_COLLECT_BYTES.saturating_sub(out.len() + sep);
+            if budget > 0 {
+                if sep == 1 {
+                    out.push('\n');
+                }
+                let mut end = 0;
+                for (idx, ch) in line.char_indices() {
+                    if idx + ch.len_utf8() > budget {
+                        break;
+                    }
+                    end = idx + ch.len_utf8();
+                }
+                if let Some(prefix) = line.get(..end) {
+                    out.push_str(prefix);
+                }
+            }
             break;
+        }
+        if sep == 1 {
+            out.push('\n');
         }
         out.push_str(&line);
     }
     Some(out)
+}
+
+/// Returns `chosen`'s trimmed accessible name iff `press_control(name=...)`
+/// would uniquely resolve back to `chosen` in `entries`.
+fn canonical_control_name(entries: &[CachedControl], chosen: &CachedControl) -> Option<String> {
+    let name = chosen.control.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    match match_by_name(entries, name) {
+        Ok(matched) if matched.control.id == chosen.control.id => Some(name.to_owned()),
+        _ => None,
+    }
 }
 
 fn match_by_name(entries: &[CachedControl], query: &str) -> Result<CachedControl, ScreenError> {

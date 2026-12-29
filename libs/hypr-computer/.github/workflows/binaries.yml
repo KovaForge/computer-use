@@ -61,3 +61,51 @@ jobs:
         with:
           path: artifacts
       - run: bash tests/release/check_artifacts.sh --dir artifacts
+
+  publish-edge:
+    needs: [build, check]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Pack edge tarballs and publish immutable pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BINARIES=(hypr-computer hypr-computer-daemon hypr-computer-shim hypr-computer-screen)
+          pkg_ver=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' rust/Cargo.toml | head -1)
+          base_ver="${pkg_ver%%-*}"
+          [ -n "$base_ver" ] || { echo "could not parse workspace version from rust/Cargo.toml" >&2; exit 1; }
+          short_sha="${GITHUB_SHA:0:7}"
+          build_version="${base_ver}-edge.${short_sha}"
+          tag="edge-${GITHUB_RUN_NUMBER}-${short_sha}"
+
+          out="$RUNNER_TEMP/edge-assets"
+          mkdir -p "$out"
+          for arch in x86_64 aarch64; do
+            stage="$out/stage-$arch"
+            mkdir -p "$stage"
+            for b in "${BINARIES[@]}"; do
+              cp "artifacts/hypr-computer-linux-$arch/$b" "$stage/$b"
+              chmod 0755 "$stage/$b"
+            done
+            cp install.sh "$stage/install.sh"
+            chmod 0644 "$stage/install.sh"
+            printf '%s\n' "$build_version" >"$stage/build-version"
+            chmod 0644 "$stage/build-version"
+            tar -C "$stage" -czf "$out/hypr-computer-linux-$arch.tar.gz" \
+              "${BINARIES[@]}" install.sh build-version
+          done
+
+          notes=$(printf 'Immutable edge build from `main` commit %s (`%s`).\n\nInstall or switch with:\n```bash\nhypr-computer update --channel=edge\n```\n' "$GITHUB_SHA" "$build_version")
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "edge ($build_version)" \
+            --notes "$notes" \
+            "$out/hypr-computer-linux-x86_64.tar.gz" \
+            "$out/hypr-computer-linux-aarch64.tar.gz"

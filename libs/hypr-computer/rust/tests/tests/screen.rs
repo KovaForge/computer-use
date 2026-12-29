@@ -176,7 +176,7 @@ fn a_screen_that_answers_but_fails_its_readiness_check_never_serves_a_call() {
     let mut shim = Shim::start(&env);
     shim.initialize();
 
-    // FORK PATCH: #1: the session starts with the first call, which waits a
+    // The session starts with the first call, which waits a
     // few seconds for its screen and is then refused as the later ones are.
     for _ in 0..5 {
         let refused = shim.call("screenshot", json!({}));
@@ -244,7 +244,7 @@ fn a_screen_that_stops_making_sense_ends_its_session_instead_of_failing_every_ca
     let mut shim = Shim::start(&env);
     shim.initialize();
 
-    // FORK PATCH: #1: the first call starts the session, and waits for its screen.
+    // The first call starts the session and waits for its screen.
     let failed = shim.call("screenshot", json!({}));
     assert_eq!(failed["isError"], true, "{failed}");
     daemon.wait_for_log("session 1 ended");

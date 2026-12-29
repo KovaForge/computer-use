@@ -1050,6 +1050,7 @@ pub fn arguments(env: &Env, tool: &str, schema: &Value) -> Value {
             "args": ["--log", env.path("launched-anyway.log").display().to_string()],
         }),
         "open_url" => json!({"url": "http://127.0.0.1:9/"}),
+        "wait_for" => json!({"text_gone": "__nonexistent__", "timeout_ms": 500}),
         _ => {
             let mut args = Map::new();
             let required = schema["required"].as_array().cloned().unwrap_or_default();

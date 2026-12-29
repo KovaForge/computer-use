@@ -25,7 +25,7 @@ hypr-computer is a local [MCP](https://modelcontextprotocol.io) server. It lets 
 curl -fsSL malik-na.github.io/hypr-computer | bash
 ```
 
-The installer shows its plan and asks before it changes anything. It never uses `sudo`. It downloads prebuilt binaries, sets up a background service, runs a self-check, connects the agents it finds, and installs the built-in `hypr-computer` agent skill (`SKILL.md`).
+The installer shows its plan and asks before it changes anything. It never uses `sudo`. It downloads prebuilt binaries, sets up a background service, runs a self-check, connects the agents it finds, and installs the built-in `hypr-computer` agent skill (`SKILL.md`). To try release candidates or rolling `main` builds, see [Release channels](docs/reference.md#release-channels).
 
 You need:
 
@@ -55,7 +55,7 @@ The agent works on [a screen of its own](docs/reference.md#the-agents-screen), s
 | `hypr-computer log <agent>` | See what an agent did |
 | `hypr-computer check` | Check that everything works |
 | `hypr-computer skill install` | Install or refresh the built-in agent skill (`SKILL.md`) |
-| `hypr-computer update` | Install the latest release |
+| `hypr-computer update` | Install the latest release on your channel (`--channel=stable\|rc\|edge`, `--pre`) |
 | `hypr-computer uninstall` | Remove hypr-computer |
 
 `<agent>` is the name or number in the title of the agent's live view, such as `claude-code` or `2`. The reference lists [every command](docs/reference.md#the-hypr-computer-command).
@@ -106,8 +106,6 @@ Add `~/.local/bin` to your `PATH`.
 - Code and docs: read the [contributing guide](CONTRIBUTING.md)
 - Security problems: report them privately, as the [security policy](SECURITY.md) explains
 - Accessibility barriers: see [accessibility](ACCESSIBILITY.md)
-
-Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## License
 

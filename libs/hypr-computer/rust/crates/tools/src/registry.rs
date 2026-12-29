@@ -2,23 +2,24 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use domain::limits::{
     Action, BROWSER, Refusal as LimitRefusal, is_browser, is_password_manager, normalize_site,
 };
-use ports::{BoxFuture, Png, Screen, UserDesktop, Workflows};
+use ports::{BoxFuture, Png, Screen, TakeOverOutcome, UserDesktop, Workflows};
 use serde_json::{Map, Value};
 
 use crate::args;
 use crate::recording::{self, Recording};
 use crate::settle::Settle;
 use crate::{
-    batch, click, controls, drag, forget_workflow, key, launch_app, mouse_down, mouse_up, r#move,
-    open_url, press_control, read_screen, release_screen, run_workflow, save_workflow, screenshot,
-    scroll, r#type,
+    batch, click, controls, downloads, drag, focus_window, forget_workflow, key, launch_app,
+    mouse_down, mouse_up, r#move, open_url, press_control, read_clipboard, read_screen,
+    release_screen, request_takeover, run_workflow, save_workflow, screenshot, scroll, tab, tabs,
+    r#type, wait_for, windows,
 };
 // FORK PATCH: #2: the tools for the user's real desktop.
 use crate::{desktop_input, desktop_screenshot, desktop_windows};
@@ -45,6 +46,14 @@ const TOOLS: &[&dyn Tool] = &[
     &read_screen::ReadScreen,
     &press_control::PressControl,
     &release_screen::ReleaseScreen,
+    &downloads::Downloads,
+    &wait_for::WaitFor,
+    &request_takeover::RequestTakeOver,
+    &read_clipboard::ReadClipboard,
+    &tabs::Tabs,
+    &tab::Tab,
+    &windows::Windows,
+    &focus_window::FocusWindow,
     // FORK PATCH: #2: the user's real desktop.
     &desktop_screenshot::DesktopScreenshot,
     &desktop_windows::DesktopWindows,
@@ -230,6 +239,16 @@ pub trait Admit: Send + Sync {
     /// waiting session can use it, keeping this session alive. Idempotent.
     fn release_screen(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+    /// Asks the user to take over this session's screen for `reason` and waits
+    /// up to `timeout` for handback, decline, stop, or timeout.
+    fn request_takeover(
+        &self,
+        reason: String,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<TakeOverOutcome, String>> {
+        let _ = (reason, timeout);
+        Box::pin(async { Err("takeover requests are not supported in this session".to_owned()) })
     }
     /// Whether there is a session yet: it opens with the first call that is
     /// admitted.
@@ -552,6 +571,9 @@ pub(crate) struct Guard<'a> {
     session: &'a dyn Admit,
     /// One of its calls was refused or ended by the user's stop.
     stopped: AtomicBool,
+    /// Optional rewritten arguments for workflow recording (e.g. `press_control`
+    /// canonicalizing a volatile `id` into an unambiguous `name`).
+    recorded_args: Mutex<Option<Map<String, Value>>>,
 }
 
 impl<'a> Guard<'a> {
@@ -605,6 +627,22 @@ impl<'a> Guard<'a> {
     /// Whether a call made through this guard was stopped by the user.
     pub(crate) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Replaces the arguments recorded for this call if it succeeds.
+    pub(crate) fn set_recorded_args(&self, args: Map<String, Value>) {
+        let mut slot = self
+            .recorded_args
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(args);
+    }
+
+    fn take_recorded_args(&self) -> Option<Map<String, Value>> {
+        self.recorded_args
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Appends a guarded `screenshot` call's content to `output`.
@@ -714,7 +752,8 @@ impl Drop for Record<'_> {
     }
 }
 
-/// Routes [`Screen::act`] to [`Screen::act_fast`] for intermediate `batch` steps.
+/// Routes [`Screen::act`] to [`Screen::act_fast`] and [`Screen::press_control`]
+/// to [`Screen::press_control_fast`] for intermediate `batch` steps.
 struct FastScreen<'a>(&'a dyn Screen);
 
 impl Screen for FastScreen<'_> {
@@ -735,6 +774,27 @@ impl Screen for FastScreen<'_> {
 
     fn allow_input(&self) -> BoxFuture<'_, bool> {
         self.0.allow_input()
+    }
+
+    fn press_control(
+        &self,
+        target: ports::ControlTarget,
+        text: Option<String>,
+        enter: bool,
+    ) -> BoxFuture<'_, Result<ports::PressedControl, ports::ScreenError>> {
+        self.0.press_control_fast(target, text, enter)
+    }
+
+    fn front_app(&self) -> BoxFuture<'_, Option<String>> {
+        self.0.front_app()
+    }
+
+    fn read_clipboard(&self) -> BoxFuture<'_, Result<Option<String>, ports::ScreenError>> {
+        self.0.read_clipboard()
+    }
+
+    fn set_clipboard(&self, text: &str) -> BoxFuture<'_, Result<(), ports::ScreenError>> {
+        self.0.set_clipboard(text)
     }
 }
 
@@ -775,7 +835,8 @@ async fn run(
     let step = match session.recording() {
         Some(recording) if recording::records(name) => {
             let reference = recording::reference(name, &args, screen.as_ref()).await;
-            Some((recording, args.clone(), reference))
+            let recorded_args = recording::recorded_args(name, &args, screen.as_ref()).await;
+            Some((recording, recorded_args, reference))
         }
         _ => None,
     };
@@ -783,6 +844,7 @@ async fn run(
         registry,
         session,
         stopped: AtomicBool::new(false),
+        recorded_args: Mutex::new(None),
     };
     let fast_screen = FastScreen(screen.as_ref());
     let target_screen: &dyn Screen = if settle {
@@ -804,6 +866,7 @@ async fn run(
         // A recorded step's answer ends its own text with its number, the
         // one `save_workflow`'s `from_step` takes.
         if let Some((recording, args, reference)) = step.filter(|_| result == Outcome::Ok) {
+            let args = guard.take_recorded_args().unwrap_or(args);
             let number = recording.add(name, args, reference);
             numbered(&mut output, number);
         }
