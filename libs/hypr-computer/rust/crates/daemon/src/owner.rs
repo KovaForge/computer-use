@@ -475,7 +475,6 @@ impl Gate {
         }
     }
 
-
     /// Tells the session the agent's name, once there are both, and only once.
     fn tell(&self, naming: &mut Naming) {
         let (Some(opened), Some(name)) = (self.opened.get(), naming.name.as_ref()) else {

@@ -217,7 +217,6 @@ impl State {
                     self.takeover_notice_step(Event::Answer(note, Answer::Closed));
                 }
             }
-
         }
     }
 
