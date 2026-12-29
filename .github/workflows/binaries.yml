@@ -73,7 +73,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Pack edge tarballs and publish rolling pre-release
+      - name: Pack edge tarballs and publish immutable pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -84,6 +84,7 @@ jobs:
           [ -n "$base_ver" ] || { echo "could not parse workspace version from rust/Cargo.toml" >&2; exit 1; }
           short_sha="${GITHUB_SHA:0:7}"
           build_version="${base_ver}-edge.${short_sha}"
+          tag="edge-${GITHUB_RUN_NUMBER}-${short_sha}"
 
           out="$RUNNER_TEMP/edge-assets"
           mkdir -p "$out"
@@ -102,22 +103,9 @@ jobs:
               "${BINARIES[@]}" install.sh build-version
           done
 
-          git tag -f edge "$GITHUB_SHA"
-          git push -f origin refs/tags/edge
-
-          notes=$(printf 'Rolling edge build from `main` commit %s (`%s`).\n\nInstall or switch with:\n```bash\nhypr-computer update --channel=edge\n```\n' "$GITHUB_SHA" "$build_version")
-          if gh release view edge >/dev/null 2>&1; then
-            gh release upload edge --clobber \
-              "$out/hypr-computer-linux-x86_64.tar.gz" \
-              "$out/hypr-computer-linux-aarch64.tar.gz"
-            gh release edit edge --prerelease --latest=false \
-              --target "$GITHUB_SHA" \
-              --title "edge ($build_version)" \
-              --notes "$notes"
-          else
-            gh release create edge --verify-tag --prerelease --latest=false \
-              --title "edge ($build_version)" \
-              --notes "$notes" \
-              "$out/hypr-computer-linux-x86_64.tar.gz" \
-              "$out/hypr-computer-linux-aarch64.tar.gz"
-          fi
+          notes=$(printf 'Immutable edge build from `main` commit %s (`%s`).\n\nInstall or switch with:\n```bash\nhypr-computer update --channel=edge\n```\n' "$GITHUB_SHA" "$build_version")
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "edge ($build_version)" \
+            --notes "$notes" \
+            "$out/hypr-computer-linux-x86_64.tar.gz" \
+            "$out/hypr-computer-linux-aarch64.tar.gz"

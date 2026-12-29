@@ -177,7 +177,7 @@ impl FakeReleasesServer {
     }
 
     fn api_url(&self) -> String {
-        format!("http://{}/api/releases?per_page=25", self.addr)
+        format!("http://{}/api/releases?per_page=30", self.addr)
     }
 
     fn set_api_json(&self, json: serde_json::Value) {
@@ -368,11 +368,20 @@ fn install_sh_stable_channel_ignores_prereleases_and_edge() {
         &lab,
         "edge",
         &[],
-        "edge1",
+        "edge0",
         Some("1.6.0-edge.e59af91"),
         false,
     );
+    server.publish(
+        &lab,
+        "edge-100-abcdef1",
+        &[],
+        "edge100",
+        Some("1.6.0-edge.abcdef1"),
+        false,
+    );
     server.set_api_json(serde_json::json!([
+        {"tag_name": "edge-100-abcdef1", "draft": false, "prerelease": true},
         {"tag_name": "edge", "draft": false, "prerelease": true},
         {"tag_name": "v1.7.0-rc.10", "draft": false, "prerelease": true},
         {"tag_name": "v1.6.0", "draft": false, "prerelease": false}
@@ -446,7 +455,13 @@ fn install_sh_rc_and_pre_pick_highest_semver_across_rc_and_stable() {
             "tag_name": "edge",
             "draft": false,
             "prerelease": true,
-            "body": "rolling edge"
+            "body": "legacy bare edge"
+        },
+        {
+            "tag_name": "edge-100-abcdef1",
+            "draft": false,
+            "prerelease": true,
+            "body": "immutable edge build must be ignored on rc"
         },
         {
             "tag_name": "v1.3.0-edge.abc1234",
@@ -514,6 +529,7 @@ fn install_sh_rc_and_pre_pick_highest_semver_across_rc_and_stable() {
     // v1.2.0 > v1.2.0-rc.10.
     let stable120 = server.publish(&lab, "v1.2.0", &[], "s120", None, true);
     server.set_api_json(serde_json::json!([
+        {"tag_name": "edge-101-fedcba9", "draft": false, "prerelease": true},
         {"tag_name": "edge", "draft": false, "prerelease": true},
         {"tag_name": "v1.2.0-rc.10", "draft": false, "prerelease": true},
         {"tag_name": "v1.2.0", "draft": false, "prerelease": false},
@@ -549,6 +565,7 @@ fn install_sh_rc_and_pre_pick_highest_semver_across_rc_and_stable() {
     // 3. Next, v1.2.1-rc.1 is published: explicit --channel=rc picks v1.2.1-rc.1 > v1.2.0.
     let rc121 = server.publish(&lab, "v1.2.1-rc.1", &[], "rc121", None, false);
     server.set_api_json(serde_json::json!([
+        {"tag_name": "edge-102-1234567", "draft": false, "prerelease": true},
         {"tag_name": "edge", "draft": false, "prerelease": true},
         {"tag_name": "v1.2.1-rc.1", "draft": false, "prerelease": true},
         {"tag_name": "v1.2.0", "draft": false, "prerelease": false}
@@ -574,17 +591,84 @@ fn install_sh_edge_persists_channel_installs_build_version_and_switches_back_to_
     let server = FakeReleasesServer::start();
     let xdg_config = lab.env.path("xdg-config");
 
-    let edge1 = server.publish(
+    server.publish(
         &lab,
         "edge",
         &[],
-        "edge1",
-        Some("1.6.0-edge.e59af91"),
+        "edge_legacy",
+        Some("1.6.0-edge.0000001"),
         false,
     );
-    let stable = server.publish(&lab, "v1.6.0", &[], "stable160", None, true);
+    server.publish(
+        &lab,
+        "edge-99-1234567",
+        &[],
+        "edge99",
+        Some("1.6.0-edge.1234567"),
+        false,
+    );
+    let edge100 = server.publish(
+        &lab,
+        "edge-100-abcdef1",
+        &[],
+        "edge100",
+        Some("1.6.0-edge.abcdef1"),
+        false,
+    );
+    server.publish(
+        &lab,
+        "edge-999-draft00",
+        &[],
+        "edge_draft",
+        Some("1.7.0-edge.draft00"),
+        false,
+    );
+    let stable = server.publish(&lab, "v1.7.0", &[], "stable170", None, true);
 
-    // 1. Fresh install on edge channel.
+    // Out-of-order releases including draft edge, stable v1.7.0, malformed edge tag,
+    // legacy bare `edge`, and lower-run `edge-99-*` (with tricky escaped JSON in body).
+    // Numeric run ordering must pick `edge-100-abcdef1` over `edge-99-1234567` and `edge`.
+    server.set_api_json(serde_json::json!([
+        {
+            "tag_name": "edge-999-draft00",
+            "draft": true,
+            "prerelease": true,
+            "body": "draft edge release must be ignored"
+        },
+        {
+            "tag_name": "v1.7.0",
+            "draft": false,
+            "prerelease": false,
+            "body": "stable release"
+        },
+        {
+            "tag_name": "edge-101-nothexz",
+            "draft": false,
+            "prerelease": true,
+            "body": "non-hex sha must be ignored"
+        },
+        {
+            "tag_name": "edge-99-1234567",
+            "draft": false,
+            "prerelease": true,
+            "body": "mentions \"tag_name\": \"edge-888-fffffff\" and \"draft\": true in notes",
+            "assets": [{"name": "asset.tar.gz", "uploader": {"login": "bot"}}]
+        },
+        {
+            "tag_name": "edge",
+            "draft": false,
+            "prerelease": true,
+            "body": "legacy frozen bare edge tag"
+        },
+        {
+            "tag_name": "edge-100-abcdef1",
+            "draft": false,
+            "prerelease": true,
+            "body": "newest published immutable edge build"
+        }
+    ]));
+
+    // 1. Fresh install on edge channel queries releases API and picks edge-100-abcdef1.
     let ran = run_install_http(
         &lab,
         &server,
@@ -594,15 +678,28 @@ fn install_sh_edge_persists_channel_installs_build_version_and_switches_back_to_
     );
     ran.assert_ok("install --channel=edge");
 
+    assert!(
+        server.requests().iter().any(|r| r.starts_with("/api/")),
+        "edge install must query releases API: {:?}",
+        server.requests()
+    );
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|r| r.starts_with("/releases/download/edge-100-abcdef1/")),
+        "edge install must download edge-100-abcdef1: {:?}",
+        server.requests()
+    );
     assert_eq!(
         fs::read(lab.lib().join("hypr-computer-daemon")).unwrap(),
-        fs::read(edge1.join("hypr-computer-daemon")).unwrap()
+        fs::read(edge100.join("hypr-computer-daemon")).unwrap()
     );
     assert_eq!(
         fs::read_to_string(lab.lib().join("build-version"))
             .unwrap()
             .trim(),
-        "1.6.0-edge.e59af91"
+        "1.6.0-edge.abcdef1"
     );
     assert_eq!(
         fs::read_to_string(xdg_config.join("hypr-computer/channel"))
@@ -612,18 +709,27 @@ fn install_sh_edge_persists_channel_installs_build_version_and_switches_back_to_
     );
     let link = lab.home().join(".local/bin/hypr-computer");
     let v1 = run_version_cmd(&lab, &link, &xdg_config);
-    v1.assert_ok("version on edge 1");
-    assert_eq!(v1.stdout.trim(), "1.6.0-edge.e59af91 (edge)");
+    v1.assert_ok("version on edge 100");
+    assert_eq!(v1.stdout.trim(), "1.6.0-edge.abcdef1 (edge)");
 
-    // 2. Newer edge build: plain --update follows persisted `edge` channel.
-    let edge2 = server.publish(
+    // 2. Newer immutable edge build: plain --update follows persisted `edge` channel.
+    let edge101 = server.publish(
         &lab,
-        "edge",
+        "edge-101-fedcba9",
         &[],
-        "edge2",
-        Some("1.6.0-edge.abcdef0"),
+        "edge101",
+        Some("1.7.0-edge.fedcba9"),
         false,
     );
+    server.set_api_json(serde_json::json!([
+        {"tag_name": "edge-101-fedcba9", "draft": false, "prerelease": true},
+        {"tag_name": "edge-100-abcdef1", "draft": false, "prerelease": true},
+        {"tag_name": "edge-99-1234567", "draft": false, "prerelease": true},
+        {"tag_name": "edge", "draft": false, "prerelease": true},
+        {"tag_name": "v1.7.0", "draft": false, "prerelease": false}
+    ]));
+    server.clear_requests();
+
     let upd = run_install_http(
         &lab,
         &server,
@@ -632,19 +738,24 @@ fn install_sh_edge_persists_channel_installs_build_version_and_switches_back_to_
         &["--update"],
     );
     upd.assert_ok("update on persisted edge channel");
+    assert!(
+        server.requests().iter().any(|r| r.starts_with("/api/")),
+        "persisted edge update must query releases API: {:?}",
+        server.requests()
+    );
     assert_eq!(
         fs::read(lab.lib().join("hypr-computer-daemon")).unwrap(),
-        fs::read(edge2.join("hypr-computer-daemon")).unwrap()
+        fs::read(edge101.join("hypr-computer-daemon")).unwrap()
     );
     assert_eq!(
         fs::read_to_string(lab.lib().join("build-version"))
             .unwrap()
             .trim(),
-        "1.6.0-edge.abcdef0"
+        "1.7.0-edge.fedcba9"
     );
     let v2 = run_version_cmd(&lab, &link, &xdg_config);
-    v2.assert_ok("version on edge 2");
-    assert_eq!(v2.stdout.trim(), "1.6.0-edge.abcdef0 (edge)");
+    v2.assert_ok("version on edge 101");
+    assert_eq!(v2.stdout.trim(), "1.7.0-edge.fedcba9 (edge)");
 
     // 3. Switch back to stable: clears stale build-version and persists `stable`.
     let sw = run_install_http(
@@ -685,6 +796,73 @@ fn install_sh_edge_persists_channel_installs_build_version_and_switches_back_to_
     assert!(
         !xdg_config.join("hypr-computer/channel").exists(),
         "--uninstall must remove saved channel file"
+    );
+}
+
+#[test]
+fn install_sh_edge_falls_back_to_legacy_tag_and_errors_when_no_edge_release_exists() {
+    let lab = Lab::for_installer();
+    let server = FakeReleasesServer::start();
+    let xdg_config = lab.env.path("xdg-config");
+
+    // 1. No published edge release (only stable, rc, and a draft edge) -> clean error.
+    server.set_api_json(serde_json::json!([
+        {"tag_name": "edge-200-deadbee", "draft": true, "prerelease": true},
+        {"tag_name": "v1.7.0-rc.1", "draft": false, "prerelease": true},
+        {"tag_name": "v1.7.0", "draft": false, "prerelease": false}
+    ]));
+    let missing = run_install_http(
+        &lab,
+        &server,
+        &repo().join("install.sh"),
+        &xdg_config,
+        &["--yes", "--no-system", "--clients=none", "--channel=edge"],
+    );
+    assert!(
+        !missing.success(),
+        "edge install must fail cleanly when no published edge release exists\n{}",
+        missing.said()
+    );
+    assert!(
+        missing.stderr.contains("no release found for channel edge"),
+        "expected clear error naming edge channel:\n{}",
+        missing.said()
+    );
+    assert!(
+        !xdg_config.join("hypr-computer/channel").exists(),
+        "failed edge install must not persist channel file"
+    );
+
+    // 2. Only legacy frozen bare `edge` tag published -> cleanly falls back to `edge`.
+    let legacy = server.publish(
+        &lab,
+        "edge",
+        &[],
+        "edge_legacy_only",
+        Some("1.6.0-edge.4bea410"),
+        false,
+    );
+    server.set_api_json(serde_json::json!([
+        {"tag_name": "edge", "draft": false, "prerelease": true},
+        {"tag_name": "v1.7.0", "draft": false, "prerelease": false}
+    ]));
+    let ok = run_install_http(
+        &lab,
+        &server,
+        &repo().join("install.sh"),
+        &xdg_config,
+        &["--yes", "--no-system", "--clients=none", "--channel=edge"],
+    );
+    ok.assert_ok("fallback to legacy bare edge tag");
+    assert_eq!(
+        fs::read(lab.lib().join("hypr-computer-daemon")).unwrap(),
+        fs::read(legacy.join("hypr-computer-daemon")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(lab.lib().join("build-version"))
+            .unwrap()
+            .trim(),
+        "1.6.0-edge.4bea410"
     );
 }
 
@@ -730,12 +908,16 @@ fn install_sh_failed_update_rolls_back_channel_file_and_build_version() {
     let stable = server.publish(&lab, "v1.6.0", &[], "stable_ok", None, true);
     server.publish(
         &lab,
-        "edge",
+        "edge-10-deadbee",
         &["hypr-computer-daemon"],
         "edge_broken",
         Some("1.6.0-edge.deadbee"),
         false,
     );
+    server.set_api_json(serde_json::json!([
+        {"tag_name": "edge-10-deadbee", "draft": false, "prerelease": true},
+        {"tag_name": "v1.6.0", "draft": false, "prerelease": false}
+    ]));
 
     run_install_http(
         &lab,
@@ -775,12 +957,17 @@ fn install_sh_failed_update_rolls_back_channel_file_and_build_version() {
     // Case B: working edge install, then failed update to broken stable.
     let edge_ok = server.publish(
         &lab,
-        "edge",
+        "edge-11-1111111",
         &[],
         "edge_ok",
         Some("1.6.0-edge.1111111"),
         false,
     );
+    server.set_api_json(serde_json::json!([
+        {"tag_name": "edge-11-1111111", "draft": false, "prerelease": true},
+        {"tag_name": "edge-10-deadbee", "draft": false, "prerelease": true},
+        {"tag_name": "v1.6.0", "draft": false, "prerelease": false}
+    ]));
     run_install_http(
         &lab,
         &server,
@@ -841,12 +1028,15 @@ fn install_sh_relative_xdg_config_home_falls_back_to_home_config() {
 
     let edge1 = server.publish(
         &lab,
-        "edge",
+        "edge-10-e59af91",
         &[],
         "edge_rel1",
         Some("1.6.0-edge.e59af91"),
         false,
     );
+    server.set_api_json(serde_json::json!([
+        {"tag_name": "edge-10-e59af91", "draft": false, "prerelease": true}
+    ]));
 
     let mut cmd = lab.installer_command(Path::new("bash"));
     cmd.current_dir(&cwd)
@@ -885,12 +1075,16 @@ fn install_sh_relative_xdg_config_home_falls_back_to_home_config() {
 
     let edge2 = server.publish(
         &lab,
-        "edge",
+        "edge-11-abcdef0",
         &[],
         "edge_rel2",
         Some("1.6.0-edge.abcdef0"),
         false,
     );
+    server.set_api_json(serde_json::json!([
+        {"tag_name": "edge-11-abcdef0", "draft": false, "prerelease": true},
+        {"tag_name": "edge-10-e59af91", "draft": false, "prerelease": true}
+    ]));
     let mut upd_cmd = lab.installer_command(Path::new("bash"));
     upd_cmd
         .current_dir(&cwd)

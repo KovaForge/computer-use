@@ -33,7 +33,7 @@ set -euo pipefail
 # rewrites this very file, so it must be fully parsed before anything runs.
 main() {
 RELEASES="${HYPR_COMPUTER_RELEASES:-https://github.com/malik-na/hypr-computer/releases}"
-RELEASES_API="${HYPR_COMPUTER_RELEASES_API:-https://api.github.com/repos/malik-na/hypr-computer/releases?per_page=25}"
+RELEASES_API="${HYPR_COMPUTER_RELEASES_API:-https://api.github.com/repos/malik-na/hypr-computer/releases?per_page=30}"
 DOCS="https://github.com/malik-na/hypr-computer/blob/main/docs/clients.md"
 LIB="$HOME/.local/lib/hypr-computer"
 case "${XDG_CONFIG_HOME:-}" in
@@ -174,18 +174,14 @@ else
       URL="$RELEASES/latest/download/$ASSET"
       DOWNLOAD_LABEL="the latest release"
       ;;
-    edge)
-      URL="$RELEASES/download/edge/$ASSET"
-      DOWNLOAD_LABEL="edge"
-      ;;
-    rc)
-      step "Checking releases for rc channel"
+    rc|edge)
+      step "Checking releases for $CHANNEL channel"
       curl -fsSL -H "Accept: application/vnd.github+json" "$RELEASES_API" -o "$TMP/releases.json" \
         || handback "can't query releases from $RELEASES_API"
-      RC_TAG=$(pick_rc_tag "$TMP/releases.json")
-      [ -n "$RC_TAG" ] || handback "no release found for channel rc from $RELEASES_API"
-      URL="$RELEASES/download/$RC_TAG/$ASSET"
-      DOWNLOAD_LABEL="$RC_TAG (rc channel)"
+      CHANNEL_TAG=$(pick_channel_tag "$CHANNEL" "$TMP/releases.json")
+      [ -n "$CHANNEL_TAG" ] || handback "no release found for channel $CHANNEL from $RELEASES_API"
+      URL="$RELEASES/download/$CHANNEL_TAG/$ASSET"
+      DOWNLOAD_LABEL="$CHANNEL_TAG ($CHANNEL channel)"
       ;;
   esac
 fi
@@ -308,10 +304,12 @@ save_channel() {
   chmod 0644 "$tmp" && mv -f "$tmp" "$CHANNEL_FILE" || { rm -f "$tmp"; die "can't write $CHANNEL_FILE"; }
 }
 
-# Parses GitHub Releases JSON in `$1` and prints the highest non-draft stable
-# or rc (`vX.Y.Z-rc.N`) SemVer tag using pure POSIX awk.
-pick_rc_tag() {
-  LC_ALL=C awk '
+# Parses GitHub Releases JSON in `$2` for channel `$1` (`rc` or `edge`) using
+# pure POSIX awk and prints the best non-draft tag:
+# - `rc`: highest SemVer stable or `vX.Y.Z-rc.N` tag (ignoring `edge` / `edge-*`)
+# - `edge`: highest numeric run in `edge-<run>-<sha>`, falling back to legacy `edge`
+pick_channel_tag() {
+  LC_ALL=C awk -v channel="$1" '
     function valid_num(x) {
       return (x ~ /^(0|[1-9][0-9]*)$/)
     }
@@ -321,7 +319,7 @@ pick_rc_tag() {
       return (a > b) ? 1 : -1
     }
     function parse_ver(raw, out,   t, p, bld, pre, core, c, n, pr, k, bn, bp) {
-      if (raw == "" || raw == "edge") return 0
+      if (raw == "") return 0
       t = raw
       if (substr(t, 1, 1) == "v") t = substr(t, 2)
       p = index(t, "+")
@@ -378,12 +376,39 @@ pick_rc_tag() {
       if (na != nb) return (na > nb) ? 1 : -1
       return 0
     }
+    function parse_edge(raw, out,   p) {
+      if (raw == "edge") {
+        out["kind"] = 0
+        out["run"] = "0"
+        return 1
+      }
+      if (raw !~ /^edge-[0-9]+-[0-9a-fA-F]+$/) return 0
+      if (split(raw, p, "-") != 3) return 0
+      sub(/^0+/, "", p[2])
+      if (p[2] == "") p[2] = "0"
+      out["kind"] = 1
+      out["run"] = p[2]
+      return 1
+    }
+    function cmp_edge(a, b) {
+      if (a["kind"] != b["kind"]) return (a["kind"] > b["kind"]) ? 1 : -1
+      return cmp_num(a["run"], b["run"])
+    }
     function consider(tag,   v) {
-      if (!parse_ver(tag, v)) return
-      if (!have_best || cmp_ver(v, best) > 0) {
-        best["maj"] = v["maj"]; best["min"] = v["min"]; best["pat"] = v["pat"]; best["pre"] = v["pre"]
-        best_tag = tag
-        have_best = 1
+      if (channel == "edge") {
+        if (!parse_edge(tag, v)) return
+        if (!have_best || cmp_edge(v, best) > 0) {
+          best["kind"] = v["kind"]; best["run"] = v["run"]
+          best_tag = tag
+          have_best = 1
+        }
+      } else if (channel == "rc") {
+        if (!parse_ver(tag, v)) return
+        if (!have_best || cmp_ver(v, best) > 0) {
+          best["maj"] = v["maj"]; best["min"] = v["min"]; best["pat"] = v["pat"]; best["pre"] = v["pre"]
+          best_tag = tag
+          have_best = 1
+        }
       }
     }
     function read_str(   res, ch, esc) {
@@ -479,7 +504,7 @@ pick_rc_tag() {
       }
       if (have_best) print best_tag
     }
-  ' "$1"
+  ' "$2"
 }
 
 # Removes the install: the socket and service, their units, the runtime dir,

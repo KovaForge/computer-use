@@ -351,6 +351,8 @@ fn release_sh_promote_transitions_rc_to_stable_reuses_rc_ci_and_ignores_edge_tag
 
     git_cmd(&h.work(), &["tag", "-f", "edge", "HEAD"]);
     git_cmd(&h.work(), &["push", "-qf", "origin", "refs/tags/edge"]);
+    git_cmd(&h.work(), &["tag", "edge-42-abcdef1", "HEAD"]);
+    git_cmd(&h.work(), &["push", "-q", "origin", "edge-42-abcdef1"]);
 
     let prom = h.run(&["promote"]);
     assert!(prom.status.success(), "promote:\n{}", fmt_output(&prom));

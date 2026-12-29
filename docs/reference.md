@@ -43,7 +43,7 @@ curl -fsSL malik-na.github.io/hypr-computer | bash -s -- --clients=claude --yes
 | `--pre` | Alias for `--channel=rc` |
 | `--ref=TAG` | Install a specific release, such as `v1.0.0` (cannot combine with `--channel`/`--pre`) |
 
-The installer reads `HYPR_COMPUTER_RELEASES` (default `https://github.com/malik-na/hypr-computer/releases`) as the place to download releases from, and `HYPR_COMPUTER_RELEASES_API` (default `https://api.github.com/repos/malik-na/hypr-computer/releases?per_page=25`) when resolving the `rc` channel.
+The installer reads `HYPR_COMPUTER_RELEASES` (default `https://github.com/malik-na/hypr-computer/releases`) as the place to download releases from, and `HYPR_COMPUTER_RELEASES_API` (default `https://api.github.com/repos/malik-na/hypr-computer/releases?per_page=30`) when resolving the `rc` and `edge` channels.
 
 **Other agents** (VS Code, Zed, Goose, Cline, Windsurf and more): see [Connecting your agent](clients.md).
 
@@ -83,7 +83,7 @@ By default hypr-computer tracks `stable` (tagged releases marked Latest). Three 
 | --- | --- | --- |
 | `stable` | Latest tagged stable release (default; ignores pre-releases and `edge`) | `hypr-computer update --channel=stable` |
 | `rc` | Newest of release candidates (`vX.Y.Z-rc.N`) or stable releases, by SemVer | `hypr-computer update --channel=rc` (or `--pre`) |
-| `edge` | Rolling build from every push to `main` (tag `edge`, with `build-version` e.g. `1.6.0-edge.<sha>`) | `hypr-computer update --channel=edge` |
+| `edge` | Latest build from `main` (immutable `edge-<run>-<sha>` pre-releases, with `build-version` e.g. `1.6.0-edge.<sha>`) | `hypr-computer update --channel=edge` |
 
 You can also pick a channel on a fresh install:
 

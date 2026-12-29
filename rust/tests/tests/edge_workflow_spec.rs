@@ -1,4 +1,4 @@
-//! Rolling `edge` pre-release publishing in `.github/workflows/binaries.yml`.
+//! Immutable `edge` pre-release publishing in `.github/workflows/binaries.yml`.
 #![forbid(unsafe_code)]
 
 use std::fs;
@@ -37,7 +37,7 @@ fn publish_edge_job_is_gated_to_main_pushes_with_scoped_write_permission() {
 }
 
 #[test]
-fn publish_edge_packs_both_arches_with_build_version_and_marks_prerelease() {
+fn publish_edge_packs_both_arches_and_creates_immutable_prerelease() {
     let wf = binaries_workflow();
     let (_, job) = wf
         .split_once("\n  publish-edge:\n")
@@ -46,17 +46,32 @@ fn publish_edge_packs_both_arches_with_build_version_and_marks_prerelease() {
     for needle in [
         "build-version",
         "-edge.",
+        "edge-${GITHUB_RUN_NUMBER}-",
         "install.sh build-version",
         "hypr-computer-linux-x86_64.tar.gz",
         "hypr-computer-linux-aarch64.tar.gz",
-        "git tag -f edge",
-        "git push -f origin refs/tags/edge",
-        "gh release edit edge --prerelease --latest=false",
-        "gh release create edge --verify-tag --prerelease --latest=false",
+        "gh release create",
+        "--target \"$GITHUB_SHA\"",
+        "--prerelease",
+        "--latest=false",
     ] {
         assert!(
             job.contains(needle),
             "`publish-edge` must contain `{needle}`"
+        );
+    }
+
+    for forbidden in [
+        "git push -f",
+        "git push --force",
+        "git tag -f",
+        "--clobber",
+        "gh release edit",
+        "gh release upload",
+    ] {
+        assert!(
+            !job.contains(forbidden),
+            "`publish-edge` must not mutate releases/tags (`{forbidden}` fails under GitHub Immutable Releases)"
         );
     }
 }
