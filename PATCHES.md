@@ -5,7 +5,7 @@ Our one computer-use fork (Mike, 24 Dec 2026). It holds two tools from two upstr
 | Folder | What it is | Upstream | Base | Patch list |
 | --- | --- | --- | --- | --- |
 | everything except the row below | `cua-driver`: controls real desktops on Linux, macOS and Windows | [`trycua/cua`](https://github.com/trycua/cua), remote `upstream` | tag `cua-driver-rs-v0.85.1` | this file |
-| `libs/hypr-computer/` | `hypr-computer`: the agents' own private screen on Hyprland (MIT, see its `LICENSE`) | [`malik-na/hypr-computer`](https://github.com/malik-na/hypr-computer), remote `hypr-upstream` | `v1.6.0` | [`libs/hypr-computer/PATCHES.md`](libs/hypr-computer/PATCHES.md) |
+| `libs/hypr-computer/` | `hypr-computer`: the agents' own private screen on Hyprland (MIT, see its `LICENSE`) | [`malik-na/hypr-computer`](https://github.com/malik-na/hypr-computer), remote `hypr-upstream` | `v1.7.0` | [`libs/hypr-computer/PATCHES.md`](libs/hypr-computer/PATCHES.md) |
 
 They stay two programs and two MCP servers: the private screen has none of the capture and input hooks `cua-driver` needs. `libs/hypr-computer/` came from `KovaForge/hypr-computer-use` with its full history; do no new work in that repo.
 
@@ -25,7 +25,7 @@ A running daemon keeps the old binaries. When `hypr-computer status` shows no ag
 
 ## hypr-computer patches
 
-Listed in [`libs/hypr-computer/PATCHES.md`](libs/hypr-computer/PATCHES.md). Latest: **#8**, notices that name the agent and the project it is testing (`[agent_names]` in its `config.toml`). Not proposed upstream.
+Listed in [`libs/hypr-computer/PATCHES.md`](libs/hypr-computer/PATCHES.md). Base synced to `v1.7.0`; **#1** landed upstream (`#265` / `#283`), **#2**–**#8** remain active (latest: **#8**, notices that name the agent and the project it is testing via `[agent_names]` in `config.toml`).
 
 ## Fork-only crate (`cua-realtime`)
 
