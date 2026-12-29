@@ -257,16 +257,16 @@ fn idle_agent_automatically_hands_live_view_slot_to_waiting_fifth_agent() {
     let mut desktop = Desktop::start(&env);
     let mut cmd = env.command(&daemon_bin());
     desktop.apply(&mut cmd);
-    cmd.env("HYPR_COMPUTER_IDLE_RELEASE_MS", "400");
+    cmd.env("HYPR_COMPUTER_IDLE_RELEASE_MS", "1000");
     let daemon = Daemon::spawn(&env, cmd, "daemon.log");
 
     let mut four = agents(&env, 1, 4);
     desktop.wait_for_views(4);
 
-    // Pre-start agent 5's screen before initializing it so refreshing agents 1..4
-    // right before agent 5 requests a view keeps all four well inside the 400ms window.
+    // Sessions open on the first tool call (#265), so refreshing agents 1..4
+    // right before agent 5's first screenshot keeps all four well inside the
+    // 1000ms idle window even while session 5 cold-starts its screen.
     let mut fifth = Shim::start(&env);
-    daemon.wait_for_log("session 5: screen ready");
     for agent in &mut four {
         agent.screenshot();
     }
@@ -300,7 +300,7 @@ fn idle_agent_automatically_hands_live_view_slot_to_waiting_fifth_agent() {
             "idle agent never handed its live-view slot to waiting agent-5; views: {titles:?}\ndaemon log:\n{}",
             daemon.log()
         );
-        if last_ping.elapsed() >= Duration::from_millis(120) {
+        if last_ping.elapsed() >= Duration::from_millis(250) {
             for active in &mut four[1..] {
                 active.screenshot();
             }
